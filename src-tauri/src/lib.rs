@@ -1,3 +1,5 @@
+mod gmail;
+
 use rusqlite::Connection;
 
 /// Phase 0 spike: prove bundled SQLite + FTS5 works on this platform.
@@ -27,7 +29,19 @@ fn fts_check() -> Result<String, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![fts_check])
+        .setup(|_app| {
+            // A missing keystore is reported when the user tries to sign in, not at startup.
+            if let Err(e) = gmail::secrets::init() {
+                eprintln!("patra: {e}");
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            fts_check,
+            gmail::gmail_status,
+            gmail::gmail_login,
+            gmail::gmail_logout
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
