@@ -7,6 +7,7 @@
 use super::{
     Error,
     config::ClientConfig,
+    folder::{ARCHIVE_QUERY, Folder},
     oauth,
     rate_limit::{self, MAX_RETRIES, Pacing},
 };
@@ -19,12 +20,17 @@ use std::{
     time::Duration,
 };
 
+#[cfg(not(test))]
 const BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+/// Tests never talk to Google: this host cannot resolve, so a test that forgets the fake server
+/// fails instead of spending quota.
+#[cfg(test)]
+const BASE: &str = "http://gmail.invalid/gmail/v1/users/me";
 /// Gmail's maximum page size for `messages.list` and `history.list`.
 const PAGE_SIZE: &str = "500";
-/// Parallel `messages.get` calls. Enough to keep the pacing below fed (25 requests/s at about
-/// 150 ms each needs 4). Concurrency alone does not bound the rate: 10 in flight reached about
-/// 100 requests/s on a real mailbox and Gmail answered with 403 rate-limit errors.
+/// Parallel `messages.get` calls. Concurrency alone does not bound the rate: 10 in flight reached
+/// about 100 requests/s on a real mailbox and Gmail answered with 403 rate-limit errors. The
+/// request rate is set by [`Pacing`]; this only keeps a few requests overlapping.
 const CONCURRENCY: usize = 4;
 /// Headers requested with `format=metadata`. The date comes from `internalDate`, so no `Date` header.
 const HEADERS: [&str; 5] = ["From", "To", "Cc", "Bcc", "Subject"];
@@ -35,7 +41,6 @@ const MESSAGE_FIELDS: &str = "id,threadId,labelIds,snippet,internalDate,payload/
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
     pub email_address: String,
-    pub messages_total: u64,
     /// Starting point for incremental sync.
     pub history_id: String,
 }
@@ -48,12 +53,19 @@ pub struct IdPage {
 
 /// One page of changes from `history.list`.
 pub struct HistoryPage {
-    /// Messages that were added or had labels changed. Their current state must be fetched.
-    pub changed: Vec<String>,
+    /// Messages that were added or had labels changed, oldest event first.
+    pub changed: Vec<Changed>,
     pub deleted: Vec<String>,
     /// The mailbox's current history id. Continue from here next time.
     pub history_id: String,
     pub next_page_token: Option<String>,
+}
+
+/// A message that was added or had its labels changed.
+pub struct Changed {
+    pub id: String,
+    /// The message's labels right after the change, when Gmail reports them.
+    pub label_ids: Option<Vec<String>>,
 }
 
 /// Result of [`Api::fetch_metadata`].
@@ -177,18 +189,25 @@ impl Api {
                 {
                     let wait =
                         rate_limit::backoff_delay(retries, retry_after, rate_limit::jitter());
-                    warn!(
-                        "Gmail rate limit on {path} ({status}), pausing requests for {wait:?} (retry {}): {}",
-                        retries + 1,
-                        error_message(&body)
-                    );
                     // Pause every request, not just this one: the quota is per user, so the
                     // others in flight would be rejected too. The retry waits in `pace`.
-                    let slower = {
+                    let (new_pause, slower) = {
                         let mut pacing = self.pacing();
-                        pacing.hold_off(wait);
-                        pacing.slow_down()
+                        (pacing.hold_off(wait), pacing.slow_down())
                     };
+                    // Requests already in flight fail together: log the pause once, not per request.
+                    let level = if new_pause {
+                        log::Level::Warn
+                    } else {
+                        log::Level::Debug
+                    };
+                    log::log!(
+                        level,
+                        "Gmail rate limit on {path} ({status}), pausing requests for {wait:?} (retry {}): {}{}",
+                        retries + 1,
+                        error_message(&body),
+                        quota_limit_note(&body)
+                    );
                     if let Some(interval) = slower {
                         warn!("slowing down to one request per {interval:?}");
                     }
@@ -207,6 +226,17 @@ impl Api {
 
     pub async fn profile(&self) -> Result<Profile, Error> {
         self.get("profile", &[]).await
+    }
+
+    /// How many messages Gmail has under the label.
+    pub async fn label_total(&self, label_id: &str) -> Result<u64, Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Label {
+            messages_total: u64,
+        }
+        let label: Label = self.get(&format!("labels/{label_id}"), &[]).await?;
+        Ok(label.messages_total)
     }
 
     pub async fn labels(&self) -> Result<Vec<NewLabel>, Error> {
@@ -232,9 +262,13 @@ impl Api {
             .collect())
     }
 
-    /// Lists message ids, newest first. Spam and trash are left out (Gmail's default): they are
-    /// not synced unless the user explicitly asks for them.
-    pub async fn list_message_ids(&self, page_token: Option<&str>) -> Result<IdPage, Error> {
+    /// Lists the ids of the messages in `folder`, newest first. Searches leave out spam and
+    /// trash, as Gmail does by default; those two are listed only when they are the folder.
+    pub async fn list_message_ids(
+        &self,
+        folder: &Folder,
+        page_token: Option<&str>,
+    ) -> Result<IdPage, Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct List {
@@ -243,6 +277,15 @@ impl Api {
             next_page_token: Option<String>,
         }
         let mut query = vec![("maxResults", PAGE_SIZE)];
+        match folder {
+            Folder::Label(id) => {
+                query.push(("labelIds", id));
+                if id == "SPAM" || id == "TRASH" {
+                    query.push(("includeSpamTrash", "true"));
+                }
+            }
+            Folder::Archive => query.push(("q", ARCHIVE_QUERY)),
+        }
         query.extend(page_token.map(|t| ("pageToken", t)));
         let list: List = self.get("messages", &query).await?;
         Ok(IdPage {
@@ -258,8 +301,14 @@ impl Api {
         page_token: Option<&str>,
     ) -> Result<HistoryPage, Error> {
         #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Msg {
+            id: String,
+            label_ids: Option<Vec<String>>,
+        }
+        #[derive(Deserialize)]
         struct Change {
-            message: Id,
+            message: Msg,
         }
         #[derive(Deserialize, Default)]
         #[serde(rename_all = "camelCase", default)]
@@ -289,7 +338,10 @@ impl Api {
             let touched = [r.messages_added, r.labels_added, r.labels_removed]
                 .into_iter()
                 .flatten();
-            changed.extend(touched.map(|c| c.message.id));
+            changed.extend(touched.map(|c| Changed {
+                id: c.message.id,
+                label_ids: c.message.label_ids,
+            }));
             deleted.extend(r.messages_deleted.into_iter().map(|c| c.message.id));
         }
         Ok(HistoryPage {
@@ -439,6 +491,20 @@ fn role_for(label_id: &str) -> Option<String> {
     Some(role.to_string())
 }
 
+/// The quota size Google reports in a rate-limit body (`error.details[].metadata.quota_limit_value`),
+/// formatted for a log line. Empty when the body has none.
+fn quota_limit_note(body: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    value["error"]["details"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|d| d["metadata"]["quota_limit_value"].as_str())
+        .map_or(String::new(), |limit| {
+            format!(" (quota limit value {limit})")
+        })
+}
+
 /// The `error.message` of a Gmail error body, or the whole body if it has none.
 fn error_message(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
@@ -470,6 +536,15 @@ mod tests {
             (None, Some("ada@example.com".to_string()))
         );
         assert_eq!(parse_address("  "), (None, None));
+    }
+
+    #[test]
+    fn quota_limit_is_read_from_error_details() {
+        let body = r#"{"error":{"message":"m","details":[{"@type":"x"},
+            {"metadata":{"quota_limit_value":"6000"}}]}}"#;
+        assert_eq!(quota_limit_note(body), " (quota limit value 6000)");
+        assert_eq!(quota_limit_note(r#"{"error":{"message":"m"}}"#), "");
+        assert_eq!(quota_limit_note("not json"), "");
     }
 
     #[test]
@@ -589,6 +664,62 @@ mod tests {
             Err(Error::Other(_))
         ));
         assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn each_folder_is_listed_with_its_own_query() {
+        let server = mock::serve(|_| (200, r#"{"messages":[{"id":"a"}]}"#.into())).await;
+        let api = mock::api(&server);
+        let inbox = Folder::inbox();
+        let spam = Folder::Label("SPAM".into());
+        api.list_message_ids(&inbox, None).await.unwrap();
+        api.list_message_ids(&spam, Some("tok")).await.unwrap();
+        api.list_message_ids(&Folder::Archive, None).await.unwrap();
+
+        let requests = server.requests.lock().unwrap().clone();
+        assert!(
+            requests[0].contains("labelIds=INBOX") && !requests[0].contains("includeSpamTrash")
+        );
+        assert!(
+            requests[1].contains("labelIds=SPAM")
+                && requests[1].contains("includeSpamTrash=true")
+                && requests[1].contains("pageToken=tok")
+        );
+        assert!(requests[2].contains("q=-in%3Ainbox") && !requests[2].contains("labelIds"));
+    }
+
+    #[tokio::test]
+    async fn history_reports_the_labels_a_change_left() {
+        let server = mock::serve(|_| {
+            (
+                200,
+                r#"{"history":[
+                    {"messagesAdded":[{"message":{"id":"a","labelIds":["INBOX"]}}]},
+                    {"labelsRemoved":[{"message":{"id":"b"}}]},
+                    {"messagesDeleted":[{"message":{"id":"c"}}]}],
+                   "historyId":"9"}"#
+                    .into(),
+            )
+        })
+        .await;
+        let page = mock::api(&server).history("1", None).await.unwrap();
+        let changed: Vec<_> = page
+            .changed
+            .iter()
+            .map(|c| (c.id.as_str(), c.label_ids.clone()))
+            .collect();
+        assert_eq!(
+            changed,
+            [("a", Some(vec!["INBOX".to_string()])), ("b", None)]
+        );
+        assert_eq!(page.deleted, ["c"]);
+    }
+
+    #[tokio::test]
+    async fn label_total_reads_the_message_count() {
+        let server = mock::serve(|_| (200, r#"{"id":"INBOX","messagesTotal":42}"#.into())).await;
+        assert_eq!(mock::api(&server).label_total("INBOX").await.unwrap(), 42);
+        assert!(server.requests.lock().unwrap()[0].starts_with("/labels/INBOX"));
     }
 
     #[tokio::test]

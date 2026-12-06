@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod config;
+pub mod folder;
 pub mod oauth;
 mod rate_limit;
 pub mod secrets;
@@ -11,6 +12,7 @@ mod test_support;
 
 use crate::db::{self, Account, Db};
 use api::Api;
+use folder::Folder;
 use log::info;
 use serde::{Serialize, Serializer};
 use std::{fmt, time::Duration};
@@ -80,11 +82,40 @@ pub enum Status {
     },
     SignedIn {
         email: String,
-        /// Messages in the mailbox, according to Gmail.
-        messages_total: u64,
-        /// Messages stored on this device so far.
-        messages_synced: i64,
+        /// Messages in the Inbox, according to Gmail.
+        inbox_total: u64,
+        folders: Vec<FolderInfo>,
     },
+}
+
+/// One folder as the UI shows it.
+#[derive(Serialize)]
+pub struct FolderInfo {
+    id: String,
+    name: String,
+    /// False until the first sync of the folder has finished.
+    synced: bool,
+    /// Messages of this folder stored on this device.
+    stored: i64,
+}
+
+async fn folder_infos(db: &Db, account_id: i64) -> Result<Vec<FolderInfo>, Error> {
+    Ok(db
+        .run(move |c| {
+            Folder::defaults()
+                .into_iter()
+                .map(|f| {
+                    let state = db::get_state(c, account_id, &f.state_key())?;
+                    Ok(FolderInfo {
+                        synced: state.as_deref() == Some("done"),
+                        stored: db::count_folder(c, account_id, &f.membership())?,
+                        id: f.id().to_string(),
+                        name: f.name().to_string(),
+                    })
+                })
+                .collect()
+        })
+        .await?)
 }
 
 fn http() -> Result<reqwest::Client, Error> {
@@ -128,11 +159,11 @@ async fn open_session(app: &tauri::AppHandle, account: &Account) -> Result<Api, 
     .await
 }
 
-async fn signed_in(db: &Db, id: i64, profile: api::Profile) -> Result<Status, Error> {
+async fn signed_in(db: &Db, api: &Api, id: i64, email: String) -> Result<Status, Error> {
     Ok(Status::SignedIn {
-        email: profile.email_address,
-        messages_total: profile.messages_total,
-        messages_synced: db.run(move |c| db::count_messages(c, id)).await?,
+        email,
+        inbox_total: api.label_total("INBOX").await?,
+        folders: folder_infos(db, id).await?,
     })
 }
 
@@ -142,7 +173,7 @@ pub async fn gmail_status(app: tauri::AppHandle, db: State<'_, Db>) -> Result<St
         return Ok(Status::SignedOut);
     };
     match open_session(&app, &account).await {
-        Ok(api) => signed_in(&db, account.id, api.profile().await?).await,
+        Ok(api) => signed_in(&db, &api, account.id, account.email).await,
         Err(Error::NeedsLogin) => Ok(Status::NeedsLogin {
             email: account.email,
         }),
@@ -187,13 +218,19 @@ pub async fn gmail_login(app: tauri::AppHandle, db: State<'_, Db>) -> Result<Sta
     blocking(move || secrets::save(id, &stored)).await?;
     info!("signed in account {id}");
 
-    signed_in(&db, id, profile).await
+    signed_in(&db, &api, id, profile.email_address).await
 }
 
-/// Syncs the signed-in account. Returns the number of messages stored on this device.
-/// Emits `gmail-sync-progress` with that number after every batch.
+/// Syncs one folder of the signed-in account (`folder` is a [`FolderInfo`] id) and returns the
+/// folders' new state. Emits `gmail-sync-progress` with the number of messages stored on this
+/// device after every batch.
 #[tauri::command]
-pub async fn gmail_sync(app: tauri::AppHandle, db: State<'_, Db>) -> Result<i64, Error> {
+pub async fn gmail_sync(
+    app: tauri::AppHandle,
+    db: State<'_, Db>,
+    folder: String,
+) -> Result<Vec<FolderInfo>, Error> {
+    let folder = Folder::parse(&folder)?;
     let account = db
         .run(|c| db::first_account(c))
         .await?
@@ -203,9 +240,8 @@ pub async fn gmail_sync(app: tauri::AppHandle, db: State<'_, Db>) -> Result<i64,
     let report = |stored_total: i64| {
         let _ = app.emit("gmail-sync-progress", stored_total);
     };
-    sync::sync_account(&api, &db, account.id, &report).await?;
-    let id = account.id;
-    Ok(db.run(move |c| db::count_messages(c, id)).await?)
+    sync::sync(&api, &db, account.id, &folder, &report).await?;
+    folder_infos(&db, account.id).await
 }
 
 /// Signs out and deletes the account and all its local mail.

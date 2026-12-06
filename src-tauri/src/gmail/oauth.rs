@@ -255,10 +255,16 @@ pub async fn refresh_access_token(
     .access_token)
 }
 
+#[cfg(not(test))]
+const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
+/// Tests never talk to Google: this host cannot resolve.
+#[cfg(test)]
+const REVOKE_URL: &str = "http://oauth.invalid/revoke";
+
 /// Best effort: tell Google the refresh token is dead.
 pub async fn revoke(http: &reqwest::Client, refresh_token: &str) {
     let _ = http
-        .post("https://oauth2.googleapis.com/revoke")
+        .post(REVOKE_URL)
         .form(&[("token", refresh_token)])
         .send()
         .await;

@@ -30,10 +30,12 @@ open the sign-in link in a private window. A browser extension or a multi-accoun
 
 ## Sync
 
-Press **Sync now** after signing in. The first sync downloads every header (sender, recipients, subject, date, labels, snippet), newest first.
+Press **Sync Inbox** after signing in. The first sync downloads the header (sender, recipients, subject, date, labels, snippet) of every Inbox message, newest first.
 If you close the app halfway, the next sync continues where it stopped. Later syncs only fetch what changed.
-If Gmail has forgotten the change history (after a long absence), Patra re-reads the whole mailbox to repair the local copy.
-Spam and trash are not synced. Bodies are not downloaded yet.
+If Gmail has forgotten the change history (after a long absence), Patra re-reads the stored mail and the Inbox to repair the local copy.
+
+Other folders (Archive, Sent, Drafts, Spam, Trash) sync only when you pick them in the folder menu and press **Sync**. Archive is mail in none of Inbox, Sent and Drafts.
+Bodies are not downloaded yet.
 
 Files (Linux):
 - Database: `~/.local/share/dev.patra.app/patra.db` (delete it to start over; Patra recreates it)

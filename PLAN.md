@@ -2,7 +2,7 @@
 
 Email client. Tauri (Rust) + SvelteKit (SPA mode, `adapter-static`, SSR off).
 Targets: Linux desktop, Android. Providers: Gmail REST API first, Fastmail JMAP later.
-Status: Phase 0 and Phase 1 (Linux only) done. Phase 2 is implemented and tested against a fake Gmail server. It has not been run against a real mailbox yet.
+Status: Phase 0 and Phase 1 (Linux only) done. Phase 2 is implemented and tested against a fake Gmail server. It has run against a real mailbox (1,003 messages).
 
 ## Decisions
 
@@ -94,9 +94,11 @@ Per-account key/value store for sync progress. It is not user data. Wiping it fo
 
 | key | value | written | read |
 |---|---|---|---|
-| `history_id` | Gmail `historyId` | start of initial sync, then after each incremental sync | incremental sync: `history.list(startHistoryId)` |
-| `initial_sync_state` | `pending` / `in_progress` / `done` | on state change | on app start: decides to resume, go incremental, or do nothing |
-| `initial_sync_page_token` | `messages.list` `nextPageToken` | in the same transaction as each committed batch | on resume: continue listing from here |
+| `history_id` | Gmail `historyId` | before the first folder sync lists anything, then after each incremental sync | incremental sync: `history.list(startHistoryId)` |
+| `folder:<id>:state` | absent / `in_progress` / `done` | when a folder sync starts and when it ends | decides to resume, refresh, or (Inbox only) go incremental |
+| `folder:<id>:page_token` | `messages.list` `nextPageToken` | after each completed page of a first folder sync | on resume: continue listing from here |
+
+`<id>` is a Gmail label id (`INBOX`, `SENT`, `SPAM`, ...) or `ARCHIVE`.
 
 Why key/value instead of columns on `accounts`: JMAP will need different keys (state strings per object type). New keys need no migration.
 
@@ -105,10 +107,10 @@ Multiple accounts: the primary key is `(account_id, key)`, so every account has 
 | account_id | key | value |
 |---|---|---|
 | 1 | `history_id` | `918273` |
-| 1 | `initial_sync_state` | `done` |
+| 1 | `folder:INBOX:state` | `done` |
 | 2 | `history_id` | `55120` |
-| 2 | `initial_sync_state` | `in_progress` |
-| 2 | `initial_sync_page_token` | `CAEQ...` |
+| 2 | `folder:INBOX:state` | `in_progress` |
+| 2 | `folder:INBOX:page_token` | `CAEQ...` |
 
 Rules:
 - Every read and write of `sync_state` takes an `account_id`. There are no global keys.
@@ -117,32 +119,48 @@ Rules:
 - Removing an account deletes its `sync_state` rows in `delete_account` (see Integrity rules).
 - Any global app setting (not tied to an account) goes in a separate `app_settings` table later, not in `sync_state`.
 
+### Folders
+A folder is a Gmail label, or Archive, which is a search. Only the Inbox syncs on its own. Every other folder syncs when the user opens it and presses sync.
+
+| Folder | Gmail listing | Local membership |
+|---|---|---|
+| Inbox, Sent, Drafts | `messages.list?labelIds=<id>` | has that label |
+| Spam, Trash | same, plus `includeSpamTrash=true` | has that label |
+| Archive | `messages.list?q=-in:inbox -in:sent -in:drafts` (searches leave out spam and trash) | has none of `INBOX`, `SENT`, `DRAFT`, `SPAM`, `TRASH` |
+
+- `Folder` (`gmail/folder.rs`) is the one place that defines both columns. The UI offers these six. User labels can be added later as `Folder::Label`.
+- Messages are stored once per account. A message can be in several folders. Folder membership is a query over `message_labels`, not a stored column.
+- The UI shows, per folder, whether its first sync has finished and how many messages are stored. For the Inbox it also shows Gmail's count (`labels.get(INBOX).messagesTotal`).
+
 ### Sync
-- Initial sync is newest-first, resumable, one SQLite transaction per batch of 100, upserts.
-- Initial sync is a reconcile against an empty DB. Same code path for resets and repair.
-- Reconcile: list all remote IDs, delete local rows missing remotely, fetch only missing IDs, refresh labels and flags.
-  - Initial sync (resumable): skips IDs already stored and saves the page token with each batch. The DB starts empty, so it deletes nothing.
-  - Repair after an expired `historyId` (not resumable): re-fetches every message so labels and flags are refreshed, then deletes local messages that were not listed. Expensive on a big mailbox, but rare.
-  - Both end with an orphan sweep.
 - Every sync run starts with `labels.list`, so labels are current before messages reference them.
 - Progress: the `gmail-sync-progress` event carries the number of stored messages after each batch.
 - The `Date` header is not requested. `messages.date` comes from `internalDate`.
-- Incremental: Gmail `history.list` from the stored `historyId`. Expired `historyId` (404) triggers reconcile.
 - Rate limits (429, 403 `rateLimitExceeded`): exponential backoff with jitter, cap about 60 s, honor `Retry-After`.
 
-Initial sync order:
-1. `users.getProfile`: get the email and the current `historyId`. Create the `accounts` row. Store `history_id` in `sync_state`. This happens BEFORE listing so changes made during the initial sync are replayed by the first incremental sync, not missed.
-2. `labels.list`: upsert labels.
-3. `messages.list` without `includeSpamTrash` (spam and trash are not synced; fetch them only on explicit request), newest-first, paginated. Page size 500. Incremental sync drops messages that carry the `SPAM` or `TRASH` label.
-4. For each page: fetch headers with `messages.get?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Bcc&metadataHeaders=Subject`, 4 requests in flight, and every request paced and adaptively slowed (see "Header fetching"). Skip IDs already stored.
-5. Store in batches of 100, one transaction each: upsert `messages`, replace `message_labels` for those messages. A rate-limit stall or a restart then loses at most 100 messages of work, not a whole page. When a page is complete, save its `nextPageToken` as `initial_sync_page_token`. A crash before that only repeats the current page, and "skip stored IDs" makes that cheap.
-6. After the last page: set `initial_sync_state = done`.
+Inbox (`sync` with the Inbox folder):
+1. First run: folder sync of the Inbox (below), then incremental sync in the same run.
+2. Later runs: incremental sync only.
+3. Incremental: Gmail `history.list` from the stored `historyId`.
+   - Messages already stored are always fetched again, so their labels and flags stay current in every folder.
+   - A message not stored is fetched only if the event says it carries `INBOX`. If Gmail does not say which labels it has, it is fetched to find out. A new message in another folder is not fetched.
+   - Deleted messages (and 404s) are removed locally.
+   - A message that carries `SPAM` or `TRASH` is removed locally, unless that folder was synced on request.
+4. Expired `historyId` (404) or a missing one triggers a repair: re-fetch every stored message and every Inbox message, remove those Gmail no longer has, then store the new `historyId`. Expensive on a big mailbox, but rare. Not resumable.
+
+Folder sync (first run, and any other folder):
+1. If there is no `history_id` yet, read it from `users.getProfile` BEFORE listing, so changes made during the listing are replayed by the next incremental sync, not missed.
+2. List the folder newest-first, page size 500. Fetch headers for the ids not stored yet (see "Header fetching").
+3. Store in batches of 100, one transaction each: upsert `messages`, replace `message_labels` for those messages. A rate-limit stall or a restart then loses at most 100 messages of work.
+4. First run only: when a page is complete, save its `nextPageToken`. A crash before that only repeats the current page, and "skip stored IDs" makes that cheap.
+5. Refresh (the folder is already `done`): start at the first page. After the last page, fetch again the stored messages of the folder that Gmail did not list. They moved to another folder (labels updated) or were deleted (404, removed).
+6. Orphan sweep, then set `folder:<id>:state = done`.
 
 Header fetching:
-- v1 uses concurrent single `messages.get` calls (4 in flight), paced to start one request per 100 ms (10 per second). Simple, no multipart parsing.
-- Quota: the 403 body on a real account reported 6,000 units per user per minute. `messages.get` costs 5, so the hard limit is 20 per second. A 50,000-message mailbox needs at least 42 minutes of fetching, about 83 minutes at our starting pace. The batch endpoint does not help: each call inside a batch still costs its units.
+- v1 uses concurrent single `messages.get` calls (4 in flight), paced to start one request per 200 ms (5 per second). Simple, no multipart parsing.
+- Quota: the 403 body on a real account reported 6,000 units per user per minute. `messages.get` costs 5, so that would allow 20 per second. In practice Gmail answered 403 after about 340 gets in a minute (5.7 per second): a 1,003-message sync at 10 per second ran about 35 s before the first 403, and 4.4 per second ran clean. A 50,000-message mailbox needs at least 2.5 hours at that ceiling. The batch endpoint does not help: each call inside a batch still costs its units. The 403 body's `quota_limit_value` is logged to settle the real number.
 - A rate-limit response pauses all requests (shared cool-down), not only the one that failed. The quota is per user, so the other requests in flight would be rejected too.
-- It also slows the pace by 50%, at most once per minute (the quota window), down to one request per second. On a real account, 14 requests per second and then 7 per second were both rejected even though 6,000 units per minute should allow 20, so the client adapts instead of trusting the documented number. Once a minute's budget is spent every request fails until the minute ends, so the retry wait starts at 4 s and doubles up to 60 s. The slower pace lasts until the app restarts.
+- It also slows the pace by 50%, at most once per minute (the quota window), down to one request per second. On a real account, 14 requests per second and then 7 per second were both rejected even though 6,000 units per minute should allow 20, so the client adapts instead of trusting the documented number. Once a minute's budget is spent every request fails until the minute ends, so the retry wait starts at 4 s and doubles up to 60 s. The slower pace lasts until the app restarts. Only the first 403 of a pause is logged as a warning.
 - Upgrade path: the Gmail batch endpoint (`POST https://www.googleapis.com/batch/gmail/v1`, `multipart/mixed`, up to 100 calls per request, but Google advises about 50). Fewer round trips, but needs a multipart request builder and response parser, and per-part error handling.
 - Isolate fetching behind one function (`fetch_metadata(ids) -> Vec<MessageMeta>`) with a code comment pointing at this section, so switching to batch touches one function.
 - UNVERIFIED: whether a stored `nextPageToken` stays valid after the app is closed for hours. If Gmail rejects it, restart listing from the top. The "skip stored IDs" step makes that cheap.
@@ -173,7 +191,7 @@ Header fetching:
 
 0. DONE. Skeleton spike: Tauri + SvelteKit builds and runs on Linux. Android OAuth question moved to after Phase 3.
 1. DONE (Linux). Gmail login: OAuth PKCE, keystore, README setup guide.
-2. IMPLEMENTED, not yet run on a real mailbox. Read-only sync: labels and headers into SQLite. (2 to 3 days)
+2. DONE, run on a real mailbox. Read-only sync: labels and headers into SQLite. (2 to 3 days)
    1. `db` module: connection setup (WAL), `rusqlite_migration`, schema above. (half a day)
    2. Integrity functions and their orphan test. (half a day)
    3. Account creation after OAuth, keystore key change to `gmail:<account_id>`. (1 to 2 hours)

@@ -1,15 +1,17 @@
 //! Gmail sync into SQLite. See PLAN.md, "Sync".
 //!
-//! One entry point, [`sync_account`], that is safe to call at any time:
-//! - First run: initial sync, newest first, resumable after a crash or restart.
-//! - Later runs: incremental sync from the stored `historyId`.
-//! - If Gmail no longer has that history (HTTP 404): a full reconcile repairs the local copy.
+//! One entry point, [`sync`], that is safe to call at any time. What it does depends on the folder:
+//! - Inbox: the first run is an initial sync (newest first, resumable after a crash or restart).
+//!   Later runs apply the changes Gmail recorded since the stored `historyId`. If Gmail no longer
+//!   has that history (HTTP 404), a repair re-reads everything stored plus the Inbox.
+//! - Any other folder: lists the folder and downloads what is not stored yet. It runs only when
+//!   asked. Messages already stored are still kept current by the Inbox's incremental sync.
 
-use super::{Error, api::Api};
+use super::{Error, api::Api, folder::Folder};
 use crate::db::{self, Db, key};
 use log::{info, warn};
 use rusqlite::Connection;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Messages stored per transaction. Small enough that an interruption (or a rate-limit stall) loses
 /// little work and progress shows up quickly, large enough to keep transactions cheap.
@@ -17,21 +19,40 @@ const BATCH_SIZE: usize = 100;
 const STATE_IN_PROGRESS: &str = "in_progress";
 const STATE_DONE: &str = "done";
 
-/// Brings the local copy of the account up to date.
+/// Brings the local copy of `folder` up to date.
 /// `on_progress` receives the number of stored messages after each batch.
-pub async fn sync_account(
+pub async fn sync(
+    api: &Api,
+    db: &Db,
+    account_id: i64,
+    folder: &Folder,
+    on_progress: &impl Fn(i64),
+) -> Result<(), Error> {
+    // Labels first, so the messages stored below can link to them.
+    let labels = api.labels().await?;
+    db.run(move |c| db::sync_labels(c, account_id, &labels))
+        .await?;
+
+    if *folder == Folder::inbox() {
+        sync_inbox(api, db, account_id, on_progress).await
+    } else {
+        sync_folder(api, db, account_id, folder, on_progress).await
+    }
+}
+
+async fn sync_inbox(
     api: &Api,
     db: &Db,
     account_id: i64,
     on_progress: &impl Fn(i64),
 ) -> Result<(), Error> {
-    let labels = api.labels().await?;
-    db.run(move |c| db::sync_labels(c, account_id, &labels))
-        .await?;
+    let inbox = Folder::inbox();
+    let state = folder_state(db, account_id, &inbox).await?;
+    if state.as_deref() != Some(STATE_DONE) {
+        sync_folder(api, db, account_id, &inbox, on_progress).await?;
+    }
 
-    initial_sync(api, db, account_id, on_progress).await?;
-
-    // Initial sync always stores a history id. If it is missing, the state is damaged: repair.
+    // The first sync always stores a history id. If it is missing, the state is damaged: repair.
     let start = db
         .run(move |c| db::get_state(c, account_id, key::HISTORY_ID))
         .await?;
@@ -41,51 +62,65 @@ pub async fn sync_account(
     };
     match result {
         Err(Error::NotFound) => {
-            warn!("account {account_id}: history is gone, running a full reconcile");
+            warn!("account {account_id}: history is gone, running a repair");
             repair(api, db, account_id, on_progress).await
         }
         other => other,
     }
 }
 
-/// Downloads all headers once. Does nothing when already done.
-async fn initial_sync(
+/// Downloads the headers of the messages in `folder` that are not stored yet.
+///
+/// - First run: newest first, one saved page token per page, so an interruption resumes there.
+///   The stored messages in a repeated page are skipped.
+/// - Later runs (state `done`) start from the first page. They also re-read the stored messages
+///   of the folder that Gmail did not list: those moved to another folder or were deleted.
+async fn sync_folder(
     api: &Api,
     db: &Db,
     account_id: i64,
+    folder: &Folder,
     on_progress: &impl Fn(i64),
 ) -> Result<(), Error> {
-    let state = db
-        .run(move |c| db::get_state(c, account_id, key::INITIAL_SYNC_STATE))
-        .await?;
-    match state.as_deref() {
-        Some(STATE_DONE) => return Ok(()),
-        Some(_) => info!("account {account_id}: resuming initial sync"),
-        None => {
-            // Read the history id BEFORE listing. Changes made while we list are then
-            // replayed by the incremental sync that follows, instead of being missed.
-            let profile = api.profile().await?;
-            db.run(move |c| {
-                let tx = c.transaction()?;
-                db::set_state(&tx, account_id, key::HISTORY_ID, &profile.history_id)?;
-                db::set_state(&tx, account_id, key::INITIAL_SYNC_STATE, STATE_IN_PROGRESS)?;
-                tx.commit()
-            })
-            .await?;
-            info!("account {account_id}: starting initial sync");
-        }
+    let state = folder_state(db, account_id, folder).await?;
+    let first_run = state.as_deref() != Some(STATE_DONE);
+    match state {
+        None => info!("account {account_id}: starting sync of {}", folder.name()),
+        Some(_) if first_run => info!("account {account_id}: resuming sync of {}", folder.name()),
+        Some(_) => info!("account {account_id}: refreshing {}", folder.name()),
     }
 
-    // Continue from the saved page token. The database started empty, so nothing needs deleting:
-    // messages deleted meanwhile arrive through the incremental sync that follows.
-    let mut page_token = db
-        .run(move |c| db::get_state(c, account_id, key::INITIAL_SYNC_PAGE_TOKEN))
+    // Read the history id BEFORE listing. Changes made while we list are then replayed by the
+    // next incremental sync, instead of being missed.
+    let known = db
+        .run(move |c| db::get_state(c, account_id, key::HISTORY_ID))
         .await?;
+    if known.is_none() {
+        let profile = api.profile().await?;
+        db.run(move |c| db::set_state(c, account_id, key::HISTORY_ID, &profile.history_id))
+            .await?;
+    }
+    if state.is_none() {
+        let state_key = folder.state_key();
+        db.run(move |c| db::set_state(c, account_id, &state_key, STATE_IN_PROGRESS))
+            .await?;
+    }
+
+    let token_key = folder.page_token_key();
+    let mut page_token = match first_run {
+        true => {
+            let key = token_key.clone();
+            db.run(move |c| db::get_state(c, account_id, &key)).await?
+        }
+        false => None,
+    };
+    let mut listed = HashSet::new();
     loop {
-        let page = api.list_message_ids(page_token.as_deref()).await?;
-        let listed = page.ids.clone();
+        let page = api.list_message_ids(folder, page_token.as_deref()).await?;
+        listed.extend(page.ids.iter().cloned());
+        let ids = page.ids.clone();
         let stored = db
-            .run(move |c| db::stored_remote_ids(c, account_id, &listed))
+            .run(move |c| db::stored_remote_ids(c, account_id, &ids))
             .await?;
         let wanted: Vec<String> = page
             .ids
@@ -97,32 +132,53 @@ async fn initial_sync(
         let Some(token) = page.next_page_token else {
             break;
         };
-        // The page is complete: remember where the next one starts. A crash before this point
-        // only repeats the current page, and the stored messages in it are skipped.
-        let saved = token.clone();
-        db.run(move |c| db::set_state(c, account_id, key::INITIAL_SYNC_PAGE_TOKEN, &saved))
-            .await?;
+        if first_run {
+            // The page is complete: remember where the next one starts. A crash before this
+            // point only repeats the current page.
+            let (key, saved) = (token_key.clone(), token.clone());
+            db.run(move |c| db::set_state(c, account_id, &key, &saved))
+                .await?;
+        }
         page_token = Some(token);
     }
 
+    if !first_run {
+        let membership = folder.clone();
+        let members = db
+            .run(move |c| db::folder_remote_ids(c, account_id, &membership.membership()))
+            .await?;
+        let left: Vec<String> = members
+            .into_iter()
+            .filter(|id| !listed.contains(id))
+            .collect();
+        store_batches(api, db, account_id, &left, on_progress).await?;
+    }
+
+    let state_key = folder.state_key();
     db.run(move |c| {
         sweep_orphans(c)?;
-        db::set_state(c, account_id, key::INITIAL_SYNC_STATE, STATE_DONE)?;
-        db::delete_state(c, account_id, key::INITIAL_SYNC_PAGE_TOKEN)
+        db::set_state(c, account_id, &state_key, STATE_DONE)?;
+        db::delete_state(c, account_id, &token_key)
     })
     .await?;
-    info!("account {account_id}: initial sync done");
+    info!("account {account_id}: {} is synced", folder.name());
     Ok(())
 }
 
 /// Applies the changes Gmail recorded since the stored history id.
 /// Returns `Error::NotFound` when Gmail has dropped that history.
+///
+/// Only the Inbox gets new messages here. Everything else is applied to what is already stored:
+/// other folders are synced on request, so a new message there is not fetched.
 async fn incremental(api: &Api, db: &Db, account_id: i64, start: String) -> Result<(), Error> {
-    let (mut changed, mut deleted) = (HashSet::new(), HashSet::new());
+    let inbox = Folder::inbox();
+    let mut changes: HashMap<String, Option<Vec<String>>> = HashMap::new();
+    let mut deleted = HashSet::new();
     let mut page_token: Option<String> = None;
     let latest = loop {
         let page = api.history(&start, page_token.as_deref()).await?;
-        changed.extend(page.changed);
+        // Events come oldest first, so the last one for a message says what its labels are now.
+        changes.extend(page.changed.into_iter().map(|c| (c.id, c.label_ids)));
         deleted.extend(page.deleted);
         match page.next_page_token {
             Some(token) => page_token = Some(token),
@@ -131,21 +187,40 @@ async fn incremental(api: &Api, db: &Db, account_id: i64, start: String) -> Resu
     };
 
     // A message added and then deleted inside the window needs no fetch.
-    changed.retain(|id| !deleted.contains(id));
-    let ids: Vec<String> = changed.into_iter().collect();
-    let fetched = api.fetch_metadata(&ids).await?;
+    changes.retain(|id, _| !deleted.contains(id));
+    // Fetch stored messages (to refresh them) and unknown ones that are, or may be, in the Inbox.
+    // When Gmail did not say what labels a change left, fetching is the only way to find out.
+    let ids: Vec<String> = changes.keys().cloned().collect();
+    let stored = db
+        .run(move |c| db::stored_remote_ids(c, account_id, &ids))
+        .await?;
+    let wanted: Vec<String> = changes
+        .into_iter()
+        .filter(|(id, labels)| {
+            stored.contains(id) || labels.as_ref().is_none_or(|l| inbox.contains(l))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    let fetched = api.fetch_metadata(&wanted).await?;
     let mut gone: Vec<String> = deleted.into_iter().collect();
     gone.extend(fetched.missing);
 
-    // Spam and trash are not synced. A message that moved there is dropped from the local copy,
-    // and one that arrived there is never stored.
-    let (excluded, found): (Vec<_>, Vec<_>) = fetched
-        .found
-        .into_iter()
-        .partition(|m| m.label_ids.iter().any(|l| l == "SPAM" || l == "TRASH"));
-    gone.extend(excluded.into_iter().map(|m| m.remote_id));
+    // Spam and trash are kept only if that folder was synced on request. Otherwise a message
+    // that moved there is dropped from the local copy, and one that arrived there is not stored.
+    let spam_synced = folder_state(db, account_id, &Folder::Label("SPAM".into()))
+        .await?
+        .is_some();
+    let trash_synced = folder_state(db, account_id, &Folder::Label("TRASH".into()))
+        .await?
+        .is_some();
+    let has = |m: &db::NewMessage, label: &str| m.label_ids.iter().any(|l| l == label);
+    let (found, dropped): (Vec<_>, Vec<_>) = fetched.found.into_iter().partition(|m| {
+        let hidden = (has(m, "SPAM") && !spam_synced) || (has(m, "TRASH") && !trash_synced);
+        !hidden && (stored.contains(&m.remote_id) || inbox.contains(&m.label_ids))
+    });
+    gone.extend(dropped.into_iter().map(|m| m.remote_id));
     info!(
-        "account {account_id}: incremental sync, {} updated, {} removed (deleted, spam or trash)",
+        "account {account_id}: incremental sync, {} updated, {} removed",
         found.len(),
         gone.len()
     );
@@ -160,40 +235,33 @@ async fn incremental(api: &Api, db: &Db, account_id: i64, start: String) -> Resu
     Ok(())
 }
 
-/// Full repair after Gmail dropped the history: re-reads every message to refresh labels and flags,
-/// then removes local messages Gmail no longer has. Not resumable: a crash starts over.
-/// Expensive on a big mailbox, but only needed after a long absence.
+/// Full repair after Gmail dropped the history: re-reads every stored message and every Inbox
+/// message to refresh labels and flags, and removes the ones Gmail no longer has. Not resumable:
+/// a crash starts over. Expensive on a big mailbox, but only needed after a long absence.
 async fn repair(
     api: &Api,
     db: &Db,
     account_id: i64,
     on_progress: &impl Fn(i64),
 ) -> Result<(), Error> {
-    // As in the initial sync, read the history id before listing.
+    // As in the first sync, read the history id before listing.
     let profile = api.profile().await?;
 
-    let mut listed = HashSet::new();
+    let inbox = Folder::inbox();
+    let mut ids = db.run(move |c| db::all_remote_ids(c, account_id)).await?;
     let mut page_token: Option<String> = None;
     loop {
-        let page = api.list_message_ids(page_token.as_deref()).await?;
-        listed.extend(page.ids.iter().cloned());
-        store_batches(api, db, account_id, &page.ids, on_progress).await?;
+        let page = api.list_message_ids(&inbox, page_token.as_deref()).await?;
+        ids.extend(page.ids);
         match page.next_page_token {
             Some(token) => page_token = Some(token),
             None => break,
         }
     }
+    let ids: Vec<String> = ids.into_iter().collect();
+    store_batches(api, db, account_id, &ids, on_progress).await?;
 
     db.run(move |c| {
-        let stale: Vec<String> = db::all_remote_ids(c, account_id)?
-            .into_iter()
-            .filter(|id| !listed.contains(id))
-            .collect();
-        info!(
-            "account {account_id}: removing {} messages deleted on the server",
-            stale.len()
-        );
-        db::delete_messages(c, account_id, &stale)?;
         sweep_orphans(c)?;
         db::set_state(c, account_id, key::HISTORY_ID, &profile.history_id)
     })
@@ -223,6 +291,12 @@ async fn store_batches(
         on_progress(stored_total);
     }
     Ok(())
+}
+
+/// `None` if the folder was never synced, else `in_progress` or `done`.
+async fn folder_state(db: &Db, account_id: i64, folder: &Folder) -> Result<Option<String>, Error> {
+    let key = folder.state_key();
+    Ok(db.run(move |c| db::get_state(c, account_id, &key)).await?)
 }
 
 /// Deletes dangling label links. Any found means a delete path skipped its cleanup: a bug.
@@ -269,6 +343,8 @@ mod tests {
         None
     }
 
+    const PROFILE: &str = r#"{"emailAddress":"me@example.com","historyId":"100"}"#;
+
     async fn setup(
         handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
     ) -> (mock::Server, Api, Db, i64) {
@@ -293,21 +369,37 @@ mod tests {
         ids
     }
 
-    async fn state(db: &Db, account: i64, key: &'static str) -> Option<String> {
-        db.run(move |c| db::get_state(c, account, key))
+    async fn state(db: &Db, account: i64, key: String) -> Option<String> {
+        db.run(move |c| db::get_state(c, account, &key))
             .await
             .unwrap()
     }
 
+    /// Marks the Inbox as fully synced, with this history id.
+    async fn inbox_done(db: &Db, account: i64, history_id: &'static str) {
+        db.run(move |c| {
+            db::set_state(c, account, key::HISTORY_ID, history_id)?;
+            db::set_state(c, account, &Folder::inbox().state_key(), STATE_DONE)
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn store(db: &Db, account: i64, id: &'static str) {
+        db.run(move |c| db::upsert_messages(c, account, &[mock::stored_message(id)]))
+            .await
+            .unwrap();
+    }
+
+    fn requests(server: &mock::Server) -> Vec<String> {
+        server.requests.lock().unwrap().clone()
+    }
+
     #[tokio::test]
-    async fn initial_sync_pages_through_the_mailbox_then_goes_incremental() {
+    async fn initial_inbox_sync_pages_through_the_inbox_then_goes_incremental() {
         let (server, api, db, account) = setup(|t| {
             if t.starts_with("/profile") {
-                return (
-                    200,
-                    r#"{"emailAddress":"me@example.com","messagesTotal":3,"historyId":"100"}"#
-                        .into(),
-                );
+                return (200, PROFILE.into());
             }
             if t.starts_with("/messages?") && t.contains("pageToken=p2") {
                 return (200, r#"{"messages":[{"id":"m3"}]}"#.into());
@@ -325,8 +417,9 @@ mod tests {
         })
         .await;
         let progress = AtomicI64::new(0);
+        let inbox = Folder::inbox();
 
-        sync_account(&api, &db, account, &|n| {
+        sync(&api, &db, account, &inbox, &|n| {
             progress.store(n, Ordering::Relaxed)
         })
         .await
@@ -334,25 +427,26 @@ mod tests {
 
         assert_eq!(ids(&db, account).await, ["m1", "m2", "m3"]);
         assert_eq!(progress.load(Ordering::Relaxed), 3);
+        assert!(
+            requests(&server)
+                .iter()
+                .any(|t| t.starts_with("/messages?") && t.contains("labelIds=INBOX")),
+            "only the Inbox is listed"
+        );
         assert_eq!(
-            state(&db, account, key::HISTORY_ID).await.as_deref(),
+            state(&db, account, key::HISTORY_ID.into()).await.as_deref(),
             Some("105")
         );
         assert_eq!(
-            state(&db, account, key::INITIAL_SYNC_STATE)
-                .await
-                .as_deref(),
+            state(&db, account, inbox.state_key()).await.as_deref(),
             Some("done")
         );
-        assert_eq!(
-            state(&db, account, key::INITIAL_SYNC_PAGE_TOKEN).await,
-            None
-        );
+        assert_eq!(state(&db, account, inbox.page_token_key()).await, None);
 
         // A second run does no initial sync: no profile call, no listing.
         server.requests.lock().unwrap().clear();
-        sync_account(&api, &db, account, &|_| {}).await.unwrap();
-        let again = server.requests.lock().unwrap().clone();
+        sync(&api, &db, account, &inbox, &|_| {}).await.unwrap();
+        let again = requests(&server);
         assert!(
             again
                 .iter()
@@ -373,22 +467,24 @@ mod tests {
             common(t).unwrap_or((500, String::new()))
         })
         .await;
-        db.run(move |c| {
-            db::set_state(c, account, key::HISTORY_ID, "100")?;
-            db::set_state(c, account, key::INITIAL_SYNC_STATE, "in_progress")?;
-            db::set_state(c, account, key::INITIAL_SYNC_PAGE_TOKEN, "p2")
+        let inbox = Folder::inbox();
+        db.run({
+            let inbox = inbox.clone();
+            move |c| {
+                db::set_state(c, account, key::HISTORY_ID, "100")?;
+                db::set_state(c, account, &inbox.state_key(), "in_progress")?;
+                db::set_state(c, account, &inbox.page_token_key(), "p2")
+            }
         })
         .await
         .unwrap();
         // m2 was stored just before the interruption.
-        db.run(move |c| db::upsert_messages(c, account, &[mock::stored_message("m2")]))
-            .await
-            .unwrap();
+        store(&db, account, "m2").await;
 
-        sync_account(&api, &db, account, &|_| {}).await.unwrap();
+        sync(&api, &db, account, &inbox, &|_| {}).await.unwrap();
 
         assert_eq!(ids(&db, account).await, ["m2", "m3"]);
-        let requests = server.requests.lock().unwrap().clone();
+        let requests = requests(&server);
         assert!(requests.iter().any(|t| t.starts_with("/messages/m3")));
         assert!(
             !requests.iter().any(|t| t.starts_with("/messages/m2")),
@@ -418,12 +514,7 @@ mod tests {
             common(t).unwrap_or((500, String::new()))
         })
         .await;
-        db.run(move |c| {
-            db::set_state(c, account, key::HISTORY_ID, "100")?;
-            db::set_state(c, account, key::INITIAL_SYNC_STATE, "done")
-        })
-        .await
-        .unwrap();
+        inbox_done(&db, account, "100").await;
         for id in ["m1", "m2"] {
             db.run(move |c| {
                 let mut m = mock::stored_message(id);
@@ -434,7 +525,9 @@ mod tests {
             .unwrap();
         }
 
-        sync_account(&api, &db, account, &|_| {}).await.unwrap();
+        sync(&api, &db, account, &Folder::inbox(), &|_| {})
+            .await
+            .unwrap();
 
         assert_eq!(
             ids(&db, account).await,
@@ -453,9 +546,42 @@ mod tests {
             .unwrap();
         assert_eq!(subject, "subject m2", "label change refreshes the row");
         assert_eq!(
-            state(&db, account, key::HISTORY_ID).await.as_deref(),
+            state(&db, account, key::HISTORY_ID.into()).await.as_deref(),
             Some("120")
         );
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_only_adds_new_messages_that_are_in_the_inbox() {
+        let (server, api, db, account) = setup(|t| {
+            if t.starts_with("/history?startHistoryId=100") {
+                return (
+                    200,
+                    r#"{"history":[
+                        {"messagesAdded":[{"message":{"id":"sent-1","labelIds":["SENT"]}},
+                                          {"message":{"id":"inbox-1","labelIds":["INBOX","UNREAD"]}}]},
+                        {"labelsAdded":[{"message":{"id":"m1","labelIds":["IMPORTANT"]}}]}],
+                       "historyId":"120"}"#
+                        .into(),
+                );
+            }
+            common(t).unwrap_or((500, String::new()))
+        })
+        .await;
+        inbox_done(&db, account, "100").await;
+        store(&db, account, "m1").await;
+
+        sync(&api, &db, account, &Folder::inbox(), &|_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(ids(&db, account).await, ["inbox-1", "m1"]);
+        let requests = requests(&server);
+        assert!(
+            !requests.iter().any(|t| t.starts_with("/messages/sent-1")),
+            "a new message outside the Inbox is not fetched: {requests:?}"
+        );
+        assert!(requests.iter().any(|t| t.starts_with("/messages/m1")));
     }
 
     #[tokio::test]
@@ -474,21 +600,46 @@ mod tests {
             common(t).unwrap_or((500, String::new()))
         })
         .await;
-        db.run(move |c| {
-            db::set_state(c, account, key::HISTORY_ID, "100")?;
-            db::set_state(c, account, key::INITIAL_SYNC_STATE, "done")?;
-            db::upsert_messages(c, account, &[mock::stored_message("spam-moved")])
-        })
-        .await
-        .unwrap();
+        inbox_done(&db, account, "100").await;
+        store(&db, account, "spam-moved").await;
 
-        sync_account(&api, &db, account, &|_| {}).await.unwrap();
+        sync(&api, &db, account, &Folder::inbox(), &|_| {})
+            .await
+            .unwrap();
 
         assert_eq!(ids(&db, account).await, ["m4"]);
     }
 
     #[tokio::test]
-    async fn expired_history_triggers_a_full_reconcile() {
+    async fn incremental_sync_keeps_spam_once_the_spam_folder_was_synced() {
+        let (_server, api, db, account) = setup(|t| {
+            if t.starts_with("/history?startHistoryId=100") {
+                return (
+                    200,
+                    r#"{"history":[{"labelsAdded":[{"message":{"id":"spam-moved"}}]}],
+                       "historyId":"120"}"#
+                        .into(),
+                );
+            }
+            common(t).unwrap_or((500, String::new()))
+        })
+        .await;
+        inbox_done(&db, account, "100").await;
+        store(&db, account, "spam-moved").await;
+        let spam = Folder::Label("SPAM".into());
+        db.run(move |c| db::set_state(c, account, &spam.state_key(), STATE_DONE))
+            .await
+            .unwrap();
+
+        sync(&api, &db, account, &Folder::inbox(), &|_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(ids(&db, account).await, ["spam-moved"]);
+    }
+
+    #[tokio::test]
+    async fn expired_history_triggers_a_repair() {
         let (_server, api, db, account) = setup(|t| {
             if t.starts_with("/history?") {
                 return (404, r#"{"error":{"code":404}}"#.into());
@@ -496,8 +647,7 @@ mod tests {
             if t.starts_with("/profile") {
                 return (
                     200,
-                    r#"{"emailAddress":"me@example.com","messagesTotal":2,"historyId":"900"}"#
-                        .into(),
+                    r#"{"emailAddress":"me@example.com","historyId":"900"}"#.into(),
                 );
             }
             if t.starts_with("/messages?") {
@@ -506,28 +656,129 @@ mod tests {
             common(t).unwrap_or((500, String::new()))
         })
         .await;
-        db.run(move |c| {
-            db::set_state(c, account, key::HISTORY_ID, "1")?;
-            db::set_state(c, account, key::INITIAL_SYNC_STATE, "done")
-        })
-        .await
-        .unwrap();
-        for id in ["m1", "stale"] {
-            db.run(move |c| db::upsert_messages(c, account, &[mock::stored_message(id)]))
-                .await
-                .unwrap();
+        inbox_done(&db, account, "1").await;
+        for id in ["m1", "gone-stale", "elsewhere"] {
+            store(&db, account, id).await;
         }
 
-        sync_account(&api, &db, account, &|_| {}).await.unwrap();
+        sync(&api, &db, account, &Folder::inbox(), &|_| {})
+            .await
+            .unwrap();
 
         assert_eq!(
             ids(&db, account).await,
-            ["m1"],
-            "stale removed, message deleted mid-listing skipped"
+            ["elsewhere", "m1"],
+            "deleted messages are removed, stored messages outside the Inbox are kept"
         );
         assert_eq!(
-            state(&db, account, key::HISTORY_ID).await.as_deref(),
+            state(&db, account, key::HISTORY_ID.into()).await.as_deref(),
             Some("900")
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_is_listed_by_search_and_syncing_it_leaves_the_inbox_alone() {
+        let (server, api, db, account) = setup(|t| {
+            if t.starts_with("/profile") {
+                return (200, PROFILE.into());
+            }
+            if t.starts_with("/messages?") {
+                return (200, r#"{"messages":[{"id":"a1"},{"id":"a2"}]}"#.into());
+            }
+            common(t).unwrap_or((500, String::new()))
+        })
+        .await;
+
+        sync(&api, &db, account, &Folder::Archive, &|_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(ids(&db, account).await, ["a1", "a2"]);
+        let list = requests(&server)
+            .into_iter()
+            .find(|t| t.starts_with("/messages?"))
+            .unwrap();
+        assert!(list.contains("q=-in%3Ainbox"), "{list}");
+        assert!(!list.contains("labelIds"), "{list}");
+        assert_eq!(
+            state(&db, account, Folder::Archive.state_key())
+                .await
+                .as_deref(),
+            Some("done")
+        );
+        assert_eq!(state(&db, account, Folder::inbox().state_key()).await, None);
+        assert_eq!(
+            state(&db, account, key::HISTORY_ID.into()).await.as_deref(),
+            Some("100"),
+            "the history id is set before the first listing"
+        );
+    }
+
+    #[tokio::test]
+    async fn refreshing_a_folder_updates_members_that_left_it_and_removes_deleted_ones() {
+        let (server, api, db, account) = setup(|t| {
+            if t.starts_with("/messages?") {
+                return (200, r#"{"messages":[{"id":"a1"}]}"#.into());
+            }
+            common(t).unwrap_or((500, String::new()))
+        })
+        .await;
+        inbox_done(&db, account, "100").await;
+        db.run(move |c| db::set_state(c, account, &Folder::Archive.state_key(), STATE_DONE))
+            .await
+            .unwrap();
+        // All three have no labels, so they are in the Archive. Gmail lists only a1: a-moved is now
+        // in the Inbox (its fetched labels say so) and gone-a was deleted.
+        for id in ["a1", "a-moved", "gone-a"] {
+            store(&db, account, id).await;
+        }
+
+        sync(&api, &db, account, &Folder::Archive, &|_| {})
+            .await
+            .unwrap();
+
+        assert_eq!(ids(&db, account).await, ["a-moved", "a1"]);
+        let archived = db
+            .run(move |c| db::count_folder(c, account, &Folder::Archive.membership()))
+            .await
+            .unwrap();
+        assert_eq!(archived, 1, "a-moved left the Archive");
+        assert!(
+            !requests(&server)
+                .iter()
+                .any(|t| t.starts_with("/messages/a1")),
+            "a listed, stored message is not fetched again"
+        );
+    }
+
+    #[tokio::test]
+    async fn spam_is_listed_with_spam_and_trash_included() {
+        let (server, api, db, account) = setup(|t| {
+            if t.starts_with("/profile") {
+                return (200, PROFILE.into());
+            }
+            if t.starts_with("/messages?") {
+                return (200, r#"{"messages":[{"id":"spam-1"}]}"#.into());
+            }
+            common(t).unwrap_or((500, String::new()))
+        })
+        .await;
+        let spam = Folder::Label("SPAM".into());
+
+        sync(&api, &db, account, &spam, &|_| {}).await.unwrap();
+
+        let list = requests(&server)
+            .into_iter()
+            .find(|t| t.starts_with("/messages?"))
+            .unwrap();
+        assert!(
+            list.contains("labelIds=SPAM") && list.contains("includeSpamTrash=true"),
+            "{list}"
+        );
+        assert_eq!(ids(&db, account).await, ["spam-1"]);
+        assert_eq!(
+            state(&db, account, spam.state_key()).await.as_deref(),
+            Some("done")
         );
     }
 }

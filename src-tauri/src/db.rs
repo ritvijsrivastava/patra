@@ -6,7 +6,9 @@
 //! parents. `PRAGMA foreign_keys` is never turned on. Do not run `DELETE` anywhere else.
 
 use log::warn;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, params, params_from_iter, types::Value,
+};
 use rusqlite_migration::{M, Migrations};
 use std::{
     collections::{HashMap, HashSet},
@@ -15,14 +17,11 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-/// Keys used in the `sync_state` table. See PLAN.md, "`sync_state`".
+/// Key in the `sync_state` table for the mailbox-wide sync position. See PLAN.md, "`sync_state`".
+/// Per-folder keys are built by the provider module that knows its folders.
 pub mod key {
     /// Gmail `historyId`: the point incremental sync continues from.
     pub const HISTORY_ID: &str = "history_id";
-    /// Absent (pending), `in_progress` or `done`.
-    pub const INITIAL_SYNC_STATE: &str = "initial_sync_state";
-    /// `nextPageToken` of the `messages.list` page to fetch next.
-    pub const INITIAL_SYNC_PAGE_TOKEN: &str = "initial_sync_page_token";
 }
 
 /// Schema version 1. Add later changes as new `M::up` entries in [`migrations`]; never edit this one.
@@ -150,6 +149,46 @@ pub struct NewMessage {
     pub is_read: bool,
     pub is_starred: bool,
     pub label_ids: Vec<String>,
+}
+
+/// Which stored messages a folder holds, described by label remote ids.
+pub enum Membership<'a> {
+    /// Carries this label.
+    HasLabel(&'a str),
+    /// Carries none of these labels.
+    HasNoneOf(&'a [&'a str]),
+}
+
+impl Membership<'_> {
+    /// Whether a message with these labels is in the folder.
+    pub fn matches(&self, labels: &[String]) -> bool {
+        match self {
+            Membership::HasLabel(label) => labels.iter().any(|l| l == label),
+            Membership::HasNoneOf(excluded) => {
+                !labels.iter().any(|l| excluded.contains(&l.as_str()))
+            }
+        }
+    }
+
+    /// The `WHERE` condition on `messages m` that selects the folder's messages, with its parameters.
+    fn filter(&self, account_id: i64) -> (String, Vec<Value>) {
+        let (negate, labels) = match self {
+            Membership::HasLabel(label) => ("", vec![*label]),
+            Membership::HasNoneOf(labels) => ("NOT ", labels.to_vec()),
+        };
+        let marks: Vec<String> = (2..2 + labels.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "m.account_id = ?1 AND {negate}EXISTS (
+                SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id
+                WHERE ml.message_id = m.id AND l.remote_id IN ({}))",
+            marks.join(", ")
+        );
+        let params = [Value::Integer(account_id)]
+            .into_iter()
+            .chain(labels.into_iter().map(|l| Value::Text(l.to_string())))
+            .collect();
+        (sql, params)
+    }
 }
 
 // ---- accounts -------------------------------------------------------------------------------
@@ -350,6 +389,34 @@ pub fn stored_remote_ids(
 pub fn all_remote_ids(conn: &Connection, account_id: i64) -> rusqlite::Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT remote_id FROM messages WHERE account_id = ?1")?;
     stmt.query_map([account_id], |r| r.get(0))?.collect()
+}
+
+/// Remote ids of the stored messages that are in the folder.
+pub fn folder_remote_ids(
+    conn: &Connection,
+    account_id: i64,
+    folder: &Membership,
+) -> rusqlite::Result<HashSet<String>> {
+    let (filter, params) = folder.filter(account_id);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.remote_id FROM messages m WHERE {filter}"
+    ))?;
+    stmt.query_map(params_from_iter(params), |r| r.get(0))?
+        .collect()
+}
+
+/// How many stored messages are in the folder.
+pub fn count_folder(
+    conn: &Connection,
+    account_id: i64,
+    folder: &Membership,
+) -> rusqlite::Result<i64> {
+    let (filter, params) = folder.filter(account_id);
+    conn.query_row(
+        &format!("SELECT count(*) FROM messages m WHERE {filter}"),
+        params_from_iter(params),
+        |r| r.get(0),
+    )
 }
 
 pub fn count_messages(conn: &Connection, account_id: i64) -> rusqlite::Result<i64> {
@@ -567,6 +634,35 @@ mod tests {
             Some("2")
         );
         assert_eq!(sweep_orphans(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn folder_queries_follow_the_membership_rule() {
+        let (mut conn, account) = seeded(); // m1: INBOX, STARRED. m2: INBOX.
+        upsert_messages(
+            &mut conn,
+            account,
+            &[message("m3", &[]), message("m4", &["STARRED"])],
+        )
+        .unwrap();
+        let ids = |m: Membership| folder_remote_ids(&conn, account, &m).unwrap();
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+
+        assert_eq!(ids(Membership::HasLabel("STARRED")), set(&["m1", "m4"]));
+        assert_eq!(
+            ids(Membership::HasNoneOf(&["INBOX", "SENT"])),
+            set(&["m3", "m4"])
+        );
+        assert_eq!(
+            count_folder(&conn, account, &Membership::HasNoneOf(&["INBOX"])).unwrap(),
+            2
+        );
+        assert!(ids(Membership::HasLabel("NOPE")).is_empty());
+        assert_eq!(
+            count_folder(&conn, account + 1, &Membership::HasLabel("INBOX")).unwrap(),
+            0,
+            "other accounts are not counted"
+        );
     }
 
     #[test]

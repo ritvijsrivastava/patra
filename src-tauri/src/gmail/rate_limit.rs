@@ -4,11 +4,11 @@
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Starting time between request starts: 10 requests per second. `messages.get` costs 5 quota
-/// units and one real account reported a limit of 6,000 units per user per minute (20 gets per
-/// second at most), but 14 per second was still rejected. Rather than guess the true limit, start
-/// here and slow down whenever Gmail pushes back (see [`Pacing::slow_down`]).
-const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(100);
+/// Starting time between request starts: 5 requests per second. On a real mailbox Gmail answered
+/// 403 after about 340 `messages.get` calls in a minute (5.7 per second), far below the 20 per
+/// second that 6,000 units per minute would allow. Start under that and slow down whenever Gmail
+/// pushes back anyway (see [`Pacing::slow_down`]).
+const MIN_REQUEST_INTERVAL: Duration = Duration::from_millis(200);
 /// Slowest pace the client will fall back to: one request per second.
 const MAX_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 /// The quota window is one minute, so the pace is adjusted at most once per minute.
@@ -25,6 +25,8 @@ pub struct Pacing {
     interval: Duration,
     /// When the interval was last increased.
     last_slow_down: Option<Instant>,
+    /// No request may start before this, after a rate-limit response.
+    paused_until: Instant,
 }
 
 impl Pacing {
@@ -33,6 +35,7 @@ impl Pacing {
             next_start: Instant::now(),
             interval: MIN_REQUEST_INTERVAL,
             last_slow_down: None,
+            paused_until: Instant::now(),
         }
     }
 
@@ -49,9 +52,14 @@ impl Pacing {
         at
     }
 
-    /// No request may start for `wait`.
-    pub fn hold_off(&mut self, wait: Duration) {
-        self.next_start = self.next_start.max(Instant::now() + wait);
+    /// No request may start for `wait`. Returns true if this starts a new pause, false if one
+    /// was already running (requests in flight fail together, so most calls are the latter).
+    pub fn hold_off(&mut self, wait: Duration) -> bool {
+        let now = Instant::now();
+        let new_pause = self.paused_until <= now;
+        self.paused_until = self.paused_until.max(now + wait);
+        self.next_start = self.next_start.max(self.paused_until);
+        new_pause
     }
 
     /// Increases the interval by 50%, at most once per [`SLOW_DOWN_COOLDOWN`]. The quota is
@@ -149,12 +157,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_first_rate_limit_of_a_pause_is_new() {
+        let mut pacing = Pacing::new();
+        assert!(pacing.hold_off(Duration::from_secs(5)));
+        assert!(!pacing.hold_off(Duration::from_secs(2)));
+        assert!(pacing.reserve() > Instant::now() + Duration::from_secs(4));
+    }
+
+    #[tokio::test]
     async fn slowing_down_happens_once_per_cooldown_and_is_capped() {
-        let mut pacing = Pacing {
-            next_start: Instant::now(),
-            interval: Duration::from_millis(100),
-            last_slow_down: None,
-        };
+        let mut pacing = Pacing::new();
+        pacing.set_interval(Duration::from_millis(100));
         assert_eq!(pacing.slow_down(), Some(Duration::from_millis(150)));
         // Failures right after the change come from the spent minute, not from the new pace.
         assert_eq!(pacing.slow_down(), None);

@@ -3,15 +3,23 @@
   import { listen } from "@tauri-apps/api/event";
   import { onMount } from "svelte";
 
+  type Folder = { id: string; name: string; synced: boolean; stored: number };
   type Status =
     | { state: "signed_out" }
     | { state: "needs_login"; email: string }
-    | { state: "signed_in"; email: string; messages_total: number; messages_synced: number };
+    | { state: "signed_in"; email: string; inbox_total: number; folders: Folder[] };
 
   let status = $state<Status | null>(null);
   let busy = $state<"" | "status" | "login" | "sync" | "logout">("");
   let error = $state("");
   let authUrl = $state("");
+  let selectedId = $state("INBOX");
+  /** Messages stored on this device, live while a sync runs. */
+  let stored = $state<number | null>(null);
+
+  const selected = $derived(
+    status?.state === "signed_in" ? status.folders.find((f) => f.id === selectedId) : undefined,
+  );
 
   async function run(task: typeof busy, action: () => Promise<void>) {
     busy = task;
@@ -23,6 +31,7 @@
     } finally {
       busy = "";
       authUrl = "";
+      stored = null;
     }
   }
 
@@ -36,8 +45,8 @@
     });
   const sync = () =>
     run("sync", async () => {
-      const stored = await invoke<number>("gmail_sync");
-      if (status?.state === "signed_in") status.messages_synced = stored;
+      const folders = await invoke<Folder[]>("gmail_sync", { folder: selectedId });
+      if (status?.state === "signed_in") status.folders = folders;
     });
   const logout = () =>
     run("logout", async () => {
@@ -48,9 +57,7 @@
   onMount(() => {
     refresh();
     const unlistenUrl = listen<string>("gmail-auth-url", (e) => (authUrl = e.payload));
-    const unlistenSync = listen<number>("gmail-sync-progress", (e) => {
-      if (status?.state === "signed_in") status.messages_synced = e.payload;
-    });
+    const unlistenSync = listen<number>("gmail-sync-progress", (e) => (stored = e.payload));
     return () => {
       unlistenUrl.then((f) => f());
       unlistenSync.then((f) => f());
@@ -66,14 +73,29 @@
     {#if status === null}
       <p>Checking…</p>
     {:else if status.state === "signed_in"}
+      <p>Signed in as <strong>{status.email}</strong></p>
       <p>
-        Signed in as <strong>{status.email}</strong>
-        ({status.messages_total.toLocaleString()} messages)
+        <select bind:value={selectedId} disabled={busy !== ""}>
+          {#each status.folders as folder (folder.id)}
+            <option value={folder.id}>{folder.name}</option>
+          {/each}
+        </select>
+        <button onclick={sync} disabled={busy !== ""}>
+          {busy === "sync" ? "Syncing…" : `Sync ${selected?.name ?? ""}`}
+        </button>
       </p>
-      <p>Stored on this device: {status.messages_synced.toLocaleString()}</p>
-      <button onclick={sync} disabled={busy !== ""}>
-        {busy === "sync" ? "Syncing…" : "Sync now"}
-      </button>
+      {#if selected}
+        <p>
+          {#if !selected.synced}
+            Not synced yet.
+          {/if}
+          Stored on this device: {selected.stored.toLocaleString()}
+          {#if selected.id === "INBOX"}
+            of {status.inbox_total.toLocaleString()} in Gmail
+          {/if}
+        </p>
+      {/if}
+      {#if stored !== null}<p class="small">{stored.toLocaleString()} messages stored in total</p>{/if}
       <button onclick={logout} disabled={busy !== ""}>Sign out</button>
     {:else}
       {#if status.state === "needs_login"}
