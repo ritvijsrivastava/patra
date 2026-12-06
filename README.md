@@ -3,7 +3,7 @@
 A local-first email client for Linux and Android, built with Tauri (Rust) and SvelteKit.
 Gmail first, Fastmail (JMAP) later. Design notes are in [PLAN.md](PLAN.md).
 
-Status: early development. Read-only Gmail sign-in works on Linux.
+Status: early development. On Linux you can sign in with Gmail and sync all message headers into a local SQLite database. There is no message list yet.
 
 ## Gmail setup (bring your own Google credentials)
 
@@ -27,6 +27,20 @@ Google shows an "unverified app" warning at first sign-in. Click Advanced, then 
 
 If Google shows "Something went wrong" (`accounts.google.com/info/unknownerror`) and your console settings are correct,
 open the sign-in link in a private window. A browser extension or a multi-account session can cause it.
+
+## Sync
+
+Press **Sync now** after signing in. The first sync downloads every header (sender, recipients, subject, date, labels, snippet), newest first.
+If you close the app halfway, the next sync continues where it stopped. Later syncs only fetch what changed.
+If Gmail has forgotten the change history (after a long absence), Patra re-reads the whole mailbox to repair the local copy.
+Spam and trash are not synced. Bodies are not downloaded yet.
+
+Files (Linux):
+- Database: `~/.local/share/dev.patra.app/patra.db` (delete it to start over; Patra recreates it)
+- Sign-in: Secret Service keystore, one entry per account
+- Logs: printed to the terminal in `npm run tauri dev`, and written to the app log directory
+
+Sign out removes the account and all its local mail.
 
 ## Develop
 

@@ -12,7 +12,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-pub const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn random_b64(bytes: usize) -> Result<String, Error> {
@@ -30,7 +30,7 @@ pub struct Pkce {
     pub challenge: String,
 }
 
-pub fn challenge_for(verifier: &str) -> String {
+fn challenge_for(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
@@ -38,7 +38,10 @@ impl Pkce {
     pub fn new() -> Result<Self, Error> {
         let verifier = random_b64(32)?; // 43 chars, within RFC 7636's 43..=128
         let challenge = challenge_for(&verifier);
-        Ok(Self { verifier, challenge })
+        Ok(Self {
+            verifier,
+            challenge,
+        })
     }
 }
 
@@ -49,7 +52,7 @@ pub fn auth_url(
     challenge: &str,
 ) -> Result<String, Error> {
     let mut url = url::Url::parse(&cfg.auth_uri)
-        .map_err(|e| Error::NotConfigured(format!("bad auth_uri: {e}")))?;
+        .map_err(|e| Error::Other(format!("bad auth_uri in google_client.json: {e}")))?;
     url.query_pairs_mut()
         .append_pair("client_id", &cfg.client_id)
         .append_pair("redirect_uri", redirect_uri)
@@ -65,13 +68,13 @@ pub fn auth_url(
 }
 
 #[derive(Debug, PartialEq)]
-pub enum Callback {
+enum Callback {
     Code { code: String, state: String },
     Denied(String),
     Other,
 }
 
-pub fn parse_request_line(line: &str) -> Callback {
+fn parse_request_line(line: &str) -> Callback {
     let mut parts = line.split_whitespace();
     let (Some("GET"), Some(target)) = (parts.next(), parts.next()) else {
         return Callback::Other;
@@ -124,7 +127,10 @@ async fn read_request_line(sock: &mut TcpStream) -> Option<String> {
         Some(())
     };
     tokio::time::timeout(READ_TIMEOUT, read).await.ok()??;
-    String::from_utf8_lossy(&buf[..n]).lines().next().map(str::to_owned)
+    String::from_utf8_lossy(&buf[..n])
+        .lines()
+        .next()
+        .map(str::to_owned)
 }
 
 const PAGE: &str = "<!doctype html><meta charset=utf-8><title>Patra</title>\
@@ -139,16 +145,33 @@ pub async fn wait_for_code(listener: &TcpListener, expected_state: &str) -> Resu
         };
         match parse_request_line(&line) {
             Callback::Code { code, state } if state == expected_state => {
-                respond(sock, "200 OK", &format!("{PAGE}Signed in. You can close this tab.</p>")).await;
+                respond(
+                    sock,
+                    "200 OK",
+                    &format!("{PAGE}Signed in. You can close this tab.</p>"),
+                )
+                .await;
                 return Ok(code);
             }
             Callback::Code { .. } => {
-                respond(sock, "400 Bad Request", &format!("{PAGE}Sign-in failed: state mismatch.</p>")).await;
+                respond(
+                    sock,
+                    "400 Bad Request",
+                    &format!("{PAGE}Sign-in failed: state mismatch.</p>"),
+                )
+                .await;
                 return Err(Error::Other("state mismatch in OAuth redirect".into()));
             }
             Callback::Denied(reason) => {
-                respond(sock, "200 OK", &format!("{PAGE}Sign-in was cancelled. You can close this tab.</p>")).await;
-                return Err(Error::Denied(reason));
+                respond(
+                    sock,
+                    "200 OK",
+                    &format!("{PAGE}Sign-in was cancelled. You can close this tab.</p>"),
+                )
+                .await;
+                return Err(Error::Other(format!(
+                    "Sign-in was not completed ({reason})"
+                )));
             }
             Callback::Other => respond(sock, "404 Not Found", "").await,
         }
@@ -185,7 +208,9 @@ async fn post_token(
             e.error,
             e.error_description.unwrap_or_default()
         ))),
-        Err(_) => Err(Error::Other(format!("Google token endpoint returned {status}"))),
+        Err(_) => Err(Error::Other(format!(
+            "Google token endpoint returned {status}"
+        ))),
     }
 }
 
@@ -262,7 +287,10 @@ mod tests {
     fn parses_success_callback() {
         assert_eq!(
             parse_request_line("GET /?code=4%2F0abc&state=xyz&scope=s HTTP/1.1"),
-            Callback::Code { code: "4/0abc".into(), state: "xyz".into() }
+            Callback::Code {
+                code: "4/0abc".into(),
+                state: "xyz".into()
+            }
         );
     }
 
@@ -276,8 +304,14 @@ mod tests {
 
     #[test]
     fn ignores_favicon_and_garbage() {
-        assert_eq!(parse_request_line("GET /favicon.ico HTTP/1.1"), Callback::Other);
-        assert_eq!(parse_request_line("POST /?code=a&state=b HTTP/1.1"), Callback::Other);
+        assert_eq!(
+            parse_request_line("GET /favicon.ico HTTP/1.1"),
+            Callback::Other
+        );
+        assert_eq!(
+            parse_request_line("POST /?code=a&state=b HTTP/1.1"),
+            Callback::Other
+        );
         assert_eq!(parse_request_line(""), Callback::Other);
     }
 

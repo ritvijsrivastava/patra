@@ -7,9 +7,10 @@ use super::Error;
 use serde::Deserialize;
 use std::path::Path;
 
-pub const FILE_NAME: &str = "google_client.json";
+const FILE_NAME: &str = "google_client.json";
 
 /// Intentionally no `Debug`: it holds the client secret.
+#[derive(Deserialize)]
 pub struct ClientConfig {
     pub client_id: String,
     pub client_secret: String,
@@ -19,38 +20,23 @@ pub struct ClientConfig {
 
 #[derive(Deserialize)]
 struct File {
-    installed: Option<Inner>,
+    installed: Option<ClientConfig>,
 }
 
-#[derive(Deserialize)]
-struct Inner {
-    client_id: String,
-    client_secret: String,
-    auth_uri: String,
-    token_uri: String,
-}
-
-pub fn parse(json: &str) -> Result<ClientConfig, Error> {
+fn parse(json: &str) -> Result<ClientConfig, Error> {
     let file: File = serde_json::from_str(json)
-        .map_err(|e| Error::NotConfigured(format!("{FILE_NAME} is not valid JSON: {e}")))?;
-    let inner = file.installed.ok_or_else(|| {
-        Error::NotConfigured(format!(
+        .map_err(|e| Error::Other(format!("{FILE_NAME} is not valid JSON: {e}")))?;
+    file.installed.ok_or_else(|| {
+        Error::Other(format!(
             "{FILE_NAME} has no \"installed\" section. Create an OAuth client of type \"Desktop app\"."
         ))
-    })?;
-    Ok(ClientConfig {
-        client_id: inner.client_id,
-        client_secret: inner.client_secret,
-        auth_uri: inner.auth_uri,
-        token_uri: inner.token_uri,
     })
 }
 
 pub fn load(config_dir: &Path) -> Result<ClientConfig, Error> {
     let path = config_dir.join(FILE_NAME);
-    let json = std::fs::read_to_string(&path).map_err(|e| {
-        Error::NotConfigured(format!("cannot read {}: {e}", path.display()))
-    })?;
+    let json = std::fs::read_to_string(&path)
+        .map_err(|e| Error::Other(format!("cannot read {}: {e}", path.display())))?;
     parse(&json)
 }
 

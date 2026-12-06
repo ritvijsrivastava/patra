@@ -1,0 +1,649 @@
+//! Gmail REST API client: authenticated GET requests with token refresh. Retry and pacing policy
+//! lives in [`rate_limit`].
+//!
+//! This is the only place that knows Gmail's wire format. It hands the rest of the app the
+//! types from `crate::db`, so sync code never sees raw Gmail JSON.
+
+use super::{
+    Error,
+    config::ClientConfig,
+    oauth,
+    rate_limit::{self, MAX_RETRIES, Pacing},
+};
+use crate::db::{NewLabel, NewMessage};
+use futures_util::{StreamExt, stream};
+use log::{trace, warn};
+use serde::{Deserialize, de::DeserializeOwned};
+use std::{
+    sync::{Mutex, MutexGuard},
+    time::Duration,
+};
+
+const BASE: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
+/// Gmail's maximum page size for `messages.list` and `history.list`.
+const PAGE_SIZE: &str = "500";
+/// Parallel `messages.get` calls. Enough to keep the pacing below fed (25 requests/s at about
+/// 150 ms each needs 4). Concurrency alone does not bound the rate: 10 in flight reached about
+/// 100 requests/s on a real mailbox and Gmail answered with 403 rate-limit errors.
+const CONCURRENCY: usize = 4;
+/// Headers requested with `format=metadata`. The date comes from `internalDate`, so no `Date` header.
+const HEADERS: [&str; 5] = ["From", "To", "Cc", "Bcc", "Subject"];
+/// Trims the `messages.get` response to what we store.
+const MESSAGE_FIELDS: &str = "id,threadId,labelIds,snippet,internalDate,payload/headers";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    pub email_address: String,
+    pub messages_total: u64,
+    /// Starting point for incremental sync.
+    pub history_id: String,
+}
+
+/// One page of message ids from `messages.list`, newest first.
+pub struct IdPage {
+    pub ids: Vec<String>,
+    pub next_page_token: Option<String>,
+}
+
+/// One page of changes from `history.list`.
+pub struct HistoryPage {
+    /// Messages that were added or had labels changed. Their current state must be fetched.
+    pub changed: Vec<String>,
+    pub deleted: Vec<String>,
+    /// The mailbox's current history id. Continue from here next time.
+    pub history_id: String,
+    pub next_page_token: Option<String>,
+}
+
+/// Result of [`Api::fetch_metadata`].
+pub struct Fetched {
+    pub found: Vec<NewMessage>,
+    /// Ids Gmail no longer has: deleted after they were listed.
+    pub missing: Vec<String>,
+}
+
+/// A message reference in `messages.list` and `history.list` responses.
+#[derive(Deserialize)]
+struct Id {
+    id: String,
+}
+
+pub struct Api {
+    /// Always [`BASE`] outside tests.
+    base: String,
+    http: reqwest::Client,
+    cfg: ClientConfig,
+    refresh_token: String,
+    access_token: Mutex<String>,
+    pacing: Mutex<Pacing>,
+}
+
+/// Locks `m`. A poisoned lock only means another thread panicked while holding it; the data is still usable.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Api {
+    pub fn new(
+        http: reqwest::Client,
+        cfg: ClientConfig,
+        refresh_token: String,
+        access_token: String,
+    ) -> Self {
+        Self {
+            base: BASE.to_string(),
+            http,
+            cfg,
+            refresh_token,
+            access_token: Mutex::new(access_token),
+            pacing: Mutex::new(Pacing::new()),
+        }
+    }
+
+    /// Exchanges the stored refresh token for an access token. `NeedsLogin` if Google rejects it.
+    pub async fn connect(
+        http: reqwest::Client,
+        cfg: ClientConfig,
+        refresh_token: String,
+    ) -> Result<Self, Error> {
+        let access_token = oauth::refresh_access_token(&http, &cfg, &refresh_token).await?;
+        Ok(Self::new(http, cfg, refresh_token, access_token))
+    }
+
+    fn token(&self) -> String {
+        lock(&self.access_token).clone()
+    }
+
+    fn pacing(&self) -> MutexGuard<'_, Pacing> {
+        lock(&self.pacing)
+    }
+
+    /// Waits for this request's turn so all calls together stay at the current pace.
+    async fn pace(&self) {
+        let start_at = self.pacing().reserve();
+        tokio::time::sleep_until(start_at).await;
+    }
+
+    async fn refresh(&self) -> Result<(), Error> {
+        let fresh = oauth::refresh_access_token(&self.http, &self.cfg, &self.refresh_token).await?;
+        *lock(&self.access_token) = fresh;
+        Ok(())
+    }
+
+    /// GET `path` under the user's mailbox and decode the JSON body.
+    ///
+    /// - 401: the access token expired. Refresh it once and retry.
+    /// - 429 or a rate-limit 403: wait with exponential backoff, honoring `Retry-After`.
+    /// - 404: [`Error::NotFound`], the caller decides what that means.
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<T, Error> {
+        let url = format!("{}/{path}", self.base);
+        let mut retries = 0;
+        let mut refreshed = false;
+        loop {
+            self.pace().await;
+            trace!("GET {path}");
+            let resp = self
+                .http
+                .get(&url)
+                .query(query)
+                .bearer_auth(self.token())
+                .send()
+                .await?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(resp.json().await?);
+            }
+            let retry_after = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok())
+                .map(Duration::from_secs);
+            let body = resp.text().await.unwrap_or_default();
+            match status.as_u16() {
+                401 if !refreshed => {
+                    self.refresh().await?;
+                    refreshed = true;
+                }
+                401 => return Err(Error::NeedsLogin),
+                404 => return Err(Error::NotFound),
+                _ if rate_limit::is_rate_limited(status.as_u16(), &body)
+                    && retries < MAX_RETRIES =>
+                {
+                    let wait =
+                        rate_limit::backoff_delay(retries, retry_after, rate_limit::jitter());
+                    warn!(
+                        "Gmail rate limit on {path} ({status}), pausing requests for {wait:?} (retry {}): {}",
+                        retries + 1,
+                        error_message(&body)
+                    );
+                    // Pause every request, not just this one: the quota is per user, so the
+                    // others in flight would be rejected too. The retry waits in `pace`.
+                    let slower = {
+                        let mut pacing = self.pacing();
+                        pacing.hold_off(wait);
+                        pacing.slow_down()
+                    };
+                    if let Some(interval) = slower {
+                        warn!("slowing down to one request per {interval:?}");
+                    }
+                    retries += 1;
+                }
+                _ => {
+                    // The message can name the cause (API disabled, scope missing), so keep it in the log only.
+                    warn!("Gmail API {status} on {path}: {}", error_message(&body));
+                    return Err(Error::Other(format!(
+                        "Gmail API returned {status} for {path}. Is the Gmail API enabled in your Google Cloud project?"
+                    )));
+                }
+            }
+        }
+    }
+
+    pub async fn profile(&self) -> Result<Profile, Error> {
+        self.get("profile", &[]).await
+    }
+
+    pub async fn labels(&self) -> Result<Vec<NewLabel>, Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            id: String,
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct List {
+            #[serde(default)]
+            labels: Vec<Wire>,
+        }
+        let list: List = self.get("labels", &[]).await?;
+        Ok(list
+            .labels
+            .into_iter()
+            .map(|l| NewLabel {
+                role: role_for(&l.id),
+                remote_id: l.id,
+                name: l.name,
+            })
+            .collect())
+    }
+
+    /// Lists message ids, newest first. Spam and trash are left out (Gmail's default): they are
+    /// not synced unless the user explicitly asks for them.
+    pub async fn list_message_ids(&self, page_token: Option<&str>) -> Result<IdPage, Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct List {
+            #[serde(default)]
+            messages: Vec<Id>,
+            next_page_token: Option<String>,
+        }
+        let mut query = vec![("maxResults", PAGE_SIZE)];
+        query.extend(page_token.map(|t| ("pageToken", t)));
+        let list: List = self.get("messages", &query).await?;
+        Ok(IdPage {
+            ids: list.messages.into_iter().map(|m| m.id).collect(),
+            next_page_token: list.next_page_token,
+        })
+    }
+
+    /// Lists changes since `start_history_id`. `Error::NotFound` means Gmail no longer has that history.
+    pub async fn history(
+        &self,
+        start_history_id: &str,
+        page_token: Option<&str>,
+    ) -> Result<HistoryPage, Error> {
+        #[derive(Deserialize)]
+        struct Change {
+            message: Id,
+        }
+        #[derive(Deserialize, Default)]
+        #[serde(rename_all = "camelCase", default)]
+        struct Record {
+            messages_added: Vec<Change>,
+            messages_deleted: Vec<Change>,
+            labels_added: Vec<Change>,
+            labels_removed: Vec<Change>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct List {
+            #[serde(default)]
+            history: Vec<Record>,
+            history_id: String,
+            next_page_token: Option<String>,
+        }
+        let mut query = vec![
+            ("startHistoryId", start_history_id),
+            ("maxResults", PAGE_SIZE),
+        ];
+        query.extend(page_token.map(|t| ("pageToken", t)));
+        let list: List = self.get("history", &query).await?;
+
+        let (mut changed, mut deleted) = (Vec::new(), Vec::new());
+        for r in list.history {
+            let touched = [r.messages_added, r.labels_added, r.labels_removed]
+                .into_iter()
+                .flatten();
+            changed.extend(touched.map(|c| c.message.id));
+            deleted.extend(r.messages_deleted.into_iter().map(|c| c.message.id));
+        }
+        Ok(HistoryPage {
+            changed,
+            deleted,
+            history_id: list.history_id,
+            next_page_token: list.next_page_token,
+        })
+    }
+
+    /// Fetches one message, returning its id with the result so unordered results can be matched up.
+    /// Takes an owned id: borrowed stream items trip a compiler limitation with `Send` futures.
+    async fn fetch_one(
+        &self,
+        id: String,
+        query: &[(&str, &str)],
+    ) -> (String, Result<WireMessage, Error>) {
+        let result = self.get(&format!("messages/{id}"), query).await;
+        (id, result)
+    }
+
+    /// Fetches headers, labels and snippet for `ids`, [`CONCURRENCY`] requests at a time.
+    ///
+    /// This is the one place that fetches message metadata. Gmail's batch endpoint
+    /// (`POST https://www.googleapis.com/batch/gmail/v1`, `multipart/mixed`, up to 100 calls per
+    /// request) would cut the round trips, but needs a multipart request builder and a response
+    /// parser. Switch to it only if this proves too slow; the signature can stay the same.
+    /// See PLAN.md, "Header fetching".
+    pub async fn fetch_metadata(&self, ids: &[String]) -> Result<Fetched, Error> {
+        let mut query: Vec<(&str, &str)> = vec![("format", "metadata"), ("fields", MESSAGE_FIELDS)];
+        query.extend(HEADERS.iter().map(|h| ("metadataHeaders", *h)));
+        let query = &query;
+
+        let mut results = stream::iter(ids.to_vec())
+            .map(|id| self.fetch_one(id, query))
+            .buffer_unordered(CONCURRENCY);
+
+        let mut fetched = Fetched {
+            found: Vec::with_capacity(ids.len()),
+            missing: Vec::new(),
+        };
+        while let Some((id, result)) = results.next().await {
+            match result {
+                Ok(wire) => fetched.found.push(wire.into_new_message()?),
+                Err(Error::NotFound) => fetched.missing.push(id),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(fetched)
+    }
+}
+
+#[cfg(test)]
+impl Api {
+    /// Points the client at a fake server and removes the pacing delay.
+    pub fn for_test(mut self, base: String) -> Self {
+        self.base = base;
+        lock(&self.pacing).set_interval(Duration::ZERO);
+        self
+    }
+}
+
+// ---- wire format ----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WireMessage {
+    id: String,
+    thread_id: String,
+    #[serde(default)]
+    label_ids: Vec<String>,
+    #[serde(default)]
+    snippet: String,
+    /// Milliseconds since the epoch, as a string.
+    internal_date: String,
+    payload: Option<Payload>,
+}
+
+#[derive(Deserialize)]
+struct Payload {
+    #[serde(default)]
+    headers: Vec<Header>,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    name: String,
+    value: String,
+}
+
+impl WireMessage {
+    fn header(&self, name: &str) -> Option<String> {
+        let headers = &self.payload.as_ref()?.headers;
+        let h = headers.iter().find(|h| h.name.eq_ignore_ascii_case(name))?;
+        Some(h.value.clone()).filter(|v| !v.trim().is_empty())
+    }
+
+    fn into_new_message(self) -> Result<NewMessage, Error> {
+        let date = self
+            .internal_date
+            .parse()
+            .map_err(|_| Error::Other(format!("message {} has a bad internalDate", self.id)))?;
+        let (from_name, from_addr) = self
+            .header("From")
+            .map_or((None, None), |raw| parse_address(&raw));
+        Ok(NewMessage {
+            subject: self.header("Subject"),
+            from_name,
+            from_addr,
+            to_addrs: self.header("To"),
+            cc_addrs: self.header("Cc"),
+            bcc_addrs: self.header("Bcc"),
+            date,
+            snippet: self.snippet,
+            is_read: !self.label_ids.iter().any(|l| l == "UNREAD"),
+            is_starred: self.label_ids.iter().any(|l| l == "STARRED"),
+            label_ids: self.label_ids,
+            remote_id: self.id,
+            thread_id: self.thread_id,
+        })
+    }
+}
+
+/// Splits `Name <addr>`, `"Name" <addr>` or a bare `addr` into (name, address).
+fn parse_address(raw: &str) -> (Option<String>, Option<String>) {
+    let (name, addr) = match (raw.rfind('<'), raw.rfind('>')) {
+        (Some(open), Some(close)) if open < close => (
+            raw[..open].trim().trim_matches('"').trim(),
+            raw[open + 1..close].trim(),
+        ),
+        _ => ("", raw.trim()),
+    };
+    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    (non_empty(name), non_empty(addr))
+}
+
+/// Maps Gmail's system label ids to the roles stored in `labels.role`.
+fn role_for(label_id: &str) -> Option<String> {
+    let role = match label_id {
+        "INBOX" => "inbox",
+        "SENT" => "sent",
+        "TRASH" => "trash",
+        "SPAM" => "spam",
+        "DRAFT" => "drafts",
+        _ => return None,
+    };
+    Some(role.to_string())
+}
+
+/// The `error.message` of a Gmail error body, or the whole body if it has none.
+fn error_message(body: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| body.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gmail::test_support as mock;
+    use tokio::time::Instant;
+
+    #[test]
+    fn address_forms() {
+        let name_and_addr = (
+            Some("Ada L".to_string()),
+            Some("ada@example.com".to_string()),
+        );
+        assert_eq!(parse_address("Ada L <ada@example.com>"), name_and_addr);
+        assert_eq!(parse_address("\"Ada L\" <ada@example.com>"), name_and_addr);
+        assert_eq!(
+            parse_address("ada@example.com"),
+            (None, Some("ada@example.com".to_string()))
+        );
+        assert_eq!(
+            parse_address("<ada@example.com>"),
+            (None, Some("ada@example.com".to_string()))
+        );
+        assert_eq!(parse_address("  "), (None, None));
+    }
+
+    #[test]
+    fn roles_cover_the_core_system_labels_only() {
+        assert_eq!(role_for("DRAFT").as_deref(), Some("drafts"));
+        assert_eq!(role_for("INBOX").as_deref(), Some("inbox"));
+        assert_eq!(role_for("Label_12"), None);
+    }
+
+    #[test]
+    fn error_message_is_extracted_or_falls_back_to_the_body() {
+        assert_eq!(
+            error_message(r#"{"error":{"code":403,"message":"Quota exceeded"}}"#),
+            "Quota exceeded"
+        );
+        assert_eq!(error_message("not json"), "not json");
+    }
+
+    #[test]
+    fn converts_a_gmail_message() {
+        let wire: WireMessage = serde_json::from_str(
+            r#"{"id":"m1","threadId":"t1","labelIds":["INBOX","UNREAD","STARRED"],"snippet":"hello",
+                "internalDate":"1700000000000",
+                "payload":{"headers":[{"name":"from","value":"Ada <ada@example.com>"},
+                                      {"name":"Subject","value":"Hi"},
+                                      {"name":"Cc","value":"b@example.com, c@example.com"}]}}"#,
+        )
+        .unwrap();
+        let m = wire.into_new_message().unwrap();
+        assert_eq!((m.remote_id.as_str(), m.thread_id.as_str()), ("m1", "t1"));
+        assert_eq!(m.date, 1_700_000_000_000);
+        assert_eq!(m.from_name.as_deref(), Some("Ada"));
+        assert_eq!(m.from_addr.as_deref(), Some("ada@example.com"));
+        assert_eq!(m.subject.as_deref(), Some("Hi"));
+        assert_eq!(m.cc_addrs.as_deref(), Some("b@example.com, c@example.com"));
+        assert_eq!(m.to_addrs, None);
+        assert!(!m.is_read && m.is_starred);
+        assert_eq!(m.label_ids, ["INBOX", "UNREAD", "STARRED"]);
+    }
+
+    #[test]
+    fn converts_a_message_without_headers() {
+        let wire: WireMessage =
+            serde_json::from_str(r#"{"id":"m2","threadId":"t2","internalDate":"5"}"#).unwrap();
+        let m = wire.into_new_message().unwrap();
+        assert!(m.is_read && !m.is_starred);
+        assert_eq!((m.subject, m.from_addr), (None, None));
+    }
+
+    #[tokio::test]
+    async fn expired_access_token_is_refreshed_once_and_the_call_retried() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let server = mock::serve(move |t| match t {
+            "/token" => (200, r#"{"access_token":"fresh"}"#.into()),
+            _ if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => (401, "{}".into()),
+            _ => (
+                200,
+                r#"{"emailAddress":"me@example.com","messagesTotal":1,"historyId":"7"}"#.into(),
+            ),
+        })
+        .await;
+        let profile = mock::api(&server).profile().await.unwrap();
+        assert_eq!(profile.history_id, "7");
+        assert_eq!(
+            server.requests.lock().unwrap().as_slice(),
+            ["/profile", "/token", "/profile"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_401_means_sign_in_again() {
+        let server = mock::serve(|t| {
+            if t == "/token" {
+                (200, r#"{"access_token":"x"}"#.into())
+            } else {
+                (401, "{}".into())
+            }
+        })
+        .await;
+        assert!(matches!(
+            mock::api(&server).profile().await,
+            Err(Error::NeedsLogin)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_calls_are_retried() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let server =
+            mock::serve(
+                move |_| match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => (429, "{}".into()),
+                    1 => (
+                        403,
+                        r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#.into(),
+                    ),
+                    _ => (200, r#"{"labels":[{"id":"INBOX","name":"INBOX"}]}"#.into()),
+                },
+            )
+            .await;
+        let labels = mock::api(&server).labels().await.unwrap();
+        assert_eq!(labels[0].role.as_deref(), Some("inbox"));
+        assert_eq!(server.requests.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn other_errors_are_not_retried() {
+        let server = mock::serve(|_| {
+            (
+                403,
+                r#"{"error":{"errors":[{"reason":"insufficientPermissions"}]}}"#.into(),
+            )
+        })
+        .await;
+        assert!(matches!(
+            mock::api(&server).labels().await,
+            Err(Error::Other(_))
+        ));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_metadata_separates_missing_messages() {
+        let server = mock::serve(|t| {
+            if t.contains("gone") {
+                (404, "{}".into())
+            } else {
+                (
+                    200,
+                    r#"{"id":"m1","threadId":"t","internalDate":"1"}"#.into(),
+                )
+            }
+        })
+        .await;
+        let fetched = mock::api(&server)
+            .fetch_metadata(&["m1".into(), "gone".into()])
+            .await
+            .unwrap();
+        assert_eq!(fetched.found.len(), 1);
+        assert_eq!(fetched.missing, ["gone"]);
+        let request = server.requests.lock().unwrap()[0].clone();
+        assert!(
+            request.contains("metadataHeaders=From") && request.contains("metadataHeaders=Bcc"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_pauses_other_requests_too() {
+        let server = mock::serve(|_| (200, r#"{"labels":[]}"#.into())).await;
+        let api = mock::api(&server);
+        api.pacing().hold_off(Duration::from_millis(150));
+        let started = Instant::now();
+        api.labels().await.unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_are_paced() {
+        let server = mock::serve(|_| (200, r#"{"labels":[]}"#.into())).await;
+        let api = mock::api(&server);
+        api.pacing().set_interval(Duration::from_millis(50));
+        let started = Instant::now();
+        for _ in 0..4 {
+            api.labels().await.unwrap();
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(150),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+}

@@ -1,34 +1,53 @@
-//! Gmail account: sign-in, session restore, sign-out.
+//! Gmail account: sign-in, session restore, sign-out, and sync.
 
+pub mod api;
 pub mod config;
 pub mod oauth;
+mod rate_limit;
 pub mod secrets;
+pub mod sync;
+#[cfg(test)]
+mod test_support;
 
-use serde::{Deserialize, Serialize};
+use crate::db::{self, Account, Db};
+use api::Api;
+use log::info;
+use serde::{Serialize, Serializer};
 use std::{fmt, time::Duration};
-use tauri::{Emitter, Manager};
+use tauri::{Emitter, Manager, State};
 use tokio::net::TcpListener;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug)]
 pub enum Error {
-    /// `google_client.json` missing or unusable.
-    NotConfigured(String),
     /// Refresh token rejected or expired: sign in again.
     NeedsLogin,
-    /// User closed or denied the Google consent screen.
-    Denied(String),
+    /// Gmail answered 404: the item or history no longer exists.
+    NotFound,
     Other(String),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::NotConfigured(m) | Error::Other(m) => f.write_str(m),
+            Error::Other(m) => f.write_str(m),
             Error::NeedsLogin => f.write_str("Google rejected the saved sign-in. Sign in again."),
-            Error::Denied(r) => write!(f, "Sign-in was not completed ({r})"),
+            Error::NotFound => f.write_str("Gmail no longer has the requested item"),
         }
+    }
+}
+
+/// Tauri commands send errors to the UI as plain text.
+impl Serialize for Error {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl From<tauri::Error> for Error {
+    fn from(e: tauri::Error) -> Self {
+        Error::Other(e.to_string())
     }
 }
 
@@ -44,31 +63,28 @@ impl From<std::io::Error> for Error {
     }
 }
 
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Other(format!("database error: {e}"))
+    }
+}
+
+/// What the UI shows. Serialized as `{ "state": "...", ...fields }`.
 #[derive(Serialize)]
-pub struct Status {
-    /// "signed_out" | "signed_in" | "needs_login"
-    state: &'static str,
-    email: Option<String>,
-    messages_total: Option<u64>,
-}
-
-impl Status {
-    fn signed_out() -> Self {
-        Self { state: "signed_out", email: None, messages_total: None }
-    }
-    fn needs_login(email: String) -> Self {
-        Self { state: "needs_login", email: Some(email), messages_total: None }
-    }
-    fn signed_in(p: Profile) -> Self {
-        Self { state: "signed_in", email: Some(p.email_address), messages_total: Some(p.messages_total) }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Profile {
-    email_address: String,
-    messages_total: u64,
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Status {
+    SignedOut,
+    /// Google no longer accepts the saved sign-in.
+    NeedsLogin {
+        email: String,
+    },
+    SignedIn {
+        email: String,
+        /// Messages in the mailbox, according to Gmail.
+        messages_total: u64,
+        /// Messages stored on this device so far.
+        messages_synced: i64,
+    },
 }
 
 fn http() -> Result<reqwest::Client, Error> {
@@ -76,21 +92,6 @@ fn http() -> Result<reqwest::Client, Error> {
         .timeout(Duration::from_secs(30))
         .user_agent(concat!("patra/", env!("CARGO_PKG_VERSION")))
         .build()?)
-}
-
-async fn fetch_profile(http: &reqwest::Client, access_token: &str) -> Result<Profile, Error> {
-    let resp = http
-        .get("https://gmail.googleapis.com/gmail/v1/users/me/profile")
-        .bearer_auth(access_token)
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        return Err(Error::Other(format!(
-            "Gmail API returned {} for users.getProfile. Is the Gmail API enabled in your Google Cloud project?",
-            resp.status()
-        )));
-    }
-    Ok(resp.json().await?)
 }
 
 /// Keystore calls block (D-Bus, and possibly an unlock prompt), so keep them off the async threads.
@@ -109,22 +110,49 @@ fn open_browser(url: &str) {
     let _ = url; // the UI also shows the link
 }
 
-async fn status_inner(config_dir: &std::path::Path) -> Result<Status, Error> {
-    let Some(stored) = blocking(secrets::load).await? else {
-        return Ok(Status::signed_out());
-    };
-    let cfg = config::load(config_dir)?;
-    let http = http()?;
-    let access = match oauth::refresh_access_token(&http, &cfg, &stored.refresh_token).await {
-        Ok(t) => t,
-        Err(Error::NeedsLogin) => return Ok(Status::needs_login(stored.email)),
-        Err(e) => return Err(e),
-    };
-    Ok(Status::signed_in(fetch_profile(&http, &access).await?))
+fn config_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Error> {
+    Ok(app.path().app_config_dir()?)
 }
 
-async fn login_inner(app: &tauri::AppHandle, config_dir: &std::path::Path) -> Result<Status, Error> {
-    let cfg = config::load(config_dir)?;
+/// Connects to Gmail with the account's saved sign-in. `NeedsLogin` if there is none or Google rejects it.
+async fn open_session(app: &tauri::AppHandle, account: &Account) -> Result<Api, Error> {
+    let id = account.id;
+    let stored = blocking(move || secrets::load(id))
+        .await?
+        .ok_or(Error::NeedsLogin)?;
+    Api::connect(
+        http()?,
+        config::load(&config_dir(app)?)?,
+        stored.refresh_token,
+    )
+    .await
+}
+
+async fn signed_in(db: &Db, id: i64, profile: api::Profile) -> Result<Status, Error> {
+    Ok(Status::SignedIn {
+        email: profile.email_address,
+        messages_total: profile.messages_total,
+        messages_synced: db.run(move |c| db::count_messages(c, id)).await?,
+    })
+}
+
+#[tauri::command]
+pub async fn gmail_status(app: tauri::AppHandle, db: State<'_, Db>) -> Result<Status, Error> {
+    let Some(account) = db.run(|c| db::first_account(c)).await? else {
+        return Ok(Status::SignedOut);
+    };
+    match open_session(&app, &account).await {
+        Ok(api) => signed_in(&db, account.id, api.profile().await?).await,
+        Err(Error::NeedsLogin) => Ok(Status::NeedsLogin {
+            email: account.email,
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command]
+pub async fn gmail_login(app: tauri::AppHandle, db: State<'_, Db>) -> Result<Status, Error> {
+    let cfg = config::load(&config_dir(&app)?)?;
     let http = http()?;
     let pkce = oauth::Pkce::new()?;
     let state = oauth::new_state()?;
@@ -144,36 +172,54 @@ async fn login_inner(app: &tauri::AppHandle, config_dir: &std::path::Path) -> Re
     let refresh_token = tokens
         .refresh_token
         .ok_or_else(|| Error::Other("Google did not return a refresh token".into()))?;
-    let profile = fetch_profile(&http, &tokens.access_token).await?;
+    let api = Api::new(http, cfg, refresh_token.clone(), tokens.access_token);
+    let profile = api.profile().await?;
 
-    let stored = secrets::Stored { email: profile.email_address.clone(), refresh_token };
-    blocking(move || secrets::save(&stored)).await?;
-    Ok(Status::signed_in(profile))
-}
-
-fn config_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
-    app.path().app_config_dir().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn gmail_status(app: tauri::AppHandle) -> Result<Status, String> {
-    let dir = config_dir(&app)?;
-    status_inner(&dir).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn gmail_login(app: tauri::AppHandle) -> Result<Status, String> {
-    let dir = config_dir(&app)?;
-    login_inner(&app, &dir).await.map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub async fn gmail_logout() -> Result<(), String> {
-    let run = async {
-        if let Some(stored) = blocking(secrets::load).await? {
-            oauth::revoke(&http()?, &stored.refresh_token).await;
-        }
-        blocking(secrets::clear).await
+    // The account row comes first: its id names the keystore entry.
+    let email = profile.email_address.clone();
+    let id = db
+        .run(move |c| db::upsert_account(c, "gmail", &email))
+        .await?;
+    let stored = secrets::Stored {
+        email: profile.email_address.clone(),
+        refresh_token,
     };
-    run.await.map_err(|e: Error| e.to_string())
+    blocking(move || secrets::save(id, &stored)).await?;
+    info!("signed in account {id}");
+
+    signed_in(&db, id, profile).await
+}
+
+/// Syncs the signed-in account. Returns the number of messages stored on this device.
+/// Emits `gmail-sync-progress` with that number after every batch.
+#[tauri::command]
+pub async fn gmail_sync(app: tauri::AppHandle, db: State<'_, Db>) -> Result<i64, Error> {
+    let account = db
+        .run(|c| db::first_account(c))
+        .await?
+        .ok_or_else(|| Error::Other("Sign in before syncing".into()))?;
+    let api = open_session(&app, &account).await?;
+
+    let report = |stored_total: i64| {
+        let _ = app.emit("gmail-sync-progress", stored_total);
+    };
+    sync::sync_account(&api, &db, account.id, &report).await?;
+    let id = account.id;
+    Ok(db.run(move |c| db::count_messages(c, id)).await?)
+}
+
+/// Signs out and deletes the account and all its local mail.
+#[tauri::command]
+pub async fn gmail_logout(db: State<'_, Db>) -> Result<(), Error> {
+    let Some(account) = db.run(|c| db::first_account(c)).await? else {
+        return Ok(());
+    };
+    let id = account.id;
+    if let Some(stored) = blocking(move || secrets::load(id)).await? {
+        oauth::revoke(&http()?, &stored.refresh_token).await;
+    }
+    blocking(move || secrets::clear(id)).await?;
+    db.run(move |c| db::delete_account(c, id)).await?;
+    info!("signed out account {id}");
+    Ok(())
 }
