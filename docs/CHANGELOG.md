@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: KI-18 and KI-19 tested by the user in the built app.
 - 2026-12-13: KI-18 fixed: <style> blocks in mail are kept after filtering (sanitize_css::filter_stylesheet, repeat-until-stable sanitizing, class and id attributes kept). 221 Rust tests.
 - 2026-12-13: KI-19 fixed: links in plain-text mail (src/lib/linkify.ts, PlainText.svelte; http/https only; 14 tests). npm test 39.
 - 2026-12-13: Dropped KI-11, KI-15, KI-16, KI-17 from the open list (kept under 'Dropped for now' in known-issues.md). KI-18 and KI-19 raised to P0.
