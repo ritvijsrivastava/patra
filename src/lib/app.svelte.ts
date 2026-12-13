@@ -6,6 +6,7 @@ import * as api from "./api";
 export type Scope = "all" | number;
 
 const SCOPE_KEY = "patra.scope";
+const SEARCH_ORDER_KEY = "patra.searchOrder";
 const PAGE_SIZE = 50;
 
 type Busy = "" | "login" | "sync" | "logout";
@@ -26,6 +27,24 @@ function loadScope(): Scope {
 function saveScope(scope: Scope) {
   try {
     localStorage.setItem(SCOPE_KEY, String(scope));
+  } catch {
+    // storage unavailable: the choice is not remembered
+  }
+}
+
+function loadSearchOrder(): api.SearchOrder {
+  try {
+    const raw = localStorage.getItem(SEARCH_ORDER_KEY);
+    if (raw === "best" || raw === "newest" || raw === "oldest") return raw;
+  } catch {
+    // storage unavailable: use the default
+  }
+  return "best";
+}
+
+function saveSearchOrder(order: api.SearchOrder) {
+  try {
+    localStorage.setItem(SEARCH_ORDER_KEY, order);
   } catch {
     // storage unavailable: the choice is not remembered
   }
@@ -54,6 +73,14 @@ class App {
   /** Per-account results of the last sync. */
   reports = $state<api.SyncReport[]>([]);
 
+  /** The search in effect: the text typed, trimmed. Empty means the folder list is shown. */
+  query = $state("");
+  searchOrder = $state<api.SearchOrder>("best");
+  /** Where the next page of search results starts, or `null` on the last page. */
+  searchNext = $state<api.SearchNext | null>(null);
+  /** What the last search answered besides the rows. */
+  searchInfo = $state<{ coverage: api.SearchPage["coverage"]; ignored: string[] } | null>(null);
+
   /** The message open in the reading pane, or `null`. */
   selectedId = $state<number | null>(null);
   current = $state<api.MessageView | null>(null);
@@ -70,6 +97,9 @@ class App {
     this.scope === "all" ? this.accounts : this.accounts.filter((a) => a.id === this.scope),
   );
   showOffline = $derived(this.offline || this.browserOffline);
+  searchActive = $derived(this.query !== "");
+  /** There is another page of the list or of the search results. */
+  hasMore = $derived(this.searchActive ? this.searchNext !== null : this.next !== null);
   folders = $derived(this.accounts[0]?.folders ?? []);
   folderName = $derived(this.folders.find((f) => f.id === this.folderId)?.name ?? this.folderId);
 
@@ -100,6 +130,7 @@ class App {
   /** Local start: nothing here waits for the network. Returns a cleanup function. */
   async start(): Promise<() => void> {
     this.scope = loadScope();
+    this.searchOrder = loadSearchOrder();
     this.browserOffline = !navigator.onLine;
     const onOnline = () => {
       this.browserOffline = false;
@@ -173,14 +204,32 @@ class App {
     return this.scope === "all" ? null : this.scope;
   }
 
+  /** Loads the first page: the search results when a search is in effect, else the folder list. */
   async reloadList() {
     const seq = ++this.#listSeq;
     this.listLoading = true;
     try {
-      const page = await api.listMessages(this.#accountFilter(), this.folderId, null, PAGE_SIZE);
-      if (seq !== this.#listSeq) return; // a newer request replaced this one
-      this.rows = page.rows;
-      this.next = page.next;
+      if (this.query !== "") {
+        const page = await api.searchMessages(
+          this.#accountFilter(),
+          this.query,
+          this.searchOrder,
+          null,
+          PAGE_SIZE,
+        );
+        if (seq !== this.#listSeq) return; // a newer request replaced this one
+        this.rows = page.rows;
+        this.next = null;
+        this.searchNext = page.next;
+        this.searchInfo = { coverage: page.coverage, ignored: page.ignored };
+      } else {
+        const page = await api.listMessages(this.#accountFilter(), this.folderId, null, PAGE_SIZE);
+        if (seq !== this.#listSeq) return;
+        this.rows = page.rows;
+        this.next = page.next;
+        this.searchNext = null;
+        this.searchInfo = null;
+      }
     } catch (e) {
       if (seq === this.#listSeq) this.fail(e);
     } finally {
@@ -188,9 +237,37 @@ class App {
     }
   }
 
+  /** Loads the next page of the list or of the search results. */
   async loadMore() {
+    if (this.listLoading) return;
+    if (this.query !== "") {
+      const position = this.searchNext;
+      if (!position) return;
+      const seq = ++this.#listSeq;
+      this.listLoading = true;
+      try {
+        const page = await api.searchMessages(
+          this.#accountFilter(),
+          this.query,
+          this.searchOrder,
+          position,
+          PAGE_SIZE,
+        );
+        if (seq !== this.#listSeq) return;
+        // Best-match pages are cut by offset, so a changed index can repeat a row: skip those.
+        const seen = new Set(this.rows.map((r) => r.id));
+        this.rows = [...this.rows, ...page.rows.filter((r) => !seen.has(r.id))];
+        this.searchNext = page.next;
+        this.searchInfo = { coverage: page.coverage, ignored: page.ignored };
+      } catch (e) {
+        if (seq === this.#listSeq) this.fail(e);
+      } finally {
+        if (seq === this.#listSeq) this.listLoading = false;
+      }
+      return;
+    }
     const cursor = this.next;
-    if (!cursor || this.listLoading) return;
+    if (!cursor) return;
     const seq = ++this.#listSeq;
     this.listLoading = true;
     try {
@@ -203,6 +280,27 @@ class App {
     } finally {
       if (seq === this.#listSeq) this.listLoading = false;
     }
+  }
+
+  /**
+   * Applies the text of the search box. An empty text ends the search and brings back the folder
+   * list. The scope (all accounts or one) still applies.
+   */
+  setQuery(text: string) {
+    const query = text.trim();
+    if (query === this.query) return;
+    this.query = query;
+    this.searchNext = null;
+    this.searchInfo = null;
+    void this.reloadList();
+  }
+
+  /** Chooses how results are ordered. Remembered; takes effect now when a search is shown. */
+  setSearchOrder(order: api.SearchOrder) {
+    if (order === this.searchOrder) return;
+    this.searchOrder = order;
+    saveSearchOrder(order);
+    if (this.query !== "") void this.reloadList();
   }
 
   setScope(scope: Scope) {

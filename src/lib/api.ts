@@ -47,6 +47,8 @@ export type MessageRow = {
   is_starred: boolean;
   /** The body is stored, so the message opens without a connection. */
   has_body: boolean;
+  /** Search results only: the matching text, with U+E000 before and U+E001 after each match. */
+  excerpt?: string | null;
 };
 
 export type MessagePage = { rows: MessageRow[]; next: Cursor | null };
@@ -117,6 +119,31 @@ export const listMessages = (
 
 // Local for a message opened before. The first time it needs the network and can reject with
 // `{ kind: "offline" }` or `{ kind: "needs_login" }`.
+export type SearchOrder = "best" | "newest" | "oldest";
+
+/** Where the next page of search results starts. Pass the previous page's value back unchanged. */
+export type SearchNext = { after: Cursor } | { offset: number };
+
+export type SearchPage = {
+  rows: MessageRow[];
+  /** `null` on the last page. */
+  next: SearchNext | null;
+  /** Messages in the searched scope, and how many of them have a stored body. */
+  coverage: { messages: number; with_body: number };
+  /** Typed terms left out of the search, as typed. */
+  ignored: string[];
+};
+
+// Local only (SQLite): works offline. Searches all mail except Spam and Trash. `next` is the
+// previous page's `next`, with the same query, order and account.
+export const searchMessages = (
+  accountId: number | null,
+  query: string,
+  order: SearchOrder,
+  next: SearchNext | null,
+  limit?: number,
+) => invoke<SearchPage>("messages_search", { accountId, query, order, next, limit });
+
 export const getMessage = (messageId: number) => invoke<MessageView>("message_get", { messageId });
 
 // Opens a link from a message in the system browser. Rust refuses anything but http, https and

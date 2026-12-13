@@ -16,7 +16,7 @@
     <select
       value={app.folderId}
       onchange={(e) => app.setFolder(e.currentTarget.value)}
-      disabled={app.busy !== ""}
+      disabled={app.busy !== "" || app.searchActive}
       aria-label="Folder"
     >
       {#each app.folders as folder (folder.id)}
@@ -26,6 +26,9 @@
     <button onclick={() => app.sync()} disabled={app.busy !== ""}>
       {app.busy === "sync" ? "Syncing…" : label}
     </button>
+    {#if app.searchActive}
+      <span class="small">Searching all mail except Spam and Trash</span>
+    {/if}
   </p>
 
   <p class="small">

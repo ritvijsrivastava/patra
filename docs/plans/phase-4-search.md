@@ -9,7 +9,7 @@ Status: **IN PROGRESS.**
 | 3 `search_query.rs` | Done | see git log |
 | 4 `excerpt.rs` | Done | see git log |
 | 5 `db::search_messages`, command | Done | see git log |
-| 6 frontend | Not started | |
+| 6 frontend | Done | see git log |
 | 7 docs | Not started | |
 
 Decisions in section 9 are settled.

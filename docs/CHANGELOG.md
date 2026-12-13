@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Phase 4 step 6: search UI. SearchBox (300 ms debounce, Enter, Escape, sort select, / and Ctrl+K), excerpt marks, status lines, folder select disabled while searching; 41 new frontend tests (npm test 80) and a Chromium run of the real components (30 checks).
 - 2026-12-13: Phase 4 step 5: db::search_messages and search_coverage (three orders, keyset and offset paging, 500 cap), search_page and the messages_search command. 337 Rust tests plus a 20,000-message check (27 to 140 ms per search, debug build).
 - 2026-12-13: Phase 4 step 4: src-tauri/src/excerpt.rs (excerpt with marked matches, folding with position mapping), 23 tests. Not wired to a command yet.
 - 2026-12-13: Phase 4 step 3: src-tauri/src/search_query.rs (parse the typed text, build a safe FTS5 query, report ignored terms), 26 tests including a 4,000-input fuzz through SQLite. Not wired to a command yet.

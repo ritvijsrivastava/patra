@@ -4,6 +4,7 @@
   import AccountBar from "../lib/AccountBar.svelte";
   import Mailbox from "../lib/Mailbox.svelte";
   import OfflineBanner from "../lib/OfflineBanner.svelte";
+  import SearchBox from "../lib/SearchBox.svelte";
   import SyncBar from "../lib/SyncBar.svelte";
 
   onMount(() => {
@@ -39,6 +40,7 @@
   {:else}
     <AccountBar />
     <SyncBar />
+    <SearchBox />
     <Mailbox />
   {/if}
 

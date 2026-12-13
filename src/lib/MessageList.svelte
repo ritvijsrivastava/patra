@@ -1,5 +1,7 @@
 <script lang="ts">
   import { app } from "./app.svelte";
+  import { splitExcerpt } from "./excerpt";
+  import { everythingIgnored } from "./searchStatus";
 
   /** Time for today's mail, date for older mail. `ms` is milliseconds since the epoch. */
   function when(ms: number): string {
@@ -44,7 +46,11 @@
 <section>
   {#if app.rows.length === 0 && !app.listLoading}
     <p class="empty">
-      {#if app.summary.unsynced > 0}
+      {#if app.searchActive}
+        {app.searchInfo && everythingIgnored(app.query, app.searchInfo.ignored)
+          ? "Type at least 3 characters to search."
+          : "No matches."}
+      {:else if app.summary.unsynced > 0}
         No {app.folderName} mail stored yet. Press Sync.
       {:else}
         No messages in {app.folderName}.
@@ -73,13 +79,18 @@
               {#if row.is_starred}<span class="star" aria-label="starred">★</span>{/if}
               {row.subject ?? "(no subject)"}
             </span>
-            <span class="snippet">{row.snippet}</span>
+            {#if app.searchActive && row.excerpt}
+              <!-- prettier-ignore -->
+              <span class="snippet">{#each splitExcerpt(row.excerpt) as piece}{#if piece.match}<mark>{piece.text}</mark>{:else}{piece.text}{/if}{/each}</span>
+            {:else}
+              <span class="snippet">{row.snippet}</span>
+            {/if}
             {#if app.scope === "all"}<span class="account">{row.account_email}</span>{/if}
           </button>
         </li>
       {/each}
     </ul>
-    {#if app.next}
+    {#if app.hasMore}
       <button onclick={() => app.loadMore()} disabled={app.listLoading}>
         {app.listLoading ? "Loading…" : "Load more"}
       </button>
@@ -142,6 +153,11 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  mark {
+    background: #fff3a3;
+    color: inherit;
+    border-radius: 2px;
   }
   .star {
     color: #d9a400;
