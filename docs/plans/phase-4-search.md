@@ -2,7 +2,7 @@
 
 Status: **PLAN ONLY. Nothing implemented.** Decisions in section 9 are settled. Waiting for your go.
 Builds on: Phase 3 (stored bodies, `message_bodies`, `attachments`). Unblocks: nothing else; actions are independent.
-Changed since the first draft: "fuzzy" now means **pieces inside words** (substring matching), not typo tolerance. This replaces the planned word-based index with a trigram index and supersedes the "no trigram for now" line in `PLAN.md`.
+Changed since the first draft: "fuzzy" now means **pieces inside words** (substring matching), not typo tolerance. This replaces the planned word-based index with a trigram index and supersedes the "no trigram for now" line in `PLAN.md`. Terms shorter than 3 characters are **ignored** (decided), which removes the slow scan from the design.
 
 ## 0. Goal and scope
 
@@ -13,14 +13,14 @@ Type in a search box, get the matching messages from this device, best match fir
 | Full-text search over subject, sender, recipients, attachment names, Gmail snippet, and the body of messages that were opened | Searching Gmail itself for mail not on this device |
 | **Substring matching**: every term matches anywhere inside words; case and accents ignored (`resume` finds `Résumé`) | Typo tolerance (`invoce` finding `invoice`); can be added on top later |
 | Words, "exact phrases" (as written, in a row), `from:` `to:` `subject:` filters | `OR`, `NOT`, dates, `is:unread`, labels, `has:attachment` |
-| Terms of 1 or 2 characters work too (through a slower scan) | |
+| Terms shorter than 3 characters are ignored, and the UI says which ones | Searching 1 to 2 character terms (`cv`, `ai`, and 2-character Chinese or Japanese words) |
 | Order picker: **Best match**, **Newest first**, **Oldest first** (default Best match, remembered) | Saved searches, search history |
 | Respects the account scope (all accounts, or one); searches all mail except Spam and Trash | Searching only the selected folder |
 | Excerpts with the matching text highlighted in the result rows | |
 | A line that says how much of the mail is searchable in full | Downloading all bodies so everything is searchable |
 | Focus the box with `/` or `Ctrl+K` | |
 
-Size: about 17 hours of agent work (2 days), in 7 commits, plus a manual test.
+Size: about 16 hours of agent work (2 days), in 7 commits, plus a manual test.
 
 ## 1. The limit to know first
 
@@ -32,7 +32,7 @@ Today in your database: 9 messages, 9 bodies (you just tested), so it looks comp
 
 - The bundled SQLite (3.53.2, via `rusqlite` with `bundled`) is compiled with `SQLITE_ENABLE_FTS5`. Phase 0 proved it (ADR-003).
 - FTS5's **trigram** tokenizer (SQLite 3.34 and later) indexes every 3-character sequence, which makes substring queries fast. Its options `case_sensitive 0` and `remove_diacritics 1` need SQLite 3.45 or later: the bundled 3.53.2 has them. UNVERIFIED until step 2: that the `remove_diacritics` option behaves as documented (a test settles it).
-- A trigram index cannot answer terms shorter than 3 characters. Those use `LIKE` on the stored text (a scan). Fine for thousands of messages; step 5 measures it on 20,000.
+- A trigram index cannot answer terms shorter than 3 characters. Decided: those terms are ignored (no scan, no `LIKE`), so every search is a fast index lookup.
 - Existing data: 8 of 9 bodies are HTML only (no `text` part). So the index needs plain text **extracted from the stored sanitized HTML**.
 - `rusqlite_migration` 2.6 has `M::up_with_hook(sql, hook)`: a migration can run Rust code in the same transaction. That fills the index for bodies that already exist.
 - All SQL lives in `db.rs`; deletes go through three functions (`delete_account`, `delete_messages`, `delete_labels`) plus `sweep_orphans`. The index must follow the same rule.
@@ -46,12 +46,12 @@ Today in your database: 9 messages, 9 bodies (you just tested), so it looks comp
 ```
 search box ──(300 ms after typing, or Enter)──> api.searchMessages(accountId?, query, order, next?)
   Rust `messages_search` (mail.rs)
-    1. parse_query(text)        pure: words, phrases, filters; splits long terms (3+) from short ones
-    2. build_match(...)         pure: safe FTS5 MATCH string for long terms; LIKE conditions for short ones
+    1. parse_query(text)        pure: words, phrases, filters; drops terms under 3 characters and remembers them
+    2. build_match(...)         pure: safe FTS5 MATCH string
     3. db::search_messages(...) joined to messages, scope filter, ordered and paged; returns the matched text
     4. excerpt::make(...)       pure: picks a window of text and marks the matches
     5. db::search_coverage(...) how many messages in scope have a stored body
-  <- SearchPage { rows (MessageRow + excerpt), next, coverage, notice }
+  <- SearchPage { rows (MessageRow + excerpt), next, coverage, ignored }
 ```
 
 ### 3.1 Schema V4
@@ -95,19 +95,16 @@ FTS5 has its own syntax (`AND`, `NOT`, `-`, `:`, `*`, quotes, `NEAR`). Passing u
 **Parse (`search_query.rs`, pure):**
 - Whitespace separates terms. `"quoted words"` is one term that must appear exactly as written (one space between words).
 - `from:x`, `to:x`, `subject:x` limit that term to the `sender`, `recipients`, `subject` columns. Anything else with a colon (`foo:bar`) is plain text.
-- All terms are AND-ed. At most 12 terms, each at most 64 characters; the rest is ignored. Nothing searchable (empty, only punctuation) gives no search and no error.
-- Each term is **long** (3 or more characters) or **short** (1 or 2).
+- A term shorter than **3 characters** (counted after trimming, spaces inside a phrase included) is **ignored**: it is left out of the search and returned in `ignored` so the UI can say so. `from:jo` is ignored the same way.
+- All other terms are AND-ed. At most 12 terms, each at most 64 characters; the rest is ignored (and reported the same way). If no term is left (empty, only punctuation, only short terms) there is no search and no error: the result is empty and `ignored` says why.
 
-**Build:**
-- Long terms go to FTS5: each becomes `"term"` with any `"` doubled, so typed operators are plain text. A filtered term becomes `subject : "x"`. All are AND-ed. In a trigram index this is a substring match anywhere in the column.
-- Short terms cannot use the index. Each becomes a `LIKE '%term%' ESCAPE '\'` condition on the filtered column, or an OR over all six columns when unfiltered, with `%`, `_` and `\` in the term escaped. They are AND-ed with the rest. (SQLite's `LIKE` ignores case only for ASCII and does not fold accents: a known small inconsistency for 1 to 2 character terms.)
-- If **every** term is short there is no FTS5 query at all: the search is the `LIKE` conditions alone, and "best match" is not available. The results are shown newest first, with the notice "Best match needs a word of at least 3 characters".
+**Build:** each term becomes `"term"` with any `"` doubled, so typed operators are plain text. A filtered term becomes `subject : "x"`. All are AND-ed. In a trigram index this is a substring match anywhere in the column. There is only one query shape, so Best match is always available.
 
-**Tests:** substring in the middle, start and end of a word; case; accents both ways (`resume` finds `résumé`, `résumé` finds `resume`); a 3-character term at the boundary and a 2-character one; `cv`, `ai`, `50%`, `a_b`, a backslash; phrases containing punctuation and spaces; non-Latin text (CJK terms of 2 characters go through the `LIKE` path); filters; unbalanced quotes; every FTS5 operator and special character typed as text; very long input; a fuzz loop that feeds random strings through the whole chain and through SQLite and asserts it never errors.
+**Tests:** substring in the middle, start and end of a word; case; accents both ways (`resume` finds `résumé`, `résumé` finds `resume`); a 3-character term (the smallest) and a 2-character one (ignored, reported); a phrase whose total length is under 3; phrases containing punctuation and spaces; non-Latin text of 3 or more characters; filters; unbalanced quotes; every FTS5 operator and special character typed as text; very long input; a fuzz loop that feeds random strings through the whole chain and through SQLite and asserts it never errors.
 
 ### 3.5 The search query, order and paging
 
-- `MATCH` (if there is a long term) on `message_search`, joined to `messages` and `accounts` (for the email) and left-joined to `message_bodies` (`has_body`).
+- `MATCH` on `message_search`, joined to `messages` and `accounts` (for the email) and left-joined to `message_bodies` (`has_body`).
 - Account scope: the same filter as the list (`all` or one account). Folder: `Membership::HasNoneOf(&["SPAM", "TRASH"])`.
 - Three orders, one query shape:
 
@@ -122,29 +119,29 @@ FTS5 has its own syntax (`AND`, `NOT`, `-`, `:`, `*`, quotes, `NEAR`). Passing u
 
 ### 3.6 Excerpts and highlighting (`excerpt.rs`, pure, in Rust)
 
-SQLite's `snippet()` does not give reliable results with a trigram tokenizer and cannot cover the `LIKE` terms, so the excerpt is built in Rust from the matched row's text:
+SQLite's `snippet()` does not give reliable results with a trigram tokenizer, so the excerpt is built in Rust from the matched row's text:
 - Fold the text and the terms the same way (lower case, accents removed, character by character so positions map back to the original text).
-- Look in the columns in this order: subject, sender, recipients, attachments, snippet, body. Take the first column that contains a term (a filtered term is only looked for in its own column).
+- Look in the columns in this order: subject, sender, recipients, attachments, snippet, body. Take the first column that contains a term (a filtered term is only looked for in its own column). The terms are only the ones that were searched (ignored short terms are not highlighted).
 - Cut a window of about 120 characters around the first match, with `…` at cut ends, and put two private-use characters (U+E000, U+E001) around **every** term occurrence in the window. The UI turns those into `<mark>` pieces **without any HTML from the database**.
 - The result rows carry the matched columns' text only for the rows on the page (at most 50 rows).
 - Tests: match at the start, middle and end; a window that has to be cut; accents; several terms; a term in a filter column only; no match found in the text (the row came from another column): fall back to the snippet; text with the marker characters in it (they are stripped first); a 200,000-character body.
 
 ### 3.7 IPC
 
-New command `messages_search { accountId: number | null, query: string, order: "best" | "newest" | "oldest", next?: SearchNext, limit?: number }` returning `SearchPage { rows: SearchRow[], next: SearchNext | null, coverage: { messages, with_body }, notice: string | null }`.
+New command `messages_search { accountId: number | null, query: string, order: "best" | "newest" | "oldest", next?: SearchNext, limit?: number }` returning `SearchPage { rows: SearchRow[], next: SearchNext | null, coverage: { messages, with_body }, ignored: string[] }`.
 - `SearchRow` is `MessageRow` plus `excerpt: string | null`.
 - `SearchNext` is `{ after: Cursor }` (date orders) or `{ offset: number }` (best match). The UI passes it back unchanged.
-- `notice` carries the one line to show about this search (for example, best match unavailable for short terms).
+- `ignored` lists the terms left out of the search (shorter than 3 characters, or beyond the 12-term limit), in the order typed.
 - Local only, works offline, no side effects. The query text is never logged.
 
 ## 4. Frontend
 
 | Piece | Plan |
 |---|---|
-| `SearchBox.svelte` (new) | `<form role="search">`, a labelled `type="search"` input, a **Sort by** select (Best match, Newest first, Oldest first; remembered in `localStorage` like the scope). Debounce 300 ms after typing; Enter searches now; Esc clears. A status line (`aria-live="polite"`): "12 results", "No results", the notice, the 500-cap note, the coverage note |
+| `SearchBox.svelte` (new) | `<form role="search">`, a labelled `type="search"` input, a **Sort by** select (Best match, Newest first, Oldest first; remembered in `localStorage` like the scope). Debounce 300 ms after typing; Enter searches now; Esc clears. A status line (`aria-live="polite"`): "12 results", "No results", "Ignored (under 3 characters): cv, ai", the 500-cap note, the coverage note |
 | Shortcuts | `/` and `Ctrl+K` focus the box, except while typing in another field |
 | `app.svelte.ts` | `query` and `searchOrder` state. `reloadList` and `loadMore` use `searchMessages` when the query has searchable text, else the normal list. Same sequence-number guard against stale answers. Changing scope or order re-runs the search. Clearing the box restores the folder list |
-| `MessageList.svelte` | In search mode the snippet line shows the excerpt with matches in `<mark>` (built from pieces, never from HTML). Empty states: "No matches", "Type to search" |
+| `MessageList.svelte` | In search mode the snippet line shows the excerpt with matches in `<mark>` (built from pieces, never from HTML). Empty states: "No matches", "Type at least 3 characters to search" (when every term was ignored) |
 | Folder picker | Disabled with the text "Searching all mail except Spam and Trash" while a search is active |
 | `excerpt.ts` (new, pure) | Splits an excerpt at the two marker characters into `{text, match}` pieces. Tested with `npm test` |
 | Reading pane | Unchanged. Opening a result works as today |
@@ -156,13 +153,13 @@ New command `messages_search { accountId: number | null, query: string, order: "
 |---|---|---|
 | 1 | `text.rs`: `plain_text` with tests (blocks, entities, style skip, whitespace, big input, Unicode). Adds `unicode-normalization` and checks the offline build | 2 h |
 | 2 | Migration V4 (trigram table), index maintenance in the five db paths, sweep, tests (V3 to V4 upgrade with data, every path, no orphans, accent option works). Measures the index size | 3 h |
-| 3 | `search_query.rs`: `parse_query`, `build_match`, long and short terms, the tests and fuzz in 3.4 | 2.5 h |
+| 3 | `search_query.rs`: `parse_query`, `build_match`, ignored terms, the tests and fuzz in 3.4 | 2 h |
 | 4 | `excerpt.rs`: folding, window, markers, tests in 3.6 | 2 h |
-| 5 | `db::search_messages` (three orders, both paging kinds, long and short terms), `search_coverage`, the `messages_search` command, tests (scope, folder, each order and its paging, the 500 cap, filters, all-short query, deleted messages disappear, performance check on 20,000 synthetic messages with both long and short terms) | 4 h |
+| 5 | `db::search_messages` (three orders, both paging kinds), `search_coverage`, the `messages_search` command, tests (scope, folder, each order and its paging, the 500 cap, filters, all terms ignored gives an empty page with `ignored` set, deleted messages disappear, performance check on 20,000 synthetic messages) | 3.5 h |
 | 6 | Frontend: `SearchBox`, sort select, shortcuts, state, list changes, `excerpt.ts` and its tests | 3.5 h |
 | 7 | Docs: ADR-036 (trigram, supersedes the `PLAN.md` line), database, ipc-contract, data-flow, low-level-design, testing, security note, known issues, changelog; marks PLAN.md phase 4 | 1 h |
 
-Total about 18 hours. Mutation checks on the query builder, the delete paths, the paging and the excerpt, as in Phase 3. Formatter, clippy, `cargo test`, `npm run check`, `npm test`, Prettier and a build before every commit.
+Total about 16 hours. Mutation checks on the query builder, the delete paths, the paging and the excerpt, as in Phase 3. Formatter, clippy, `cargo test`, `npm run check`, `npm test`, Prettier and a build before every commit.
 
 ## 6. Manual test (you, about 15 minutes, built app)
 
@@ -171,7 +168,7 @@ Total about 18 hours. Mutation checks on the query builder, the delete paths, th
 3. Search an accented word without the accent and the reverse.
 4. Search a word from the body of a message you opened, then one from a message you never opened: the first is found, the second is not, and the coverage line explains why. Open that message, search again: now found.
 5. Type `from:` plus part of a sender, then `"two words"`: filters and phrase work.
-6. Search a 2-letter term (`cv`) and a 1-letter one: results appear (a bit slower on a big mailbox). With only short terms, Best match shows the notice and sorts newest first.
+6. Search a 2-letter term (`cv`) and a 1-letter one: nothing is searched and the line says "Ignored (under 3 characters): cv". Search `cv invoice`: the search runs on `invoice` and the line still says `cv` was ignored.
 7. Type `"` alone, `AND`, `-`, `*`, `%`, `_`, `foo:bar`: no error, no crash.
 8. Press `/` and `Ctrl+K` with the focus elsewhere: the box takes focus. Press `/` inside a text field: it types a slash.
 9. Switch account tabs while a search is shown: results follow the scope.
@@ -185,7 +182,7 @@ Total about 18 hours. Mutation checks on the query builder, the delete paths, th
 | The index drifts from the messages | One place per event, tests for each, `sweep_orphans` safety net; a later "rebuild index" is a one-line migration hook |
 | FTS5 syntax injection | The query is built from tokens, never passed through; fuzz test |
 | The trigram index is large | Measured in step 2; only opened bodies are indexed; scale is small. If it ever matters, index bodies with the word tokenizer and keep trigram for the header columns |
-| Short terms scan the whole table | Measured on 20,000 messages in step 5; the scan reads stored text only; revisit if it is felt |
+| Short terms find nothing (decided), which hurts for 2-character Chinese or Japanese words and for names like `Jo` | The UI says what was ignored. If it is felt, a scan for short terms can be added later (about 4 hours; the design is in commit `d4bc776` of this plan) |
 | Ranking is less sharp than with words | Column weights; weights are one line to tune; date orders are always available |
 | Highlights miss on unusual accents | Result is still found; common Latin letters are tested |
 | Best-match paging is unstable while the index changes | Capped at 500, the UI skips repeated ids; date orders use keyset paging |
@@ -194,7 +191,7 @@ Total about 18 hours. Mutation checks on the query builder, the delete paths, th
 
 ## 8. Not in this phase
 
-Gmail-side search, typo tolerance, saved searches, an `is:`/date/label syntax, indexing attachment contents, downloading bodies for search.
+Gmail-side search, typo tolerance, searching terms under 3 characters, saved searches, an `is:`/date/label syntax, indexing attachment contents, downloading bodies for search.
 
 ## 9. Decisions (settled)
 
@@ -203,12 +200,13 @@ Gmail-side search, typo tolerance, saved searches, an `is:`/date/label syntax, i
 | 1 | Which mail is searched | All mail except Spam and Trash, whatever folder is selected |
 | 2 | Order | The user picks: Best match, Newest first, Oldest first. Default Best match |
 | 3 | Bodies never opened | Nothing in v1; the coverage line says what is covered |
-| 4 | Query syntax | Words, "phrases", `from:` `to:` `subject:`, and **matches anywhere inside words** (substring, trigram index). Richer filters and typo tolerance later |
+| 4 | Query syntax | Words, "phrases", `from:` `to:` `subject:`, and **matches anywhere inside words** (substring, trigram index). Terms under 3 characters are ignored and reported. Richer filters and typo tolerance later |
 | 5 | When it searches | 300 ms after typing, and on Enter |
 | 6 | Highlighted excerpts | Yes |
 | 7 | Gmail-side search | No; local only |
 | 8 | Attachment names searchable | Yes |
 | 9 | Shortcut | Both `/` and `Ctrl+K` |
 | 10 | Existing stored bodies | The migration indexes them automatically |
+| 11 | Terms of 1 or 2 characters | Ignored, and listed in the UI |
 
-**One default you can veto:** terms of 1 or 2 characters work through a slower scan (section 3.4). The alternative is to ignore them and say so, which is simpler and always fast but makes searches like `cv` or `ai` find nothing.
+**No open questions.** One consequence to be aware of: Chinese and Japanese words are often 1 or 2 characters, so those cannot be searched until short terms are supported (section 7).
