@@ -319,7 +319,8 @@ sequenceDiagram
 ```
 
 - Local only: no network, works offline. The index is kept current by sync (header text), by opening a message (body text) and by the delete paths.
-- Order: `newest` and `oldest` page with a `(date, id)` cursor; `best` pages with an offset and stops at 500 results.
+- Tiers: with two or more plain words, `build_plan` gives a query for "any word" (which finds the messages) and one for "all words" (which marks the full matches, tier 0; the rest are tier 1). Filtered terms are required in both. Every order puts tier 0 first.
+- Order: `newest` and `oldest` page with a `(tier, date, id)` cursor; `best` orders by tier, then `bm25` (the whole typed text and runs of neighbouring words are in the query as phrases, so a message with the words in a row scores above one with them apart), pages with an offset and stops at 500 results, partial matches included.
 - Searching waits while a sync batch is being written (one SQLite connection).
 
 ## 11. Events (Rust to UI)

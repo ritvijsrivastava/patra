@@ -49,6 +49,8 @@ export type MessageRow = {
   has_body: boolean;
   /** Search results only: the matching text, with U+E000 before and U+E001 after each match. */
   excerpt?: string | null;
+  /** Search results only: only some of the typed words match. These come after the full matches. */
+  partial?: boolean;
 };
 
 export type MessagePage = { rows: MessageRow[]; next: Cursor | null };
@@ -122,7 +124,7 @@ export const listMessages = (
 export type SearchOrder = "best" | "newest" | "oldest";
 
 /** Where the next page of search results starts. Pass the previous page's value back unchanged. */
-export type SearchNext = { after: Cursor } | { offset: number };
+export type SearchNext = { after: Cursor & { tier: number } } | { offset: number };
 
 export type SearchPage = {
   rows: MessageRow[];

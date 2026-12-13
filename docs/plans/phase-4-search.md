@@ -211,6 +211,14 @@ Total about 16 hours. Mutation checks on the query builder, the delete paths, th
 
 Gmail-side search, typo tolerance, searching terms under 3 characters, saved searches, an `is:`/date/label syntax, indexing attachment contents, downloading bodies for search.
 
+## 8b. Revision after first use (2026-12-13): whole text first, then some of the words
+
+Reported: `individual remitt` highlighted only `remitt`. Cause: the excerpt window opened at the first match of any word. The user also asked for the whole typed text to be considered first, then sub-phrases and words, and chose to **also show messages with only some of the words below the full matches**. Built as ADR-037:
+- **Tiers.** Full matches (all words) before partial matches (some words), in every order. Filters stay required; one plain word has no partial tier. A line in the list separates them.
+- **Ranking in Best match.** A message with the whole text in a row scores above one with neighbouring words in a row, above separate words (phrases in the query; the result set does not change).
+- **Excerpts.** Best window (words in a row first, then most different words), best column, two short windows when the words are far apart.
+- **Cap.** The 500 best-match limit counts partial matches.
+
 ## 9. Decisions (settled)
 
 | # | Question | Decision |

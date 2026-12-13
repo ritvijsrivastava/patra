@@ -11,6 +11,7 @@ import {
 
 const state = (overrides: Partial<SearchState> = {}): SearchState => ({
   count: 12,
+  partial: 0,
   hasMore: false,
   order: "newest",
   typed: "invoice",
@@ -105,6 +106,20 @@ describe("statusLines", () => {
       statusLines(state({ typed: "a b c", ignored: ["a", "b"] }))[1],
       "Ignored (under 3 characters): a, b",
     );
+  });
+
+  it("explains partial matches", () => {
+    const lines = statusLines(state({ count: 5, partial: 2 }));
+    assert.deepEqual(lines, [
+      "5 results.",
+      "The messages below the line match only some of the words.",
+    ]);
+    assert.deepEqual(statusLines(state({ count: 3, partial: 3 })), [
+      "3 results.",
+      "No message has all the words. These match some of them.",
+    ]);
+    assert.deepEqual(statusLines(state({ count: 3, partial: 0 })), ["3 results."]);
+    assert.deepEqual(statusLines(state({ count: 0, partial: 0 })), ["No results."]);
   });
 
   it("lists terms beyond the twelfth separately", () => {

@@ -44,6 +44,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-034 | "Sign in again" verifies the account that signs in | Accepted |
 | ADR-035 | Rendering mail: sanitize on write, sandboxed iframe with one pinned script, strict app CSP | Accepted |
 | ADR-036 | Search: a trigram full-text index, terms under 3 characters ignored | Accepted |
+| ADR-037 | Search: the whole typed text first, then some of the words; excerpts that show the words together | Accepted |
 
 ---
 
@@ -282,3 +283,15 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 - **Rejected:** typo tolerance (the user chose substring matching; can be added later); downloading bodies for search; searching Gmail itself; a word-based index plus a separate substring index.
 - **Consequences:** the index is about 5 times the size of the indexed text (measured about 11 KB per opened message, 0.75 KB per message for headers); ranking by `bm25` over trigrams is less sharp than word-based ranking (column weights make subject and sender matches win); Chinese and Japanese words of 1 or 2 characters cannot be searched (KI-22).
 - **Where:** `src-tauri/src/{text,search_query,excerpt}.rs`, `db.rs` (schema V4, `search_messages`, `search_coverage`), `mail.rs` (`messages_search`), `src/lib/{SearchBox.svelte,excerpt.ts,debounce.ts,shortcuts.ts,searchStatus.ts}`.
+
+## ADR-037: Search: the whole typed text first, then some of the words; excerpts that show the words together
+- **Context:** after the first manual use of search: typing `individual remitt` found the right message but highlighted only `remitt`, and the user asked that the complete text be considered first, then sub-phrases and words. The cause of the highlight was the excerpt window (it opened at the first match of any word, 360 characters before the other word); the search itself had required both words.
+- **Decision (amends ADR-036):**
+  1. **Two tiers.** With at least two plain words, messages that have **all** the words come first and messages that have **some** of them follow (flagged `partial`, with a line in the list: "Only some of the words match"). This holds in every order. Filtered terms (`from:` `to:` `subject:`) stay required. One plain word: no partial tier.
+  2. **Phrase first in best match.** The query also lists the whole typed text and every run of neighbouring words as phrases. They do not widen the result set, but `bm25` scores a message with the words in a row above one with them apart, then pairs, then separate words.
+  3. **Excerpts follow the search.** The window with the words in a row (longest run first), else the most different words; the best column, not the first; two short windows joined by `…` when the words are too far apart for one. Excerpts may use two lines in the list.
+  4. The date cursor carries the tier: `{ after: { tier, date, id } }`.
+- **Rejected:** matching any word as the only rule (noisy, and no sense of "best"); relaxing filtered terms; boosting by a second query per tier (slower); showing a single window only (hid the second word in the reported case).
+- **Consequences:** an OR-style query returns more rows, so multi-word searches cost more (measured 350 ms worst case, four common words over 20,000 messages, debug build). The 500 cap counts partial matches. KI-23 and KI-22 are unchanged.
+- **Where:** `search_query.rs` (`MatchPlan`, `build_plan`), `db.rs` (`search_messages`, `SearchCursor`), `mail.rs`, `excerpt.rs`, `src/lib/{MessageList.svelte,searchStatus.ts}`.
+

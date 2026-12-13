@@ -10,6 +10,8 @@ export type SearchOrder = "best" | "newest" | "oldest";
 export type SearchState = {
   /** Results loaded so far. */
   count: number;
+  /** Of those, the ones where only some of the words match. */
+  partial: number;
   /** There is another page. */
   hasMore: boolean;
   order: SearchOrder;
@@ -71,6 +73,13 @@ export function statusLines(state: SearchState): string[] {
     lines.push("No results.");
   } else {
     lines.push(countText(state.count, state.hasMore) + ".");
+  }
+  if (state.count > 0 && state.partial > 0) {
+    lines.push(
+      state.partial === state.count
+        ? "No message has all the words. These match some of them."
+        : "The messages below the line match only some of the words.",
+    );
   }
   if (short.length > 0) lines.push(`Ignored (under 3 characters): ${short.join(", ")}`);
   if (extra.length > 0) lines.push(`Ignored (more than 12 words): ${extra.join(", ")}`);

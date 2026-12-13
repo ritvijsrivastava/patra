@@ -5,6 +5,7 @@
 //! by the delete functions below, which remove child rows in the same transaction as their
 //! parents. `PRAGMA foreign_keys` is never turned on. Do not run `DELETE` anywhere else.
 
+use crate::search_query::MatchPlan;
 use crate::text;
 use log::warn;
 use rusqlite::{
@@ -256,13 +257,22 @@ pub enum SearchOrder {
     Oldest,
 }
 
+/// The last row of a page of search results in a date order. Results come in two tiers (0: every
+/// word matched, 1: only some words matched), each ordered by date, so the cursor needs the tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchCursor {
+    pub tier: i64,
+    pub date: i64,
+    pub id: i64,
+}
+
 /// Where the next page of search results starts. Date orders continue after the last row
 /// (keyset, like the message list); best match continues at an offset, because a score is a
 /// poor keyset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchNext {
-    After(Cursor),
+    After(SearchCursor),
     Offset(i64),
 }
 
@@ -290,6 +300,8 @@ pub struct SearchText {
 pub struct SearchHit {
     pub row: MessageRow,
     pub text: SearchText,
+    /// Only some of the words matched (the full matches come first).
+    pub partial: bool,
 }
 
 /// A stored message header with everything the reader needs, plus the ids to fetch its body.
@@ -871,34 +883,60 @@ pub fn get_body(conn: &Connection, message_id: i64) -> rusqlite::Result<Option<S
     Ok(Some(body))
 }
 
-/// One page of messages whose index row matches `match_expression` (an FTS5 query built by
-/// `search_query::build_match`), in the folder and account scope, in the given order.
-/// `next` must fit the order (`After` for the date orders, `Offset` for best match) and `limit`
-/// is the page size; one extra row is read so the caller can tell whether there is a next page.
-/// Best match never goes past [`MAX_BEST_MATCHES`] results in total.
+/// One page of messages found by the plan (see `search_query::MatchPlan`), in the folder and
+/// account scope, in the given order.
+///
+/// Results come in two tiers: the messages with every word first, then (when the plan has a
+/// partial tier) the ones with only some of the words. Within a tier:
+/// - newest and oldest order by date, id, and continue after `SearchNext::After`;
+/// - best match orders by `bm25` (a message that has the words in a row ranks above one that has
+///   them apart), then newest first, and continues at `SearchNext::Offset`.
+///
+/// `next` must fit the order, and `limit` is the page size; one extra row is read so the caller
+/// can tell whether there is a next page. Best match never goes past [`MAX_BEST_MATCHES`] results
+/// in total, partial matches included.
 pub fn search_messages(
     conn: &Connection,
     account: Option<i64>,
     folder: &Membership,
-    match_expression: &str,
+    plan: &MatchPlan,
     order: SearchOrder,
     next: Option<SearchNext>,
     limit: i64,
 ) -> rusqlite::Result<Vec<SearchHit>> {
     let (filter, mut params) = folder.filter(account);
+    let match_at = params.len() + 1;
+    params.push(Value::Text(plan.retrieve().to_string()));
+    // 0 for a message that has every word, 1 for one that has only some. The whole-text query is
+    // run once as a sub-select; without a partial tier every found message is a full match.
+    let tier = if plan.has_partial_tier() {
+        params.push(Value::Text(plan.all.clone()));
+        format!(
+            "CASE WHEN message_search.rowid IN
+                (SELECT rowid FROM message_search WHERE message_search MATCH ?{}) THEN 0 ELSE 1 END",
+            match_at + 1
+        )
+    } else {
+        "0".to_string()
+    };
+    // `ORDER BY 0` would mean "the 0th column", so without a partial tier the tier is left out.
+    let tier_first = if plan.has_partial_tier() {
+        format!("{tier}, ")
+    } else {
+        String::new()
+    };
     let mut sql = format!(
         "SELECT m.id, m.account_id, a.email, m.subject, m.from_name, m.from_addr,
                 m.date, m.snippet, m.is_read, m.is_starred, b.message_id IS NOT NULL,
                 message_search.subject, message_search.sender, message_search.recipients,
-                message_search.attachments, message_search.snippet, message_search.body
+                message_search.attachments, message_search.snippet, message_search.body,
+                {tier}
          FROM message_search
               JOIN messages m ON m.id = message_search.rowid
               JOIN accounts a ON a.id = m.account_id
               LEFT JOIN message_bodies b ON b.message_id = m.id
-         WHERE {filter} AND message_search MATCH ?{}",
-        params.len() + 1
+         WHERE {filter} AND message_search MATCH ?{match_at}"
     );
-    params.push(Value::Text(match_expression.to_string()));
     match (order, next) {
         (SearchOrder::Best, next) => {
             let offset = match next {
@@ -915,7 +953,8 @@ pub fn search_messages(
                 return Ok(Vec::new());
             }
             sql.push_str(&format!(
-                " ORDER BY bm25(message_search, {BM25_WEIGHTS}), m.date DESC, m.id DESC LIMIT ?{} OFFSET ?{}",
+                " ORDER BY {tier_first}bm25(message_search, {BM25_WEIGHTS}), m.date DESC, m.id DESC
+                  LIMIT ?{} OFFSET ?{}",
                 params.len() + 1,
                 params.len() + 2
             ));
@@ -932,11 +971,13 @@ pub fn search_messages(
                 Some(SearchNext::After(cursor)) => {
                     let n = params.len();
                     sql.push_str(&format!(
-                        " AND (m.date {compare} ?{} OR (m.date = ?{} AND m.id {compare} ?{}))",
-                        n + 1,
-                        n + 1,
-                        n + 2
+                        " AND ({tier} > ?{t} OR ({tier} = ?{t}
+                                AND (m.date {compare} ?{d} OR (m.date = ?{d} AND m.id {compare} ?{i}))))",
+                        t = n + 1,
+                        d = n + 2,
+                        i = n + 3
                     ));
+                    params.push(Value::Integer(cursor.tier));
                     params.push(Value::Integer(cursor.date));
                     params.push(Value::Integer(cursor.id));
                 }
@@ -947,7 +988,7 @@ pub fn search_messages(
                 }
             }
             sql.push_str(&format!(
-                " ORDER BY m.date {direction}, m.id {direction} LIMIT ?{}",
+                " ORDER BY {tier_first}m.date {direction}, m.id {direction} LIMIT ?{}",
                 params.len() + 1
             ));
             params.push(Value::Integer(limit + 1));
@@ -980,6 +1021,7 @@ pub fn search_messages(
                 snippet: text(15)?,
                 body: text(16)?,
             },
+            partial: r.get::<_, i64>(17)? != 0,
         })
     })?
     .collect()
@@ -2330,7 +2372,11 @@ mod tests {
         next: Option<SearchNext>,
         limit: i64,
     ) -> Vec<SearchHit> {
-        search_messages(conn, account, &all_mail(), expression, order, next, limit).unwrap()
+        let plan = MatchPlan {
+            all: expression.to_string(),
+            any: None,
+        };
+        search_messages(conn, account, &all_mail(), &plan, order, next, limit).unwrap()
     }
 
     /// An account with labels INBOX, SPAM, TRASH and messages about invoices on dates 10 to 14.
@@ -2485,19 +2531,26 @@ mod tests {
             assert_eq!(everything.len(), 27);
             let mut paged = Vec::new();
             let mut next = None;
-            loop {
+            let mut paging_ended = false;
+            for _page in 0..300 {
                 let hits = run(&conn, None, "\"invoice\"", order, next, 7);
                 let more = hits.len() > 7;
                 paged.extend(ids(&hits[..hits.len().min(7)]));
                 if !more {
+                    paging_ended = true;
                     break;
                 }
                 let last = &hits[6].row;
-                next = Some(SearchNext::After(Cursor {
+                next = Some(SearchNext::After(SearchCursor {
+                    tier: 0,
                     date: last.date,
                     id: last.id,
                 }));
             }
+            assert!(
+                paging_ended,
+                "paging never ended: the cursor does not advance"
+            );
             assert_eq!(paged, everything, "{order:?}");
         }
     }
@@ -2518,7 +2571,8 @@ mod tests {
             None,
             "\"invoice\"",
             SearchOrder::Newest,
-            Some(SearchNext::After(Cursor {
+            Some(SearchNext::After(SearchCursor {
+                tier: 0,
                 date: last.date,
                 id: last.id,
             })),
@@ -2623,7 +2677,8 @@ mod tests {
         ));
         let mut paged = Vec::new();
         let mut offset = 0;
-        loop {
+        let mut paging_ended = false;
+        for _page in 0..300 {
             let hits = run(
                 &conn,
                 None,
@@ -2635,10 +2690,15 @@ mod tests {
             let more = hits.len() > 6;
             paged.extend(ids(&hits[..hits.len().min(6)]));
             if !more {
+                paging_ended = true;
                 break;
             }
             offset += 6;
         }
+        assert!(
+            paging_ended,
+            "paging never ended: the cursor does not advance"
+        );
         assert_eq!(paged, everything);
         assert_eq!(paged.len(), 21);
     }
@@ -2698,7 +2758,11 @@ mod tests {
     #[test]
     fn a_position_that_does_not_fit_the_order_is_an_error() {
         let (conn, _) = searchable();
-        let after = Some(SearchNext::After(Cursor { date: 1, id: 1 }));
+        let after = Some(SearchNext::After(SearchCursor {
+            tier: 0,
+            date: 1,
+            id: 1,
+        }));
         let offset = Some(SearchNext::Offset(1));
         for (order, next) in [
             (SearchOrder::Best, after),
@@ -2706,7 +2770,11 @@ mod tests {
             (SearchOrder::Oldest, offset),
             (SearchOrder::Best, Some(SearchNext::Offset(-1))),
         ] {
-            let result = search_messages(&conn, None, &all_mail(), "\"invoice\"", order, next, 5);
+            let plan = MatchPlan {
+                all: "\"invoice\"".into(),
+                any: None,
+            };
+            let result = search_messages(&conn, None, &all_mail(), &plan, order, next, 5);
             assert!(result.is_err(), "{order:?} {next:?}");
         }
     }
@@ -2843,11 +2911,288 @@ mod tests {
             assert_eq!(serde_json::to_string(&order).unwrap(), json);
         }
         assert!(serde_json::from_str::<SearchOrder>("\"relevance\"").is_err());
-        let after: SearchNext = serde_json::from_str(r#"{"after":{"date":5,"id":9}}"#).unwrap();
-        assert_eq!(after, SearchNext::After(Cursor { date: 5, id: 9 }));
+        let after: SearchNext =
+            serde_json::from_str(r#"{"after":{"tier":1,"date":5,"id":9}}"#).unwrap();
+        assert_eq!(
+            after,
+            SearchNext::After(SearchCursor {
+                tier: 1,
+                date: 5,
+                id: 9
+            })
+        );
         let offset: SearchNext = serde_json::from_str(r#"{"offset":40}"#).unwrap();
         assert_eq!(offset, SearchNext::Offset(40));
         assert_eq!(serde_json::to_string(&offset).unwrap(), r#"{"offset":40}"#);
         assert!(serde_json::from_str::<SearchNext>(r#"{"other":1}"#).is_err());
+    }
+
+    // ---- full and partial matches, phrase first ---------------------------------------------
+
+    /// Searches with typed text, the way `mail::search_page` does.
+    fn typed(
+        conn: &Connection,
+        query: &str,
+        order: SearchOrder,
+        next: Option<SearchNext>,
+        limit: i64,
+    ) -> Vec<SearchHit> {
+        let plan = crate::search_query::build_plan(&crate::search_query::parse_query(query).terms)
+            .expect("something searchable");
+        search_messages(conn, None, &all_mail(), &plan, order, next, limit).unwrap()
+    }
+
+    fn subjects_of(hits: &[SearchHit]) -> Vec<String> {
+        hits.iter()
+            .map(|h| h.row.subject.clone().unwrap())
+            .collect()
+    }
+
+    /// Mail about remittances: two with both words, two with one, one with neither.
+    fn remittances() -> (Connection, i64) {
+        let mut conn = memory();
+        let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
+        sync_labels(&mut conn, account, &[label("INBOX")]).unwrap();
+        let mut mail = vec![
+            titled(
+                "apart",
+                &["INBOX"],
+                50,
+                "Remittances arrived for one individual",
+            ),
+            titled("phrase", &["INBOX"], 10, "Your individual remittances"),
+            titled("only-ind", &["INBOX"], 90, "An individual account"),
+            titled("only-rem", &["INBOX"], 70, "Remittance report"),
+            titled("none", &["INBOX"], 80, "Weekly newsletter"),
+        ];
+        for m in &mut mail {
+            m.snippet = String::new();
+        }
+        upsert_messages(&mut conn, account, &mail).unwrap();
+        (conn, account)
+    }
+
+    #[test]
+    fn full_matches_come_before_partial_matches_and_are_flagged() {
+        let (conn, _) = remittances();
+        let hits = typed(&conn, "individual remitt", SearchOrder::Best, None, 20);
+        let flags: Vec<(String, bool)> = hits
+            .iter()
+            .map(|h| (h.row.subject.clone().unwrap(), h.partial))
+            .collect();
+        assert_eq!(flags.len(), 4, "the newsletter has neither word");
+        assert!(!flags[0].1 && !flags[1].1, "{flags:?}");
+        assert!(flags[2].1 && flags[3].1, "{flags:?}");
+        assert!(!flags.iter().any(|(s, _)| s == "Weekly newsletter"));
+    }
+
+    #[test]
+    fn the_whole_text_in_a_row_ranks_above_the_words_apart() {
+        let (conn, _) = remittances();
+        let hits = typed(&conn, "individual remitt", SearchOrder::Best, None, 20);
+        assert_eq!(
+            subjects_of(&hits)[..2],
+            [
+                "Your individual remittances",
+                "Remittances arrived for one individual"
+            ],
+            "the phrase first, then the words apart (the newer message does not win)"
+        );
+    }
+
+    #[test]
+    fn a_partial_match_never_outranks_a_full_match_whatever_its_score_or_date() {
+        let (mut conn, account) = remittances();
+        let mut loud = titled(
+            "loud",
+            &["INBOX"],
+            999,
+            "individual individual individual individual",
+        );
+        loud.snippet = "individual individual individual".into();
+        upsert_messages(&mut conn, account, &[loud]).unwrap();
+        for order in [SearchOrder::Best, SearchOrder::Newest, SearchOrder::Oldest] {
+            let hits = typed(&conn, "individual remitt", order, None, 20);
+            let first_partial = hits.iter().position(|h| h.partial).unwrap();
+            assert!(
+                hits[..first_partial].iter().all(|h| !h.partial),
+                "{order:?}"
+            );
+            assert!(hits[first_partial..].iter().all(|h| h.partial), "{order:?}");
+            assert_eq!(first_partial, 2, "{order:?}: two full matches first");
+        }
+    }
+
+    #[test]
+    fn date_orders_sort_each_tier_by_date() {
+        let (conn, _) = remittances();
+        let newest = typed(&conn, "individual remitt", SearchOrder::Newest, None, 20);
+        assert_eq!(
+            subjects_of(&newest),
+            [
+                "Remittances arrived for one individual", // full, date 50
+                "Your individual remittances",            // full, date 10
+                "An individual account",                  // partial, date 90
+                "Remittance report",                      // partial, date 70
+            ]
+        );
+        let oldest = typed(&conn, "individual remitt", SearchOrder::Oldest, None, 20);
+        assert_eq!(
+            subjects_of(&oldest),
+            [
+                "Your individual remittances",
+                "Remittances arrived for one individual",
+                "Remittance report",
+                "An individual account",
+            ]
+        );
+    }
+
+    #[test]
+    fn keyset_paging_crosses_the_tier_boundary_without_repeats_or_gaps() {
+        let (mut conn, account) = remittances();
+        let more: Vec<NewMessage> = (0..6)
+            .map(|i| {
+                let mut m = titled(
+                    &format!("x{i}"),
+                    &["INBOX"],
+                    200 + i,
+                    &format!("individual only {i}"),
+                );
+                m.snippet = String::new();
+                m
+            })
+            .collect();
+        upsert_messages(&mut conn, account, &more).unwrap();
+        for order in [SearchOrder::Newest, SearchOrder::Oldest] {
+            let all = ids(&typed(&conn, "individual remitt", order, None, 100));
+            assert_eq!(all.len(), 10);
+            for size in [1, 2, 3, 4] {
+                let mut paged = Vec::new();
+                let mut next = None;
+                let mut paging_ended = false;
+                for _page in 0..300 {
+                    let hits = typed(&conn, "individual remitt", order, next, size);
+                    let more = hits.len() as i64 > size;
+                    let page = &hits[..hits.len().min(size as usize)];
+                    paged.extend(ids(page));
+                    if !more {
+                        paging_ended = true;
+                        break;
+                    }
+                    let last = page.last().unwrap();
+                    next = Some(SearchNext::After(SearchCursor {
+                        tier: i64::from(last.partial),
+                        date: last.row.date,
+                        id: last.row.id,
+                    }));
+                }
+                assert!(
+                    paging_ended,
+                    "paging never ended: the cursor does not advance"
+                );
+                assert_eq!(paged, all, "{order:?} pages of {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn best_match_offset_paging_continues_into_the_partial_matches() {
+        let (conn, _) = remittances();
+        let all = ids(&typed(
+            &conn,
+            "individual remitt",
+            SearchOrder::Best,
+            None,
+            100,
+        ));
+        let first = typed(&conn, "individual remitt", SearchOrder::Best, None, 3);
+        assert_eq!(first.len(), 4, "one extra row says there is more");
+        let second = typed(
+            &conn,
+            "individual remitt",
+            SearchOrder::Best,
+            Some(SearchNext::Offset(3)),
+            3,
+        );
+        let paged: Vec<i64> = ids(&first[..3]).into_iter().chain(ids(&second)).collect();
+        assert_eq!(paged, all);
+        assert!(
+            second[0].partial,
+            "the third result is already a partial match"
+        );
+    }
+
+    #[test]
+    fn one_plain_word_has_no_partial_matches() {
+        let (conn, _) = remittances();
+        let hits = typed(&conn, "individual", SearchOrder::Best, None, 20);
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| !h.partial));
+    }
+
+    #[test]
+    fn filtered_terms_stay_required_and_only_plain_words_are_relaxed() {
+        let (mut conn, account) = remittances();
+        let mut from_ada = titled("ada-one", &["INBOX"], 60, "individual remittances");
+        from_ada.from_name = Some("Ada Lovelace".into());
+        let mut ada_partial = titled("ada-two", &["INBOX"], 61, "just individual");
+        ada_partial.from_name = Some("Ada Lovelace".into());
+        upsert_messages(&mut conn, account, &[from_ada, ada_partial]).unwrap();
+        let hits = typed(
+            &conn,
+            "from:ada individual remitt",
+            SearchOrder::Newest,
+            None,
+            20,
+        );
+        assert_eq!(
+            subjects_of(&hits),
+            ["individual remittances", "just individual"]
+        );
+        assert_eq!(
+            hits.iter().map(|h| h.partial).collect::<Vec<_>>(),
+            [false, true]
+        );
+        let only_filter_and_one_word =
+            typed(&conn, "from:ada individual", SearchOrder::Newest, None, 20);
+        assert!(
+            only_filter_and_one_word.iter().all(|h| !h.partial),
+            "one plain word: nothing to relax"
+        );
+        assert_eq!(only_filter_and_one_word.len(), 2);
+    }
+
+    #[test]
+    fn neighbouring_words_in_a_row_rank_above_words_scattered() {
+        let (mut conn, account) = remittances();
+        let mut pair = titled("pair", &["INBOX"], 1, "aaa bbb then ccc somewhere");
+        pair.snippet = String::new();
+        let mut scattered = titled("scattered", &["INBOX"], 2, "aaa then ccc then bbb");
+        scattered.snippet = String::new();
+        let mut other_pair = titled("other-pair", &["INBOX"], 3, "ccc and aaa with bbb");
+        other_pair.snippet = String::new();
+        upsert_messages(&mut conn, account, &[pair, scattered, other_pair]).unwrap();
+        let hits = typed(&conn, "aaa bbb ccc", SearchOrder::Best, None, 20);
+        assert_eq!(hits.len(), 3);
+        assert!(hits.iter().all(|h| !h.partial), "all three have every word");
+        assert_eq!(
+            hits[0].row.subject.as_deref(),
+            Some("aaa bbb then ccc somewhere"),
+            "aaa bbb in a row ranks first"
+        );
+    }
+
+    #[test]
+    fn the_tier_is_part_of_the_cursor_json() {
+        let cursor = SearchCursor {
+            tier: 1,
+            date: 5,
+            id: 9,
+        };
+        assert_eq!(
+            serde_json::to_string(&SearchNext::After(cursor)).unwrap(),
+            r#"{"after":{"tier":1,"date":5,"id":9}}"#
+        );
     }
 }

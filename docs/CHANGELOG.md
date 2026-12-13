@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Search revised (ADR-037): the whole typed text ranks first and messages with only some of the words are shown below the full matches (flagged partial, with a dividing line); excerpts pick the window and column that show the most words and use two windows when the words are far apart (fixes 'individual remitt' highlighting only one word). 377 Rust tests, 81 frontend tests.
 - 2026-12-13: Phase 4 step 7: docs swept. ADR-036 (trigram index, supersedes the PLAN.md tokenizer line), security notes, known issues KI-22 and KI-23, README, PLAN, architecture. Phase 4 complete pending a manual test of the built app.
 - 2026-12-13: Phase 4 step 6: search UI. SearchBox (300 ms debounce, Enter, Escape, sort select, / and Ctrl+K), excerpt marks, status lines, folder select disabled while searching; 41 new frontend tests (npm test 80) and a Chromium run of the real components (30 checks).
 - 2026-12-13: Phase 4 step 5: db::search_messages and search_coverage (three orders, keyset and offset paging, 500 cap), search_page and the messages_search command. 337 Rust tests plus a 20,000-message check (27 to 140 ms per search, debug build).

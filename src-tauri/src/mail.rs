@@ -3,8 +3,8 @@
 //! (`gmail/`) for its body, which then writes it to SQLite (PLAN.md, "Architecture").
 
 use crate::db::{
-    self, Cursor, Db, MAX_BEST_MATCHES, MessageHeader, MessageRow, SearchNext, SearchOrder,
-    StoredBody,
+    self, Cursor, Db, MAX_BEST_MATCHES, MessageHeader, MessageRow, SearchCursor, SearchNext,
+    SearchOrder, StoredBody,
 };
 use crate::excerpt::{self, RowText};
 use crate::gmail::{self, Error, folder::Folder, session::Sessions};
@@ -112,6 +112,8 @@ pub struct SearchRow {
     /// The matching text with `U+E000` before and `U+E001` after each match (see `excerpt.rs`),
     /// or the Gmail snippet when the text itself has no match. `None` when there is nothing.
     pub excerpt: Option<String>,
+    /// Only some of the words matched. These come after every row that has all the words.
+    pub partial: bool,
 }
 
 /// How much of the searched mail can be searched in full text.
@@ -163,14 +165,14 @@ pub async fn search_page(
     }
     let limit = limit.clamp(1, MAX_LIMIT);
     let parsed = search_query::parse_query(query);
-    let expression = search_query::build_match(&parsed.terms);
+    let plan = search_query::build_plan(&parsed.terms);
     let terms = parsed.terms;
     let (hits, (messages, with_body)) = db
         .run(move |c| {
             let membership = db::Membership::HasNoneOf(&["SPAM", "TRASH"]);
-            let hits = match &expression {
-                Some(expression) => {
-                    db::search_messages(c, account_id, &membership, expression, order, next, limit)?
+            let hits = match &plan {
+                Some(plan) => {
+                    db::search_messages(c, account_id, &membership, plan, order, next, limit)?
                 }
                 None => Vec::new(),
             };
@@ -196,6 +198,7 @@ pub async fn search_page(
         rows.push(SearchRow {
             row: hit.row,
             excerpt,
+            partial: hit.partial,
         });
     }
     let next = match (more, order, rows.last()) {
@@ -208,7 +211,8 @@ pub async fn search_page(
             let following = offset + rows.len() as i64;
             (following < MAX_BEST_MATCHES).then_some(SearchNext::Offset(following))
         }
-        (true, _, Some(last)) => Some(SearchNext::After(Cursor {
+        (true, _, Some(last)) => Some(SearchNext::After(SearchCursor {
+            tier: i64::from(last.partial),
             date: last.row.date,
             id: last.row.id,
         })),
@@ -765,7 +769,8 @@ mod tests {
             let mut seen = Vec::new();
             let mut next = None;
             let mut pages = 0;
-            loop {
+            let mut paging_ended = false;
+            for _page in 0..300 {
                 let page = search_page(&db, None, "invoice", order, next, 10)
                     .await
                     .unwrap();
@@ -773,9 +778,16 @@ mod tests {
                 pages += 1;
                 match page.next {
                     Some(n) => next = Some(n),
-                    None => break,
+                    None => {
+                        paging_ended = true;
+                        break;
+                    }
                 }
             }
+            assert!(
+                paging_ended,
+                "paging never ended: the cursor does not advance"
+            );
             let expected: Vec<i64> = everything.rows.iter().map(|r| r.row.id).collect();
             assert_eq!(seen, expected, "{order:?}");
             assert_eq!(pages, 4, "33 results in pages of 10");
@@ -800,7 +812,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             newest.next,
-            Some(SearchNext::After(Cursor {
+            Some(SearchNext::After(SearchCursor {
+                tier: 0,
                 date: 30,
                 id: newest.rows[0].row.id
             }))
@@ -833,7 +846,8 @@ mod tests {
         let mut total = 0;
         let mut pages = 0;
         let mut next = None;
-        loop {
+        let mut paging_ended = false;
+        for _page in 0..300 {
             let page = search_page(&db, None, "capped words", SearchOrder::Best, next, 200)
                 .await
                 .unwrap();
@@ -841,9 +855,16 @@ mod tests {
             pages += 1;
             match page.next {
                 Some(n) => next = Some(n),
-                None => break,
+                None => {
+                    paging_ended = true;
+                    break;
+                }
             }
         }
+        assert!(
+            paging_ended,
+            "paging never ended: the cursor does not advance"
+        );
         assert_eq!(total as i64, MAX_BEST_MATCHES);
         assert_eq!(pages, 3, "200, 200 and 100: the third page has no next");
         let newest = search_page(&db, None, "capped words", SearchOrder::Newest, None, 200)
@@ -855,7 +876,11 @@ mod tests {
     #[tokio::test]
     async fn a_position_for_another_order_is_refused() {
         let (db, _, _) = search_db().await;
-        let after = Some(SearchNext::After(Cursor { date: 1, id: 1 }));
+        let after = Some(SearchNext::After(SearchCursor {
+            tier: 0,
+            date: 1,
+            id: 1,
+        }));
         let offset = Some(SearchNext::Offset(1));
         for (order, next) in [
             (SearchOrder::Best, after),
@@ -910,6 +935,8 @@ mod tests {
         assert!(row["excerpt"].as_str().unwrap().contains(MARK_START));
         assert_eq!(json["next"]["after"]["date"], 30);
         assert!(json["next"]["after"]["id"].is_i64());
+        assert_eq!(json["next"]["after"]["tier"], 0);
+        assert_eq!(row["partial"], false);
         assert_eq!(
             json["coverage"],
             serde_json::json!({"messages": 5, "with_body": 0})
@@ -1053,6 +1080,11 @@ mod tests {
             ("from:person42 invoice", SearchOrder::Best),
             ("\"invoice meeting\"", SearchOrder::Best),
             ("budget holiday feedback", SearchOrder::Newest),
+            ("invoice meeting", SearchOrder::Best),
+            ("invoice meeting", SearchOrder::Newest),
+            ("invoice meeting", SearchOrder::Oldest),
+            ("budget holiday feedback travel", SearchOrder::Best),
+            ("from:person42 invoice meeting", SearchOrder::Best),
             ("zzzzzz", SearchOrder::Best),
         ] {
             let t = std::time::Instant::now();
@@ -1077,5 +1109,270 @@ mod tests {
     #[ignore = "slow: 20,000 synthetic messages; run with --ignored"]
     async fn searching_twenty_thousand_synthetic_messages_is_fast() {
         timed_searches(20_000, 10, std::time::Duration::from_secs(5)).await;
+    }
+
+    // ---- full and partial matches -------------------------------------------------------------
+
+    /// Mail like the one that showed the problem, plus mail that has only one of the words.
+    async fn remittance_db() -> Db {
+        let db = Db::open_in_memory();
+        db.run(|c| {
+            let a = db::upsert_account(c, "gmail", "me@example.com")?;
+            db::sync_labels(
+                c,
+                a,
+                &[NewLabel {
+                    remote_id: "INBOX".into(),
+                    name: "INBOX".into(),
+                    role: None,
+                }],
+            )?;
+            let mut phrase = titled("phrase", &["INBOX"], 10, "Your individual remittances");
+            phrase.snippet = String::new();
+            let mut apart = titled(
+                "apart",
+                &["INBOX"],
+                50,
+                "Remittances arrived for one individual",
+            );
+            apart.snippet = String::new();
+            let mut only_individual = titled("only-ind", &["INBOX"], 90, "An individual account");
+            only_individual.snippet = String::new();
+            let mut only_remittance = titled("only-rem", &["INBOX"], 70, "Remittance report");
+            only_remittance.snippet = String::new();
+            db::upsert_messages(c, a, &[phrase, apart, only_individual, only_remittance])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn individual_remitt_finds_both_words_first_and_then_either_word() {
+        let db = remittance_db().await;
+        let page = search_page(&db, None, "individual remitt", SearchOrder::Best, None, 50)
+            .await
+            .unwrap();
+        let subjects = found_subjects(&page);
+        assert_eq!(
+            subjects[..2],
+            [
+                "Your individual remittances",            // the words in a row
+                "Remittances arrived for one individual", // both words, apart
+            ]
+        );
+        let mut partial = subjects[2..].to_vec();
+        partial.sort();
+        assert_eq!(
+            partial,
+            ["An individual account", "Remittance report"],
+            "only some of the words"
+        );
+        assert_eq!(
+            page.rows.iter().map(|r| r.partial).collect::<Vec<_>>(),
+            [false, false, true, true]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_word_is_highlighted_in_a_full_match_and_the_present_word_in_a_partial_one() {
+        let db = remittance_db().await;
+        let page = search_page(
+            &db,
+            None,
+            "individual remitt",
+            SearchOrder::Newest,
+            None,
+            50,
+        )
+        .await
+        .unwrap();
+        let marked = |row: &SearchRow| {
+            row.excerpt
+                .clone()
+                .unwrap()
+                .replace(MARK_START, "[")
+                .replace(MARK_END, "]")
+        };
+        assert_eq!(
+            marked(&page.rows[0]),
+            "[Remitt]ances arrived for one [individual]"
+        );
+        assert_eq!(marked(&page.rows[1]), "Your [individual] [remitt]ances");
+        assert_eq!(marked(&page.rows[2]), "An [individual] account");
+        assert_eq!(marked(&page.rows[3]), "[Remitt]ance report");
+    }
+
+    #[tokio::test]
+    async fn full_matches_come_first_in_every_order_and_paging_crosses_into_the_partial_ones() {
+        let db = remittance_db().await;
+        for order in [SearchOrder::Best, SearchOrder::Newest, SearchOrder::Oldest] {
+            let everything = search_page(&db, None, "individual remitt", order, None, 50)
+                .await
+                .unwrap();
+            assert_eq!(
+                everything
+                    .rows
+                    .iter()
+                    .map(|r| r.partial)
+                    .collect::<Vec<_>>(),
+                [false, false, true, true],
+                "{order:?}"
+            );
+            assert!(everything.next.is_none());
+            let mut seen = Vec::new();
+            let mut next = None;
+            let mut partial_flags = Vec::new();
+            let mut paging_ended = false;
+            for _page in 0..300 {
+                let page = search_page(&db, None, "individual remitt", order, next, 1)
+                    .await
+                    .unwrap();
+                seen.extend(page.rows.iter().map(|r| r.row.id));
+                partial_flags.extend(page.rows.iter().map(|r| r.partial));
+                match page.next {
+                    Some(n) => next = Some(n),
+                    None => {
+                        paging_ended = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                paging_ended,
+                "paging never ended: the cursor does not advance"
+            );
+            let expected: Vec<i64> = everything.rows.iter().map(|r| r.row.id).collect();
+            assert_eq!(seen, expected, "{order:?}: pages of one");
+            assert_eq!(partial_flags, [false, false, true, true], "{order:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_cursor_carries_the_tier_across_the_boundary() {
+        let db = remittance_db().await;
+        let second = search_page(&db, None, "individual remitt", SearchOrder::Newest, None, 2)
+            .await
+            .unwrap();
+        assert_eq!(second.rows.len(), 2);
+        let Some(SearchNext::After(cursor)) = second.next else {
+            panic!("{:?}", second.next)
+        };
+        assert_eq!(cursor.tier, 0, "the page ended in the full matches");
+        let rest = search_page(
+            &db,
+            None,
+            "individual remitt",
+            SearchOrder::Newest,
+            second.next,
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rest.rows.iter().map(|r| r.partial).collect::<Vec<_>>(),
+            [true, true]
+        );
+        let json = serde_json::to_value(&rest).unwrap();
+        assert_eq!(json["rows"][0]["partial"], true);
+        assert_eq!(json["rows"][0]["subject"], "An individual account");
+    }
+
+    #[tokio::test]
+    async fn one_word_never_gives_partial_matches_and_quoted_text_is_one_word() {
+        let db = remittance_db().await;
+        let one = search_page(&db, None, "individual", SearchOrder::Best, None, 50)
+            .await
+            .unwrap();
+        assert!(one.rows.iter().all(|r| !r.partial));
+        assert_eq!(one.rows.len(), 3);
+        let quoted = search_page(
+            &db,
+            None,
+            "\"individual remitt\"",
+            SearchOrder::Best,
+            None,
+            50,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            found_subjects(&quoted),
+            ["Your individual remittances"],
+            "a quoted text must be there as written"
+        );
+        assert!(quoted.rows.iter().all(|r| !r.partial));
+    }
+
+    #[tokio::test]
+    async fn a_filter_stays_required_when_words_are_relaxed() {
+        let db = remittance_db().await;
+        let page = search_page(
+            &db,
+            None,
+            "from:nobody individual remitt",
+            SearchOrder::Best,
+            None,
+            50,
+        )
+        .await
+        .unwrap();
+        assert!(
+            page.rows.is_empty(),
+            "no message is from nobody, so nothing matches"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_matches_count_towards_the_best_match_cap() {
+        let (db, a, _) = search_db().await;
+        db.run(move |c| {
+            let mut batch = Vec::new();
+            for i in 0..300 {
+                batch.push(titled(
+                    &format!("f{i}"),
+                    &["INBOX"],
+                    3000 + i,
+                    "alpha beta words",
+                ));
+                batch.push(titled(
+                    &format!("p{i}"),
+                    &["INBOX"],
+                    4000 + i,
+                    "only alpha here",
+                ));
+            }
+            db::upsert_messages(c, a, &batch)
+        })
+        .await
+        .unwrap();
+        let mut rows = Vec::new();
+        let mut next = None;
+        let mut paging_ended = false;
+        for _page in 0..300 {
+            let page = search_page(&db, None, "alpha beta", SearchOrder::Best, next, 200)
+                .await
+                .unwrap();
+            rows.extend(page.rows.iter().map(|r| r.partial));
+            match page.next {
+                Some(n) => next = Some(n),
+                None => {
+                    paging_ended = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            paging_ended,
+            "paging never ended: the cursor does not advance"
+        );
+        assert_eq!(rows.len() as i64, MAX_BEST_MATCHES);
+        assert_eq!(
+            rows.iter().filter(|p| !**p).count(),
+            300,
+            "every full match is in"
+        );
+        assert!(rows[..300].iter().all(|p| !*p) && rows[300..].iter().all(|p| *p));
     }
 }

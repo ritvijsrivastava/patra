@@ -56,7 +56,7 @@ Public API and semantics: see [database.md](database.md) section 5. Extra notes:
 | `messages_list` (command) | `Folder::parse` then `list_page`. Default limit 50. `account_id: null` merges all accounts. |
 | `open_message(db, id, download) -> MessageView` | Reads header and body. A stored body is returned and `download` is never called. Otherwise `download(header)` runs, then the body is read back (`NotFound` if it is still missing). Unknown id is `Other("unknown message N")`. Generic over `download` so tests need no Tauri |
 | `message_get` (command) | `open_message` with `gmail::download_body` |
-| `search_page(db, account?, query, order, next?, limit) -> SearchPage` | Refuses a `next` that does not fit the order (`Error::Other`). Clamps `limit` to 1..200. `parse_query`, `build_match`, then in one `db.run`: `db::search_messages` (only when there is a query) and `db::search_coverage`, always over "everything except Spam and Trash" (`Membership::HasNoneOf`). Reads one extra row to know whether there is a next page; the excerpt of each row comes from `excerpt::make`. `next` is `After(last date, id)` for the date orders and `Offset(offset + rows)` for best match, `None` at 500 |
+| `search_page(db, account?, query, order, next?, limit) -> SearchPage` | Builds the plan (`build_plan`). Rows carry `partial`. For the date orders the next cursor is `After { tier, date, id }` of the last row. Refuses a `next` that does not fit the order (`Error::Other`). Clamps `limit` to 1..200. `parse_query`, `build_match`, then in one `db.run`: `db::search_messages` (only when there is a query) and `db::search_coverage`, always over "everything except Spam and Trash" (`Membership::HasNoneOf`). Reads one extra row to know whether there is a next page; the excerpt of each row comes from `excerpt::make`. `next` is `After(last date, id)` for the date orders and `Offset(offset + rows)` for best match, `None` at 500 |
 | `messages_search` (command) | `search_page` with the default limit 50 |
 | `SearchRow`, `Coverage`, `SearchPage` | Serializable. `SearchRow` flattens `MessageRow` next to `excerpt` |
 
@@ -219,9 +219,9 @@ Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`,
 | `collapse_whitespace` | Public: reused by the index for header columns if needed |
 | Dependency | `unicode-normalization` added in step 1 for `excerpt.rs` (step 4). The offline build works with it |
 
-## 13g. `search_query.rs` (Phase 4, step 3; not wired to a command yet)
+## 13g. `search_query.rs` (used by `search_page`)
 
-Pure. `parse_query(typed) -> ParsedQuery { terms, ignored }` and `build_match(&[Term]) -> Option<String>`.
+Pure. `parse_query(typed) -> ParsedQuery { terms, ignored }`, `build_match(&[Term]) -> Option<String>` (every term required) and `build_plan(&[Term]) -> Option<MatchPlan>`.
 
 | Rule | Detail |
 |---|---|
@@ -233,15 +233,19 @@ Pure. `parse_query(typed) -> ParsedQuery { terms, ignored }` and `build_match(&[
 | Build | Each term becomes `"term"` with `"` doubled, a filtered one `column : "term"`, all joined by ` AND `. FTS5 operators typed by the user are plain text. No terms gives `None` (no search, no error). Checked against SQLite: a column filter applies to its own term only |
 | Not here | Folding case and accents: the trigram index does that on both sides |
 
-## 13h. `excerpt.rs` (Phase 4, step 4; not wired to a command yet)
+### The match plan (revision: whole text first, then some of the words)
+
+`MatchPlan { all, any }`. `all` is `build_match`: every term required. `any` is present when at least two plain (unfiltered) words were typed; it is what finds the messages: every filtered term required, `AND` (any plain word `OR` the whole plain text as a phrase `OR` every run of neighbouring plain words as a phrase). The phrases do not widen the set (a phrase is inside a message that has its words); they make `bm25` score a message with the words in a row above one with them apart. A message that also matches `all` is a **full match** (tier 0), the others **partial** (tier 1). Filtered terms are never relaxed. One plain word, or only filters: no partial tier. A quoted phrase is one word. Adjacent means adjacent in the list of plain words (a filter typed between two words is not noticed).
+
+## 13h. `excerpt.rs` (used by `search_page`)
 
 Pure. `make(&RowText, &[Term]) -> Option<String>` builds the text shown under a result, with matches wrapped in `MARK_START` (U+E000) and `MARK_END` (U+E001). The page splits at the two characters and shows `<mark>` pieces, so no HTML comes from the database.
 
 | Rule | Detail |
 |---|---|
-| Columns | Tried in the order subject, sender, recipients, attachments, snippet, body. The first column that contains a term wins. A filtered term (`from:`) is only looked for in its own column; plain terms in every column |
+| Columns | Every column is scored; the best window wins, the order subject, sender, recipients, attachments, snippet, body breaks ties. A filtered term (`from:`) is only looked for in its own column; plain terms in every column |
 | Folding | Case and accents ignored, character by character (`to_lowercase`, then NFD with combining marks removed), keeping where each folded character came from, so a match maps back to the **original** text (`Résumé` is marked as written). Accents after the last matched letter are included in the mark |
-| Window | About 120 characters of the original text, starting 30 characters before the first match (of any term, in that column), `…` at a cut end. Whitespace collapsed |
+| Window (revised) | About 120 characters, starting 30 characters before an anchor (the start of a match or of a phrase). The best window is the one with the longest run of neighbouring typed words in a row inside it (the whole text, then pairs...), then the most different words, then the earliest. When the words stand too far apart for one window, two windows of about 60 characters are joined with ` … ` (used only when together they show more different words). `…` at a cut end. Whitespace collapsed. At most 400 match starts and 400 phrase starts are tried |
 | Marks | Every occurrence of every term inside the window, overlapping or touching ones merged, a match cut by the window edge is marked up to the edge (marks are always balanced) |
 | Nothing found in the text | The Gmail snippet, unmarked (the row can be found through a difference between SQLite's accent folding and the Rust one). Empty snippet: `None` |
 | Safety | Mark characters in the data are removed first, so they can only come from here |
@@ -290,7 +294,7 @@ Pure. `make(&RowText, &[Term]) -> Option<String>` builds the text shown under a 
 | `lib/AccountBar.svelte` | Scope tabs, add account, sign-in-needed notes, two-step sign out (local `confirming` state). |
 | `lib/SyncBar.svelte` | Folder select (disabled while a search is shown, with the text "Searching all mail except Spam and Trash"), Sync button, summary line, per-account progress and failures. |
 | `lib/app.svelte.ts` (search) | `query` (the applied text; empty means the folder list), `searchOrder` (remembered in `localStorage` key `patra.searchOrder`), `searchNext`, `searchInfo` (coverage and ignored terms), derived `searchActive` and `hasMore`. `setQuery(text)` trims, skips when unchanged, reloads. `setSearchOrder(order)` saves and reloads when searching. `reloadList` and `loadMore` use `messages_search` when `query` is set (same stale-answer guard; best-match pages skip rows already shown), else `messages_list`. Scope changes re-run the search because they reload the list |
-| `lib/MessageList.svelte` | Rows are `<button>`s (open on click or Enter; unread bold, star, account label in unified view, selected row has `aria-current`). Roving tab stop: Tab reaches one row, arrow keys, Home and End move between rows. "Load more" (`app.hasMore`), empty states ("No matches.", "Type at least 3 characters to search." in search mode). In search mode the line under the subject is the excerpt with matches in `<mark>`. |
+| `lib/MessageList.svelte` | Rows are `<button>`s (open on click or Enter; unread bold, star, account label in unified view, selected row has `aria-current`). Roving tab stop: Tab reaches one row, arrow keys, Home and End move between rows. "Load more" (`app.hasMore`), empty states ("No matches.", "Type at least 3 characters to search." in search mode). In search mode the line under the subject is the excerpt with matches in `<mark>` (up to two lines), and a line "Only some of the words match" separates the full matches from the partial ones (`row.partial`). |
 | `lib/Mailbox.svelte` | Layout. A container query on its own width: at 56rem and up the list (left, 18 to 24rem, scrolls on its own) and the reading pane sit side by side; narrower, one column that shows the list or, when a message is open, the pane with a Back button. In the narrow layout focus moves to the pane when a message opens and back to its row on Back |
 | `lib/MessagePane.svelte` | The reading pane: header (subject, from, to, cc, date, account in the unified view), attachment names and sizes, "Remote images are blocked" bar with **Load images** (disabled offline; says the sender will see the message was opened), the body, the "very large" note when truncated. HTML goes in a sandboxed iframe; plain text in `PlainText` (with links); neither: the snippet. Errors say what to do (offline: open it once while online; sign-in: sign in again) with Try again. Receives link reports from the iframe |
 | `lib/messageDocument.ts` | Pure functions: `buildDocument(html, loadImages)` makes the iframe page (own CSP before the mail, one hash-pinned script, base styles); `restoreRemoteImages` turns `data-patra-src` into `src` for http(s) only; `documentCsp`; `parseLinkMessage`. `LINK_SCRIPT` and its hash `LINK_SCRIPT_HASH` must stay equal (test) |
@@ -300,7 +304,7 @@ Pure. `make(&RowText, &[Term]) -> Option<String>` builds the text shown under a 
 | `lib/excerpt.ts` | `splitExcerpt(excerpt)` splits at U+E000 and U+E001 into `{text, match}` pieces; marks never reach the text; unbalanced marks tolerated; shown as text (`<mark>` elements built by Svelte), never as HTML |
 | `lib/debounce.ts` | `debounce(fn, ms)` with `call`, `flush`, `cancel` |
 | `lib/shortcuts.ts` | `searchShortcut(key, target)` returns `"focus"`, `"select"` (Ctrl+K inside the box) or `null`. `/` and Ctrl+K do nothing while typing in another field, and not with extra modifiers, during composition or when already handled |
-| `lib/searchStatus.ts` | `statusLines(state)`: the count (`12 results.`, `50+ results.`, `No results.`, `Type at least 3 characters to search.`), the ignored terms (split into under 3 characters and beyond the 12th by `splitIgnored`), the 500-cap note (best match only, and only when no more pages), the coverage note when not all bodies are stored. `everythingIgnored(typed, ignored)` removes the ignored terms from the typed text to see whether anything was searched. `BEST_MATCH_LIMIT` (500) and `MIN_TERM_CHARS` (3) mirror the Rust constants |
+| `lib/searchStatus.ts` | `statusLines(state)`: the count (`12 results.`, `50+ results.`, `No results.`, `Type at least 3 characters to search.`), the ignored terms (split into under 3 characters and beyond the 12th by `splitIgnored`), a line about partial matches ("The messages below the line match only some of the words.", or "No message has all the words. These match some of them." when none is a full match), the 500-cap note (best match only, and only when no more pages), the coverage note when not all bodies are stored. `everythingIgnored(typed, ignored)` removes the ignored terms from the typed text to see whether anything was searched. `BEST_MATCH_LIMIT` (500) and `MIN_TERM_CHARS` (3) mirror the Rust constants |
 | `lib/format.ts` | `formatSize`. |
 | `lib/OfflineBanner.svelte` | Banner with "Try again" (`refreshAll`). |
 | `routes/+page.svelte` | Composition and `onMount` (`app.start()` plus cleanup). |

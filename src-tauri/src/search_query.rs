@@ -178,6 +178,70 @@ pub fn build_match(terms: &[Term]) -> Option<String> {
     Some(parts.join(" AND "))
 }
 
+/// How to find the messages for a search and how to tell the full matches from the partial ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchPlan {
+    /// Every term required (`AND`). A message that matches this has all the words.
+    pub all: String,
+    /// Present when a message may have only some of the words: every filtered term (`from:`)
+    /// required, and at least one of the plain words. It also lists the whole text and each run
+    /// of neighbouring words as phrases, which does not change which messages match (a phrase is
+    /// inside a message that has its words) but makes `bm25` rank a message that has them in a
+    /// row above one that has them apart. `None` when there is only one plain word (nothing to
+    /// leave out): then `all` finds the messages.
+    pub any: Option<String>,
+}
+
+impl MatchPlan {
+    /// The expression that finds the messages.
+    pub fn retrieve(&self) -> &str {
+        self.any.as_deref().unwrap_or(&self.all)
+    }
+
+    /// Whether some found messages may be partial matches (have only some of the words).
+    pub fn has_partial_tier(&self) -> bool {
+        self.any.is_some()
+    }
+}
+
+/// The plan for the terms, or `None` when there are none.
+///
+/// Filtered terms (`from:ada`) are always required: they say what the user wants. Only the plain
+/// words can be left out, and only when there are at least two of them.
+pub fn build_plan(terms: &[Term]) -> Option<MatchPlan> {
+    let all = build_match(terms)?;
+    let plain: Vec<&Term> = terms.iter().filter(|t| t.column.is_none()).collect();
+    if plain.len() < 2 {
+        return Some(MatchPlan { all, any: None });
+    }
+    let quote = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+    let mut alternatives: Vec<String> = plain.iter().map(|t| quote(&t.text)).collect();
+    // Every run of neighbouring plain words, the whole text first, as a phrase.
+    for length in (2..=plain.len()).rev() {
+        for start in 0..=plain.len() - length {
+            let run: Vec<&str> = plain[start..start + length]
+                .iter()
+                .map(|t| t.text.as_str())
+                .collect();
+            alternatives.push(quote(&run.join(" ")));
+        }
+    }
+    let group = format!("({})", alternatives.join(" OR "));
+    let required: Vec<Term> = terms
+        .iter()
+        .filter(|t| t.column.is_some())
+        .cloned()
+        .collect();
+    let any = match build_match(&required) {
+        Some(required) => format!("{required} AND {group}"),
+        None => group,
+    };
+    Some(MatchPlan {
+        all,
+        any: Some(any),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,6 +769,171 @@ mod tests {
             }
             let result = search(&db, &typed).await;
             assert!(result.is_ok(), "{typed:?} -> {result:?}");
+            if let Some(plan) = build_plan(&parsed.terms) {
+                let result = search_raw(&db, plan.retrieve().to_string()).await;
+                assert!(
+                    result.is_ok(),
+                    "{typed:?} -> {} -> {result:?}",
+                    plan.retrieve()
+                );
+            }
+        }
+    }
+
+    // ---- the match plan (full and partial matches) ------------------------------------------
+
+    fn plan_of(typed: &str) -> MatchPlan {
+        build_plan(&parse_query(typed).terms).unwrap()
+    }
+
+    #[test]
+    fn one_plain_word_has_no_partial_tier() {
+        let plan = plan_of("invoice");
+        assert_eq!(plan.all, r#""invoice""#);
+        assert_eq!(plan.any, None);
+        assert!(!plan.has_partial_tier());
+        assert_eq!(plan.retrieve(), r#""invoice""#);
+        assert!(build_plan(&[]).is_none());
+        assert!(build_plan(&parse_query("cv").terms).is_none());
+    }
+
+    #[test]
+    fn two_plain_words_may_be_partial_and_the_phrase_is_a_ranking_boost() {
+        let plan = plan_of("individual remitt");
+        assert_eq!(plan.all, r#""individual" AND "remitt""#);
+        assert_eq!(
+            plan.any.as_deref(),
+            Some(r#"("individual" OR "remitt" OR "individual remitt")"#)
+        );
+        assert!(plan.has_partial_tier());
+        assert_eq!(plan.retrieve(), plan.any.as_deref().unwrap());
+    }
+
+    #[test]
+    fn three_plain_words_list_the_whole_text_then_each_run_of_neighbours() {
+        let plan = plan_of("aaa bbb ccc");
+        assert_eq!(
+            plan.any.as_deref(),
+            Some(r#"("aaa" OR "bbb" OR "ccc" OR "aaa bbb ccc" OR "aaa bbb" OR "bbb ccc")"#)
+        );
+    }
+
+    #[test]
+    fn filtered_terms_stay_required_and_only_plain_words_can_be_left_out() {
+        let plan = plan_of("from:ada invoice report");
+        assert_eq!(plan.all, r#"sender : "ada" AND "invoice" AND "report""#);
+        assert_eq!(
+            plan.any.as_deref(),
+            Some(r#"sender : "ada" AND ("invoice" OR "report" OR "invoice report")"#)
+        );
+        let only_filters = plan_of("from:ada subject:invoice");
+        assert_eq!(only_filters.any, None, "nothing to leave out");
+        let one_plain = plan_of("from:ada invoice");
+        assert_eq!(one_plain.any, None, "one plain word: nothing to leave out");
+    }
+
+    #[test]
+    fn a_quoted_phrase_is_one_word_that_cannot_be_split() {
+        let plan = plan_of(r#""two words" other"#);
+        assert_eq!(plan.all, r#""two words" AND "other""#);
+        assert_eq!(
+            plan.any.as_deref(),
+            Some(r#"("two words" OR "other" OR "two words other")"#)
+        );
+    }
+
+    #[test]
+    fn quotes_inside_terms_are_doubled_in_the_plan_too() {
+        let terms = [term(r#"say "hi""#, None), term("other", None)];
+        let plan = build_plan(&terms).unwrap();
+        assert!(plan.all.contains(r#""say ""hi""""#), "{}", plan.all);
+        assert!(plan.any.unwrap().contains(r#""say ""hi"" other""#));
+    }
+
+    /// Ids of messages matching a raw FTS5 expression.
+    async fn ids_of(db: &Db, expression: String) -> Vec<i64> {
+        search_raw(db, expression).await.unwrap()
+    }
+
+    async fn search_raw(db: &Db, expression: String) -> Result<Vec<i64>, String> {
+        db.run(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT rowid FROM message_search WHERE message_search MATCH ?1 ORDER BY rowid",
+            )?;
+            stmt.query_map([expression], |r| r.get(0))?
+                .collect::<Result<Vec<i64>, _>>()
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn the_plan_finds_all_word_matches_and_a_superset_of_some_word_matches() {
+        let db = database().await;
+        // Message 1 has "invoice", message 2 has "meeting", message 4 has "invoice". None has both.
+        let plan = plan_of("invoice meeting");
+        assert_eq!(
+            ids_of(&db, plan.all.clone()).await,
+            Vec::<i64>::new(),
+            "no message has both"
+        );
+        assert_eq!(
+            ids_of(&db, plan.retrieve().to_string()).await,
+            vec![1, 2, 4],
+            "some of the words"
+        );
+        let plan = plan_of("invoice ready");
+        assert_eq!(ids_of(&db, plan.all.clone()).await, vec![1]);
+        assert_eq!(ids_of(&db, plan.retrieve().to_string()).await, vec![1, 4]);
+    }
+
+    #[tokio::test]
+    async fn the_phrase_boost_never_widens_the_set_of_messages_found() {
+        let db = database().await;
+        for typed in [
+            "invoice ready",
+            "invoice march april",
+            "pay amount due",
+            "meeting notes agenda",
+            "invoice -x",
+        ] {
+            let plan = plan_of(typed);
+            let terms = parse_query(typed).terms;
+            let mut union: Vec<i64> = Vec::new();
+            for t in &terms {
+                union.extend(ids_of(&db, build_match(std::slice::from_ref(t)).unwrap()).await);
+            }
+            union.sort_unstable();
+            union.dedup();
+            assert_eq!(
+                ids_of(&db, plan.retrieve().to_string()).await,
+                union,
+                "{typed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_plan_expressions_never_make_sqlite_fail() {
+        let db = database().await;
+        for typed in [
+            "\"",
+            "a \" b",
+            "\"\" \"\"",
+            "AND OR NOT",
+            "x:y z:w abc def",
+            "from:\"a b\" \"c d\" e f",
+            "invoice* ^meeting (x) {y}",
+            "'; DROP TABLE message_search; -- abc",
+            "from: subject: to:",
+            "abc def ghi jkl mno pqr stu vwx yz1 yz2 yz3 yz4 yz5 yz6",
+        ] {
+            if let Some(plan) = build_plan(&parse_query(typed).terms) {
+                for expression in [plan.all.clone(), plan.retrieve().to_string()] {
+                    let result = search_raw(&db, expression.clone()).await;
+                    assert!(result.is_ok(), "{typed:?} -> {expression} -> {result:?}");
+                }
+            }
         }
     }
 }

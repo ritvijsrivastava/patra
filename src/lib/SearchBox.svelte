@@ -63,6 +63,7 @@
     app.searchActive && app.searchInfo
       ? statusLines({
           count: app.rows.length,
+          partial: app.rows.filter((r) => r.partial).length,
           hasMore: app.hasMore,
           order: app.searchOrder,
           typed: app.query,

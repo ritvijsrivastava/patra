@@ -28,7 +28,7 @@ Removed: `gmail_status` (replaced by `accounts_list` for local state and `gmail_
 - `folder` must be one of `INBOX`, `ARCHIVE`, `SENT`, `DRAFT`, `SPAM`, `TRASH`. Otherwise the command rejects with `unknown folder <id>`.
 - `messages_list.accountId`: `null` = unified view (all accounts); a number = one account.
 - `messages_list.limit`: default 50, clamped to 1..200.
-- `messages_search`: searches all mail except Spam and Trash, for one account or all. Terms match anywhere inside words, ignoring case and accents. `best` returns at most 500 results in total (`next` becomes `null` there; the UI shows the cap note when it has 500 rows); `newest` and `oldest` have no limit. `limit` is clamped to 1..200 (default 50). A `next` that does not fit the order, or a negative offset, is `other`. A query with nothing searchable returns no rows, `coverage`, and `ignored`.
+- `messages_search`: searches all mail except Spam and Trash, for one account or all. Terms match anywhere inside words, ignoring case and accents. Results come in two tiers, in every order: messages with **all** the typed words first, then (when at least two plain words were typed) messages with **some** of them, flagged `partial`. `from:` `to:` `subject:` terms are always required. In `best` order a message with the words in a row ranks above one with them apart. The `after` cursor carries the tier. `best` returns at most 500 results in total (`next` becomes `null` there; the UI shows the cap note when it has 500 rows); `newest` and `oldest` have no limit. `limit` is clamped to 1..200 (default 50). A `next` that does not fit the order, or a negative offset, is `other`. A query with nothing searchable returns no rows, `coverage`, and `ignored`.
 - `message_get` errors: `offline` (never opened, no connection), `needs_login` (never opened, sign-in rejected), `not_found` (Gmail no longer has it, or it was deleted meanwhile), `other` (unknown id, bad response).
 - `gmail_sync.accountIds`: duplicates are removed. An unknown id yields a failed `SyncReport` for it (`unknown account <id>`).
 
@@ -84,11 +84,14 @@ type MessageView = { header: MessageHeader; body: StoredBody };
 type SearchOrder = "best" | "newest" | "oldest";
 // Where the next page starts. Pass the previous page's `next` back unchanged, with the same
 // query, order and scope. `after` for newest/oldest (keyset), `offset` for best.
-type SearchNext = { after: Cursor } | { offset: number };
+type SearchNext = { after: Cursor & { tier: number } } | { offset: number };
 // A list row plus the text to show under it. U+E000 marks the start of a match and U+E001 the
 // end (split on them; never insert as HTML). The Gmail snippet, unmarked, when the matching text
 // itself has no match. null when there is nothing to show.
-type SearchRow = MessageRow & { excerpt: string | null };
+type SearchRow = MessageRow & {
+  excerpt: string | null;
+  partial: boolean;                // only some of the typed words match; these come after every full match
+};
 type SearchPage = {
   rows: SearchRow[];
   next: SearchNext | null;         // null on the last page

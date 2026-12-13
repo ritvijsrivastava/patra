@@ -58,8 +58,11 @@
     </p>
   {:else}
     <ul class="messages">
-      {#each app.rows as row (row.id)}
+      {#each app.rows as row, index (row.id)}
         {@const selected = row.id === app.selectedId}
+        {#if app.searchActive && row.partial && index > 0 && !app.rows[index - 1].partial}
+          <li class="group">Only some of the words match</li>
+        {/if}
         <li class:unread={!row.is_read} class:selected>
           <button
             type="button"
@@ -81,7 +84,7 @@
             </span>
             {#if app.searchActive && row.excerpt}
               <!-- prettier-ignore -->
-              <span class="snippet">{#each splitExcerpt(row.excerpt) as piece}{#if piece.match}<mark>{piece.text}</mark>{:else}{piece.text}{/if}{/each}</span>
+              <span class="snippet excerpt">{#each splitExcerpt(row.excerpt) as piece}{#if piece.match}<mark>{piece.text}</mark>{:else}{piece.text}{/if}{/each}</span>
             {:else}
               <span class="snippet">{row.snippet}</span>
             {/if}
@@ -153,6 +156,22 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .group {
+    padding: 0.35rem 0.4rem;
+    font-size: 0.8rem;
+    color: #555;
+    background: #f3f3f3;
+    border-bottom: 1px solid #ddd;
+  }
+  /* A search excerpt may show two windows of text: let it use two lines. */
+  .excerpt {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
   mark {
     background: #fff3a3;

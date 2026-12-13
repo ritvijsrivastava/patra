@@ -7,6 +7,11 @@
 //!
 //! Matching folds text and terms the same way the index does (case and accents ignored), one
 //! character at a time, so a position found in the folded text maps back to the original text.
+//!
+//! Which part of the text is shown follows the search: the place where the words the user typed
+//! stand in a row comes first (the whole text, then runs of neighbouring words), then the place
+//! that shows the most different words. When no single window can show all the words, two short
+//! windows are joined.
 
 use crate::search_query::{Column, Term};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
@@ -19,6 +24,11 @@ pub const MARK_END: char = '\u{e001}';
 pub const WINDOW_CHARS: usize = 120;
 /// How many characters before the first match the window starts.
 const CONTEXT_BEFORE: usize = 30;
+/// When two windows are needed, each is this long, with [`HALF_CONTEXT_BEFORE`] before the match.
+const HALF_WINDOW_CHARS: usize = 60;
+const HALF_CONTEXT_BEFORE: usize = 15;
+/// Windows are tried at the start of this many matches (and of this many phrases) at most.
+const MAX_CANDIDATES: usize = 400;
 const ELLIPSIS: char = '\u{2026}';
 
 /// The text of a matched row, column by column.
@@ -39,12 +49,64 @@ struct Field<'a> {
     filter: Option<Column>,
 }
 
+/// A term, folded for matching.
+struct Needle {
+    column: Option<Column>,
+    chars: Vec<char>,
+}
+
+/// Several plain terms in a row, as one folded string with single spaces.
+struct Phrase {
+    /// How many terms it joins.
+    terms: usize,
+    chars: Vec<char>,
+}
+
+/// A place in the original text (character indexes, end exclusive) where a term occurs.
+#[derive(Clone, Copy)]
+struct Hit {
+    term: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Where a phrase occurs.
+#[derive(Clone, Copy)]
+struct PhraseHit {
+    terms: usize,
+    start: usize,
+    end: usize,
+}
+
+/// A stretch of text chosen for the excerpt, and what it shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Window {
+    start: usize,
+    end: usize,
+    /// Longest run of neighbouring typed words standing in a row inside the window.
+    phrase: usize,
+    /// Bit `i` is set when term `i` occurs inside the window.
+    covered: u32,
+}
+
+impl Window {
+    fn count(&self) -> u32 {
+        self.covered.count_ones()
+    }
+    /// Better when it shows a longer phrase, then more different words. Earlier wins a tie.
+    fn better_than(&self, other: &Window) -> bool {
+        (self.phrase, self.count()) > (other.phrase, other.count())
+    }
+}
+
 /// The excerpt for a result row, or `None` when there is nothing to show.
 ///
-/// The columns are tried in the order subject, sender, recipients, attachments, snippet, body,
-/// and the first one that contains a term wins. A term with a filter (`from:`) is only looked
-/// for in its own column; the others in all of them. When no column contains a term (the row
-/// was found through a difference in accent folding), the Gmail snippet is returned unmarked.
+/// The best window over all columns is used: the one showing the typed words in a row, else the
+/// one showing the most different words; the column order subject, sender, recipients,
+/// attachments, snippet, body breaks ties. A term with a filter (`from:`) is only looked for in
+/// its own column; the others in all of them. When the words are too far apart for one window,
+/// two short ones are joined with `…`. When no column contains a term (the row was found
+/// through a difference in accent folding), the Gmail snippet is returned unmarked.
 pub fn make(row: &RowText, terms: &[Term]) -> Option<String> {
     let fields = [
         Field {
@@ -72,25 +134,30 @@ pub fn make(row: &RowText, terms: &[Term]) -> Option<String> {
             filter: None,
         },
     ];
-    let folded_terms: Vec<(Option<Column>, Vec<char>)> = terms
+    let needles: Vec<Needle> = terms
         .iter()
-        .map(|t| (t.column, fold(&t.text.chars().collect::<Vec<_>>()).chars))
-        .filter(|(_, chars)| !chars.is_empty())
+        .map(|t| Needle {
+            column: t.column,
+            chars: fold(&t.text.chars().collect::<Vec<_>>()).chars,
+        })
         .collect();
+    let phrases = phrases_of(&needles);
+
+    let mut best: Option<(Vec<char>, Matches, Window)> = None;
     for field in fields {
         let text: Vec<char> = field.text.chars().filter(|c| !is_mark(*c)).collect();
-        let wanted: Vec<&Vec<char>> = folded_terms
-            .iter()
-            .filter(|(column, _)| column.is_none() || *column == field.filter)
-            .filter(|(column, _)| column.is_none() || field.filter.is_some())
-            .map(|(_, chars)| chars)
-            .collect();
-        if wanted.is_empty() {
+        let matches = find_matches(&text, &needles, &phrases, field.filter);
+        let Some(window) = best_window(&matches, text.len(), WINDOW_CHARS, CONTEXT_BEFORE, 0, None)
+        else {
             continue;
+        };
+        if best.as_ref().is_none_or(|(_, _, b)| window.better_than(b)) {
+            best = Some((text, matches, window));
         }
-        if let Some(excerpt) = excerpt_of(&text, &wanted) {
-            return Some(excerpt);
-        }
+    }
+    if let Some((text, matches, single)) = best {
+        let windows = two_windows_if_better(&text, &matches, single).unwrap_or(vec![single]);
+        return Some(render(&text, &matches, &windows));
     }
     let snippet = crate::text::collapse_whitespace(&strip_marks(row.snippet));
     (!snippet.is_empty()).then_some(snippet)
@@ -103,6 +170,40 @@ pub fn strip_marks(text: &str) -> String {
 
 fn is_mark(c: char) -> bool {
     c == MARK_START || c == MARK_END
+}
+
+/// Every run of two or more neighbouring plain terms, as a folded phrase, longest first.
+fn phrases_of(needles: &[Needle]) -> Vec<Phrase> {
+    let plain: Vec<&Needle> = needles
+        .iter()
+        .filter(|n| n.column.is_none() && !n.chars.is_empty())
+        .collect();
+    let mut phrases = Vec::new();
+    for length in (2..=plain.len()).rev() {
+        for start in 0..=plain.len() - length {
+            let mut chars = Vec::new();
+            for (i, needle) in plain[start..start + length].iter().enumerate() {
+                if i > 0 {
+                    chars.push(' ');
+                }
+                chars.extend(&needle.chars);
+            }
+            phrases.push(Phrase {
+                terms: length,
+                chars,
+            });
+        }
+    }
+    phrases
+}
+
+/// The occurrences of the terms and phrases in one column.
+struct Matches {
+    /// Sorted by start.
+    hits: Vec<Hit>,
+    phrase_hits: Vec<PhraseHit>,
+    /// Bit `i` is set when term `i` occurs anywhere in the column.
+    available: u32,
 }
 
 /// Text folded for matching, with where each folded character came from.
@@ -132,65 +233,203 @@ fn fold(text: &[char]) -> Folded {
     folded
 }
 
-/// The excerpt of one column, or `None` when no term occurs in it.
-fn excerpt_of(text: &[char], terms: &[&Vec<char>]) -> Option<String> {
+/// All the places in `folded` where `needle` occurs, as ranges of the original text.
+fn occurrences(text: &[char], folded: &Folded, needle: &[char]) -> Vec<(usize, usize)> {
+    let len = needle.len();
+    let mut found = Vec::new();
+    if len == 0 || len > folded.chars.len() {
+        return found;
+    }
+    for start in 0..=folded.chars.len() - len {
+        if folded.chars[start] == needle[0] && folded.chars[start..start + len] == needle[..] {
+            // Back in the original text: from the first character to just after the last, with
+            // the accents that follow the last letter (they belong to it).
+            let mut end = folded.origin[start + len - 1] + 1;
+            while text.get(end).is_some_and(|c| is_combining_mark(*c)) {
+                end += 1;
+            }
+            found.push((folded.origin[start], end));
+        }
+    }
+    found
+}
+
+fn find_matches(
+    text: &[char],
+    needles: &[Needle],
+    phrases: &[Phrase],
+    filter: Option<Column>,
+) -> Matches {
     let folded = fold(text);
-    let mut hits: Vec<(usize, usize)> = Vec::new();
-    for term in terms {
-        let len = term.len();
-        if len == 0 || len > folded.chars.len() {
+    let mut hits = Vec::new();
+    let mut available = 0u32;
+    for (term, needle) in needles.iter().enumerate() {
+        // A filtered term is only looked for in its own column.
+        let applies = needle.column.is_none() || (filter.is_some() && needle.column == filter);
+        if !applies || needle.chars.is_empty() {
             continue;
         }
-        for start in 0..=folded.chars.len() - len {
-            if folded.chars[start] == term[0] && folded.chars[start..start + len] == term[..] {
-                // Back in the original text: from the first character to just after the last.
-                let mut end = folded.origin[start + len - 1] + 1;
-                // Accents that follow the last letter belong to it.
-                while text.get(end).is_some_and(|c| is_combining_mark(*c)) {
-                    end += 1;
-                }
-                hits.push((folded.origin[start], end));
+        for (start, end) in occurrences(text, &folded, &needle.chars) {
+            hits.push(Hit { term, start, end });
+            available |= 1 << term.min(31);
+        }
+    }
+    hits.sort_by_key(|h| (h.start, h.end));
+    let mut phrase_hits = Vec::new();
+    if !hits.is_empty() {
+        for phrase in phrases {
+            for (start, end) in occurrences(text, &folded, &phrase.chars) {
+                phrase_hits.push(PhraseHit {
+                    terms: phrase.terms,
+                    start,
+                    end,
+                });
             }
         }
     }
-    let first = hits.iter().map(|(start, _)| *start).min()?;
-    let window_start = first.saturating_sub(CONTEXT_BEFORE);
-    let window_end = text.len().min(window_start + WINDOW_CHARS);
+    Matches {
+        hits,
+        phrase_hits,
+        available,
+    }
+}
 
-    // The matches inside the window, clipped to it, with overlapping ones merged.
-    let mut marks: Vec<(usize, usize)> = hits
-        .into_iter()
-        .filter(|(start, end)| *start < window_end && *end > window_start)
-        .map(|(start, end)| (start.max(window_start), end.min(window_end)))
+/// The best window of `size` characters, starting `context` before a match, that does not touch
+/// `avoid`. Terms in `ignore` (a bit mask) do not count: they are already shown elsewhere.
+fn best_window(
+    matches: &Matches,
+    text_len: usize,
+    size: usize,
+    context: usize,
+    ignore: u32,
+    avoid: Option<(usize, usize)>,
+) -> Option<Window> {
+    let mut anchors: Vec<usize> = matches
+        .phrase_hits
+        .iter()
+        .take(MAX_CANDIDATES)
+        .map(|p| p.start)
+        .chain(matches.hits.iter().take(MAX_CANDIDATES).map(|h| h.start))
         .collect();
-    marks.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in marks {
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
+    anchors.sort_unstable();
+    anchors.dedup();
+    let mut best: Option<Window> = None;
+    for anchor in anchors {
+        let start = anchor.saturating_sub(context);
+        let end = text_len.min(start + size);
+        if avoid.is_some_and(|(a, b)| start < b && end > a) {
+            continue;
+        }
+        let mut covered = 0u32;
+        let first = matches.hits.partition_point(|h| h.start < start);
+        for hit in matches.hits[first..].iter().take_while(|h| h.start < end) {
+            if hit.end <= end {
+                covered |= 1 << hit.term.min(31);
+            }
+        }
+        covered &= !ignore;
+        if covered == 0 {
+            continue;
+        }
+        let phrase = matches
+            .phrase_hits
+            .iter()
+            .filter(|p| p.start >= start && p.end <= end)
+            .map(|p| p.terms)
+            .max()
+            .unwrap_or(0);
+        let window = Window {
+            start,
+            end,
+            phrase,
+            covered,
+        };
+        if best.as_ref().is_none_or(|b| window.better_than(b)) {
+            best = Some(window);
         }
     }
+    best
+}
 
+/// Two short windows when together they show more different words than the single window, which
+/// happens when the words stand too far apart for one. In order of position.
+fn two_windows_if_better(text: &[char], matches: &Matches, single: Window) -> Option<Vec<Window>> {
+    if single.covered & matches.available == matches.available {
+        return None; // the single window shows every word that is there
+    }
+    let first = best_window(
+        matches,
+        text.len(),
+        HALF_WINDOW_CHARS,
+        HALF_CONTEXT_BEFORE,
+        0,
+        None,
+    )?;
+    let second = best_window(
+        matches,
+        text.len(),
+        HALF_WINDOW_CHARS,
+        HALF_CONTEXT_BEFORE,
+        first.covered,
+        Some((first.start, first.end)),
+    )?;
+    if (first.covered | second.covered).count_ones() <= single.count() {
+        return None;
+    }
+    let mut windows = vec![first, second];
+    windows.sort_by_key(|w| w.start);
+    Some(windows)
+}
+
+/// The text of the windows with every occurrence marked, overlapping or touching ones merged.
+fn render(text: &[char], matches: &Matches, windows: &[Window]) -> String {
     let mut out = String::new();
-    if window_start > 0 {
+    for (index, window) in windows.iter().enumerate() {
+        if index > 0 {
+            // Between two windows: the text that was left out.
+            out.push(' ');
+            out.push(ELLIPSIS);
+            out.push(' ');
+        } else if window.start > 0 {
+            out.push(ELLIPSIS);
+        }
+        // The matches inside the window, clipped to it, with overlapping ones merged.
+        let mut marks: Vec<(usize, usize)> = matches
+            .hits
+            .iter()
+            .filter(|h| h.start < window.end && h.end > window.start)
+            .map(|h| (h.start.max(window.start), h.end.min(window.end)))
+            .collect();
+        marks.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in marks {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
+        }
+        let mut next_mark = merged.iter().peekable();
+        for (position, c) in text.iter().enumerate().take(window.end).skip(window.start) {
+            if next_mark
+                .peek()
+                .is_some_and(|(start, _)| *start == position)
+            {
+                out.push(MARK_START);
+            }
+            out.push(*c);
+            if next_mark
+                .peek()
+                .is_some_and(|(_, end)| *end == position + 1)
+            {
+                out.push(MARK_END);
+                next_mark.next();
+            }
+        }
+    }
+    if windows.last().is_some_and(|w| w.end < text.len()) {
         out.push(ELLIPSIS);
     }
-    let mut next_mark = merged.iter().peekable();
-    for (index, c) in text.iter().enumerate().take(window_end).skip(window_start) {
-        if next_mark.peek().is_some_and(|(start, _)| *start == index) {
-            out.push(MARK_START);
-        }
-        out.push(*c);
-        if next_mark.peek().is_some_and(|(_, end)| *end == index + 1) {
-            out.push(MARK_END);
-            next_mark.next();
-        }
-    }
-    if window_end < text.len() {
-        out.push(ELLIPSIS);
-    }
-    Some(crate::text::collapse_whitespace(&out))
+    crate::text::collapse_whitespace(&out)
 }
 
 #[cfg(test)]
@@ -574,8 +813,13 @@ mod tests {
                     continue;
                 };
                 let plain = excerpt.replace([S, E], "");
-                let plain = plain.trim_matches('\u{2026}');
-                assert!(collapsed.contains(plain), "{plain:?} not in {collapsed:?}");
+                for piece in plain
+                    .split('\u{2026}')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                {
+                    assert!(collapsed.contains(piece), "{piece:?} not in {collapsed:?}");
+                }
                 assert_eq!(
                     excerpt.matches(S).count(),
                     excerpt.matches(E).count(),
@@ -624,5 +868,249 @@ mod tests {
         assert_eq!(folded.chars.iter().collect::<String>(), "aeix");
         assert_eq!(folded.origin, [0, 1, 2, 3]);
         assert!(fold(&[]).chars.is_empty());
+    }
+
+    // ---- several words: phrase first, then the most words, then two windows -----------------
+
+    /// A mail body like the one that showed the problem: `remittance` early, the two words
+    /// `individual remittances` much later.
+    fn remittance_mail() -> String {
+        format!(
+            "We are happy to inform you that your cross-border remittance has been credited. {} \
+             Details for one individual remittances were processed today. Reference follows.",
+            "Filler text about the transaction and the bank. ".repeat(7)
+        )
+    }
+
+    #[test]
+    fn the_typed_words_are_shown_together_where_they_stand_in_a_row() {
+        let text = remittance_mail();
+        assert!(
+            text.find("remittance").unwrap() + 120 < text.find("individual").unwrap(),
+            "far apart"
+        );
+        let shown = show(make(&body(&text), &[term("individual"), term("remitt")]));
+        assert!(shown.contains("[individual] [remitt]ances"), "{shown}");
+        assert!(
+            !shown.contains("cross-border"),
+            "the early lone match is not the window: {shown}"
+        );
+    }
+
+    #[test]
+    fn typing_the_longer_word_gives_the_same_window() {
+        let text = remittance_mail();
+        let shown = show(make(
+            &body(&text),
+            &[term("individual"), term("remittances")],
+        ));
+        assert!(shown.contains("[individual] [remittances]"), "{shown}");
+    }
+
+    #[test]
+    fn the_order_of_the_typed_words_decides_which_phrase_counts() {
+        let text = "the individual then remitt later; elsewhere remitt individual stands in a row";
+        let shown = show(make(&body(text), &[term("remitt"), term("individual")]));
+        assert!(shown.contains("[remitt] [individual] stands"), "{shown}");
+    }
+
+    #[test]
+    fn words_within_one_window_but_not_in_a_row_are_all_marked() {
+        let shown = show(make(
+            &body("the individual sent two remittances today"),
+            &[term("individual"), term("remitt")],
+        ));
+        assert_eq!(shown, "the [individual] sent two [remitt]ances today");
+    }
+
+    #[test]
+    fn words_too_far_apart_for_one_window_get_two_short_windows() {
+        let text = format!(
+            "start remitt here {} and then individual appears here",
+            "filler words ".repeat(40)
+        );
+        let shown = show(make(&body(&text), &[term("individual"), term("remitt")]));
+        assert!(
+            shown.contains("[remitt]") && shown.contains("[individual]"),
+            "{shown}"
+        );
+        assert_eq!(
+            shown.matches('\u{2026}').count(),
+            1,
+            "one between the windows; the second one reaches the end of the text: {shown}"
+        );
+        assert!(
+            shown.find("[remitt]").unwrap() < shown.find("[individual]").unwrap(),
+            "in the order of the text: {shown}"
+        );
+        assert!(shown.chars().count() < 200, "{}", shown.chars().count());
+        assert_eq!(shown.matches('[').count(), shown.matches(']').count());
+    }
+
+    #[test]
+    fn two_windows_are_used_only_when_one_cannot_show_all_the_words() {
+        let shown = show(make(
+            &body("remitt and individual together in one window"),
+            &[term("individual"), term("remitt")],
+        ));
+        assert!(!shown.contains(" \u{2026} "), "{shown}");
+        let single = show(make(
+            &body(&format!("{} remitt only", "x ".repeat(100))),
+            &[term("individual"), term("remitt")],
+        ));
+        assert!(
+            !single.contains(" \u{2026} "),
+            "only one of the words exists: {single}"
+        );
+        assert!(single.contains("[remitt]"));
+    }
+
+    #[test]
+    fn a_column_that_shows_more_of_the_words_wins_over_an_earlier_one() {
+        let row = RowText {
+            subject: "Remittance report",
+            body: "an individual remittances summary",
+            ..RowText::default()
+        };
+        let shown = show(make(&row, &[term("individual"), term("remitt")]));
+        assert_eq!(
+            shown, "an [individual] [remitt]ances summary",
+            "the body shows both words, the subject only one"
+        );
+        let one_word_only = RowText {
+            subject: "Remittance report",
+            body: "nothing here",
+            ..RowText::default()
+        };
+        assert_eq!(
+            show(make(&one_word_only, &[term("individual"), term("remitt")])),
+            "[Remitt]ance report"
+        );
+    }
+
+    #[test]
+    fn without_a_phrase_the_window_showing_more_different_words_wins() {
+        // No window has the words in a row. One window shows two different words, the other one.
+        let text = format!(
+            "remitt alone {} then individual and remitt close",
+            "filler ".repeat(30)
+        );
+        let shown = show(make(&body(&text), &[term("individual"), term("remitt")]));
+        assert!(shown.contains("[individual] and [remitt]"), "{shown}");
+        // The same rule between columns: the body shows both words, the subject only one.
+        let row = RowText {
+            subject: "Remittance report",
+            body: "the individual sent remittances",
+            ..RowText::default()
+        };
+        let shown = show(make(&row, &[term("individual"), term("remitt")]));
+        assert_eq!(shown, "the [individual] sent [remitt]ances");
+    }
+
+    #[test]
+    fn neighbouring_words_in_a_row_beat_more_words_apart() {
+        // First window: `aaa bbb` in a row. Later window: all three words, apart.
+        let text = format!("aaa bbb {} aaa x ccc x bbb", "filler ".repeat(30));
+        let shown = show(make(&body(&text), &[term("aaa"), term("bbb"), term("ccc")]));
+        assert!(shown.starts_with("[aaa] [bbb]"), "{shown}");
+        // With the whole phrase present, that wins.
+        let whole = format!("aaa bbb {} aaa bbb ccc end", "filler ".repeat(30));
+        let shown = show(make(
+            &body(&whole),
+            &[term("aaa"), term("bbb"), term("ccc")],
+        ));
+        assert!(shown.contains("[aaa] [bbb] [ccc]"), "{shown}");
+    }
+
+    #[test]
+    fn a_partial_match_marks_the_words_that_are_there() {
+        let shown = show(make(
+            &body("only the remittance report is here"),
+            &[term("individual"), term("remitt")],
+        ));
+        assert_eq!(shown, "only the [remitt]ance report is here");
+    }
+
+    #[test]
+    fn filtered_terms_still_only_count_in_their_own_column() {
+        let row = RowText {
+            sender: "Ada ada@example.com",
+            body: "ada wrote about an invoice",
+            ..RowText::default()
+        };
+        let shown = show(make(
+            &row,
+            &[filtered("ada", Column::Sender), term("invoice")],
+        ));
+        // The sender shows the filtered word, the body only the plain one: one word each, the
+        // earlier column wins the tie.
+        assert_eq!(shown, "[Ada] [ada]@example.com");
+        let both = RowText {
+            sender: "Bob",
+            body: "invoice from bob",
+            ..RowText::default()
+        };
+        assert_eq!(
+            show(make(
+                &both,
+                &[filtered("ada", Column::Sender), term("invoice")]
+            )),
+            "[invoice] from bob"
+        );
+    }
+
+    #[test]
+    fn the_windows_never_overlap_and_the_marks_are_always_balanced() {
+        let words = ["alpha", "beta", "gamma", "delta"];
+        for gap in [0usize, 5, 40, 100, 130, 200, 400] {
+            let filler = "x ".repeat(gap / 2);
+            let text = words
+                .iter()
+                .map(|w| format!("{w} {filler}"))
+                .collect::<String>();
+            let terms: Vec<Term> = words.iter().map(|w| term(w)).collect();
+            let excerpt = make(&body(&text), &terms).unwrap();
+            assert_eq!(
+                excerpt.matches(S).count(),
+                excerpt.matches(E).count(),
+                "gap {gap}: {excerpt:?}"
+            );
+            let plain = excerpt.replace([S, E], "");
+            let collapsed = crate::text::collapse_whitespace(&text);
+            for piece in plain
+                .split('\u{2026}')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                assert!(collapsed.contains(piece), "gap {gap}: {piece:?}");
+            }
+            assert!(excerpt.matches(S).count() >= 1, "gap {gap}");
+        }
+    }
+
+    #[test]
+    fn many_matches_of_many_words_are_handled_quickly() {
+        let text = "abc def ghi abcdef ".repeat(12_000); // about 228,000 characters, tens of thousands of matches
+        let started = std::time::Instant::now();
+        let shown = show(make(&body(&text), &[term("abc"), term("def"), term("ghi")]));
+        assert!(shown.contains("[abc]"), "{shown}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_single_word_behaves_as_before() {
+        let text = format!("{} needle {}", "before ".repeat(40), "after ".repeat(40));
+        let shown = show(make(&body(&text), &[term("needle")]));
+        assert!(
+            shown.starts_with('\u{2026}')
+                && shown.ends_with('\u{2026}')
+                && shown.contains("[needle]"),
+            "{shown}"
+        );
+        assert!(!shown.contains(" \u{2026} "));
     }
 }
