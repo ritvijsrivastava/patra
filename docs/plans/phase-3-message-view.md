@@ -1,6 +1,22 @@
 # Plan: Phase 3, open a message
 
-Status: **PLAN ONLY. Nothing implemented.** Decisions in section 9 are settled. Waiting for your go to start step 1.
+Status: **IN PROGRESS. Backend done (steps 1 to 4). Frontend (5), CSP (6) and final docs (7) not started.**
+
+| Step | State | Commit |
+|---|---|---|
+| 1 sanitizer | Done | `4b0b064` |
+| 1b CSS filter | Done | `352351a` |
+| 2 MIME parser | Done | `0bd24f5` |
+| 3 migration V3, DB | Done | `20e09a8` |
+| 4 `fetch_full`, `message_get` | Done | `787ef66` |
+| 5 frontend | Paused: two questions open (see below) | |
+| 6 CSP | Not started | |
+| 7 final docs | Not started | |
+
+Open before step 5:
+1. **Links inside the message.** Section 6 asks for `sandbox=""` (no scripts) and also for link clicks to be intercepted. A sandbox with no scripts cannot report clicks to the app. Options: (A) `sandbox="allow-scripts"` with an iframe CSP that only runs one hash-pinned script of ours, which reports link clicks with `postMessage`; (B) links not clickable in v1.
+2. **TS/Svelte formatter.** None is installed. The existing code matches Prettier at print width 100 (checked with a throwaway `npx` install). Options: add `prettier` and `prettier-plugin-svelte` as dev dependencies with a `.prettierrc`, or keep formatting by hand with `svelte-check` only.
+
 Closes: KI-12 (no CSP). Unblocks: search (Phase 4), actions (mark read, archive, reply).
 
 ## 0. Goal and scope
