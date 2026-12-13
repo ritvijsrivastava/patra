@@ -6,7 +6,7 @@
 cd src-tauri && cargo test
 ```
 
-Frontend: `npm run check` (types and Svelte checks), `npm test` (Node's built-in test runner on `src/lib/*.test.ts`, no extra packages; TypeScript is run by Node's type stripping, Node 22.18+), `npm run format:check` (Prettier).
+Frontend: `npm run check` (types and Svelte checks), `npm test` (Node's built-in test runner on `src/lib/*.test.ts`, no extra packages; modules a test imports use `.ts` in the import path; TypeScript is run by Node's type stripping, Node 22.18+), `npm run format:check` (Prettier).
 
 Safety: no test reaches Google. In test builds `api.rs::BASE` is `http://gmail.invalid/...` and `oauth.rs::REVOKE_URL` is `http://oauth.invalid/revoke`. A test that forgets to point at the fake server fails on DNS instead of using quota (ADR-024).
 
@@ -42,6 +42,7 @@ Pattern for a sync test (`sync.rs`):
 | `links.rs` | Web and mail links accepted (case, spaces); `javascript:`, `data:`, `file:`, `ftp:`, `tel:`, `about:`, relative, option-like (`--help`), empty refused; long links refused; extra slashes normalized. Checked by mutation (allowing `javascript`/`file`). |
 | `lib/messageDocument.ts` (`npm test`) | The link script: has the hash the CSP lists, cannot end its script element, reports a clicked link and prevents navigation, ignores other clicks (run against a fake page). `documentCsp`: default deny, data images only, pinned script, no eval, web images only when asked. `restoreRemoteImages`: http and https only, other schemes untouched. `buildDocument`: policy before the mail, one script, images blocked by default and restored on request. `parseLinkMessage`: shape, type, empty, over-long. Checked by mutation (any scheme restored, images always allowed, no `preventDefault`, any message type). |
 | `lib/csp.test.ts` (`npm test`) | The CSP in `tauri.conf.json`: set, lists `LINK_SCRIPT_HASH`, no `unsafe-inline`/`unsafe-eval`/wildcards in `script-src`, web images allowed, `object-src`/`base-uri`/`form-action` `'none'`, `frame-src about:`, default deny, IPC kept open. It does not prove WebKitGTK enforces it: run the built app. |
+| `lib/linkify.ts` (`npm test`) | 14 tests: a link in a sentence, several links and line breaks, normalized address, trailing punctuation and brackets, quotes and angle brackets, only http/https, no address after the scheme, name-and-password addresses refused, length and count limits, text never lost, speed on 100,000 links. Checked by mutation (userinfo, trimming, link cap) |
 | `lib/format.ts` (`npm test`) | `formatSize` units, rounding, limits, nonsense input |
 | `gmail/session.rs` | Busy account refuses a second operation while others are free; one sign-in at a time; a cached session keeps its slowed pace |
 | `gmail/config.rs` | Desktop client parses; web client rejected |

@@ -2,6 +2,7 @@
   import { app } from "./app.svelte";
   import { formatSize } from "./format";
   import { buildDocument, parseLinkMessage } from "./messageDocument";
+  import PlainText from "./PlainText.svelte";
 
   let frame = $state<HTMLIFrameElement>();
 
@@ -121,7 +122,7 @@
           {srcdoc}
         ></iframe>
       {:else if view.body.text}
-        <pre class="text">{view.body.text}</pre>
+        <PlainText text={view.body.text} />
       {:else}
         <p class="empty">This message has no readable text.</p>
         {#if view.header.snippet}<p class="snippet">{view.header.snippet}</p>{/if}
@@ -209,15 +210,6 @@
     inline-size: 100%;
     border: 1px solid #ddd;
     background: #fff;
-  }
-  .text {
-    flex: 1;
-    min-block-size: 0;
-    overflow: auto;
-    margin: 0;
-    font: inherit;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
   }
   .problem {
     background: #fdecea;
