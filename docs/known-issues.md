@@ -6,7 +6,6 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 
 | ID | Severity | Title |
 |---|---|---|
-| KI-04 | Low | Page title still the template text |
 | KI-06 | Low | Any spam/trash folder state counts as "synced" for filtering |
 | KI-10 | Low | Android and non-Linux sign-in not implemented |
 | KI-11 | Low | Plan says "many readers"; code has one connection |
@@ -14,9 +13,6 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-14 | Low | "Sign in again" can add a different account instead of renewing the flagged one |
 | KI-15 | Low | Offline detection can take up to 30 s and may misclassify a slow network |
 | KI-16 | Low | Page-token rejection is detected by "HTTP 400 on a request with a token" (UNVERIFIED) |
-
-## KI-04
-**Page title still the template text.** `src/app.html` has `<title>Tauri + SvelteKit + Typescript App</title>`. The window title is `patra` (from `tauri.conf.json`), so the page title is mostly invisible.
 
 ## KI-06
 **Any spam/trash folder state counts as "synced" for filtering.** `incremental` uses `folder_state(...).is_some()`. A folder in state `in_progress` (started, not finished) also stops spam/trash messages being dropped. Probably intended (user asked for it), but it is not the same as `done`.
@@ -52,4 +48,5 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-07 | A rejected page token had no recovery | `Error::InvalidPageToken`, restart from page one in `sync_folder` (see KI-16 for the open caveat) |
 | KI-08 | One failed fetch aborted the whole batch | `Fetched.error`: partial results are stored first; bad messages skipped |
 | KI-13 | Multi-account change not run in a Tauri window or against real Gmail | Manual run of the checklist (plans/multi-account-and-fixes.md section 7 and the extended list): reported by the user as all working as expected |
+| KI-04 | Page title was the template text | `src/app.html` title is `Patra`; window title in `tauri.conf.json` is `Patra` (`productName` and `identifier` unchanged so data paths stay) |
 | KI-09 | `gmail_status` needed the network | Replaced by `accounts_list` (local) and `gmail_refresh` (network) |

@@ -4,6 +4,8 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Fixed KI-04: page title and window title are now `Patra`. `productName` and `identifier` unchanged.
+- 2026-12-13: Added plan `docs/plans/small-fixes-ki04-ki06-ki14.md` (page title, spam/trash retention rule, sign-in-again account check). Not implemented.
 - 2026-12-13: Multi-account change verified manually in the real app with real Gmail accounts (user-reported: all checks passed). KI-13 resolved. KI-14, KI-15, KI-16 stay open: the user did not report specific results for them.
 - 2026-12-12: Implemented the multi-account plan (phases A to F). Multi-account with unified or per-account scope (ADR-028), structured errors and offline detection (ADR-029), shared sessions and per-account locks (ADR-030), local-first account list and last-known totals (ADR-031), minimal read-only message list (ADR-032). Fixed KI-01, 02, 03, 05, 07, 08, 09. Added KI-13 to KI-16. New: `gmail/session.rs`, `mail.rs`, `src/lib/*`, schema V2 (index). Removed: `gmail_status`, `first_account`. Verified with cargo test (81), npm run check, npm run build; not run against real Gmail.
 - 2026-12-12: Added plan `docs/plans/multi-account-and-fixes.md` (multi-account, unified inbox, offline, KI-01/02/03/05/07/08). Not implemented.
