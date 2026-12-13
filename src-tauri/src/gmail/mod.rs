@@ -48,7 +48,10 @@ pub enum Error {
     /// Gmail rejected a saved `pageToken`. Internal: `sync_folder` restarts from page one.
     InvalidPageToken,
     /// Signed in with a different Google account than the one being renewed.
-    WrongAccount { expected: String, got: String },
+    WrongAccount {
+        expected: String,
+        got: String,
+    },
     Other(String),
 }
 
@@ -410,10 +413,10 @@ async fn sign_in(
 ) -> Result<AccountView, Error> {
     let _only_one_login = login.try_lock()?;
     let expected = match account_id {
-        Some(id) => Some(require_account(&db, id).await?.email),
+        Some(id) => Some(require_account(db, id).await?.email),
         None => None,
     };
-    let cfg = config::load(&config_dir(&app)?)?;
+    let cfg = config::load(&config_dir(app)?)?;
     let http = http()?;
     let pkce = oauth::Pkce::new()?;
     let state = oauth::new_state()?;
@@ -472,10 +475,10 @@ async fn sign_in(
     info!("signed in account {id}");
 
     // The Inbox size is only a nicety: the sign-in already worked.
-    if let Err(e) = record_inbox_total(&db, &api, id).await {
+    if let Err(e) = record_inbox_total(db, &api, id).await {
         warn!("account {id}: cannot read the Inbox size: {e}");
     }
-    account_view(&db, Account { id, email }).await
+    account_view(db, Account { id, email }).await
 }
 
 /// Syncs one account's folder, with progress events.
@@ -614,7 +617,10 @@ mod tests {
         assert_eq!(wrong["kind"], "wrong_account");
         let message = wrong["message"].as_str().unwrap();
         assert!(message.contains("signed in as b@example.com"), "{message}");
-        assert!(message.contains("this account is a@example.com"), "{message}");
+        assert!(
+            message.contains("this account is a@example.com"),
+            "{message}"
+        );
         assert!(message.contains("+ Add account"), "{message}");
     }
 

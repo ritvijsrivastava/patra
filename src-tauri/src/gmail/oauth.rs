@@ -315,7 +315,8 @@ mod tests {
         assert_eq!(plain["code_challenge_method"], "S256");
         assert_eq!(plain["prompt"], "consent");
 
-        let hinted = auth_url(&cfg, "http://127.0.0.1:1", "s", "c", Some("me@example.com")).unwrap();
+        let hinted =
+            auth_url(&cfg, "http://127.0.0.1:1", "s", "c", Some("me@example.com")).unwrap();
         assert!(hinted.contains("login_hint=me%40example.com"), "{hinted}");
         let hinted = query_of(&hinted);
         assert_eq!(hinted["login_hint"], "me@example.com");
