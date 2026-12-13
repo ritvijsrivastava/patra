@@ -7,7 +7,7 @@ Rust paths are under `src-tauri/src/`. Frontend paths are under `src/`.
 ## 1. Errors (`gmail/mod.rs`)
 
 ```rust
-pub enum Error { NeedsLogin, NotFound, Offline, Busy, BadRequest, InvalidPageToken, Other(String) }
+pub enum Error { NeedsLogin, NotFound, Offline, Busy, BadRequest, InvalidPageToken, WrongAccount { expected, got }, Other(String) }
 ```
 
 | Variant | `kind()` | Raised when | Handled by |
@@ -18,6 +18,7 @@ pub enum Error { NeedsLogin, NotFound, Offline, Busy, BadRequest, InvalidPageTok
 | `Busy` | `busy` | `AccountLocks::try_lock` / `LoginLock::try_lock` fail | Reported to the UI |
 | `BadRequest` | `other` | Gmail HTTP 400 (internal) | `list_message_ids` turns it into `InvalidPageToken` when a token was sent |
 | `InvalidPageToken` | `other` | 400 on a request carrying a page token (internal) | `sync_folder` restarts from page one |
+| `WrongAccount { expected, got }` | `wrong_account` | `check_signed_in_as` when renewing an account | Shown as text; nothing was saved |
 | `Other(String)` | `other` | Everything else | Shown as text |
 
 Automatic conversions (`From`): `tauri::Error`, `reqwest::Error` (connect/timeout → `Offline`, else URL stripped), `std::io::Error`, `rusqlite::Error`. `Serialize` writes `{ kind, message }` (`message` = `Display`).
@@ -88,7 +89,7 @@ All calls block. Always invoke through `gmail::blocking`.
 |---|---|
 | `new_state()` | 16 random bytes, base64url. |
 | `Pkce::new()` | 32 random bytes verifier (43 chars); challenge = base64url(SHA-256). Verified with the RFC 7636 appendix B vector. |
-| `auth_url(cfg, redirect, state, challenge)` | Builds the Google URL with S256, `access_type=offline`, `prompt=consent`. |
+| `auth_url(cfg, redirect, state, challenge, login_hint?)` | Builds the Google URL with S256, `access_type=offline`, `prompt=consent`, and `login_hint` when renewing an account (a hint only). |
 | `wait_for_code(listener, state)` | Accept loop. Per connection: read the first request line (8 KB cap, 5 s timeout), parse, reply with a small HTML page. Returns the code on a matching state. Errors on state mismatch or `?error=`. Ignores other paths (404). |
 | `exchange_code(...)` | POST `authorization_code` grant. |
 | `refresh_access_token(...)` | POST `refresh_token` grant. Returns only the access token. |
@@ -158,7 +159,8 @@ Constraints worth knowing:
 |---|---|
 | `accounts_list` | Local only: `list_accounts` + `account_view` for each. |
 | `gmail_refresh` | `open_session`, `record_inbox_total`, clear `needs_login`; a `NeedsLogin` becomes a flag, not an error. Returns the `AccountView`. |
-| `gmail_login` | Takes `LoginLock`; browser flow; upserts the account (lower-case email); saves the token; replaces the session; clears `needs_login`; best-effort Inbox total. |
+| `gmail_login(account_id?)` | Takes `LoginLock`; with an id, looks up the expected email; browser flow (with `login_hint` when renewing); `check_signed_in_as` right after `profile()`; upserts the account (lower-case email); saves the token; replaces the session; clears `needs_login`; best-effort Inbox total. |
+| `check_signed_in_as(expected?, got)` | Pure. `Ok` if no account is expected or the emails match ignoring case; else `WrongAccount`. |
 | `gmail_sync` | Sorts and dedups ids, runs `sync_one` for each with `join_all`, returns `SyncReport[]`. |
 | `sync_one` / `sync_account` | `try_lock` the account, skip if `needs_login`, `open_session`, `sync::sync` with a progress closure; flags the account on `NeedsLogin`. `sync_one` always yields a report (also on failure). |
 | `gmail_logout` | Takes the account lock; revoke, clear keystore, `delete_account`, drop session. |
@@ -191,7 +193,7 @@ Constraints worth knowing:
 | File | Detail |
 |---|---|
 | `lib/api.ts` | Types (`AppError`, `Account`, `Folder`, `SyncReport`, `Cursor`, `MessageRow`, `MessagePage`), `toAppError`, one wrapper per command, `onAuthUrl`, `onSyncProgress`. |
-| `lib/app.svelte.ts` | `class App` with `$state` fields and `$derived` values (`inScope`, `folders`, `folderName`, `summary`, `showOffline`). Singleton `app`. Actions: `start`, `sync`, `addAccount`, `removeAccount`, `refreshAll`, `setScope`, `setFolder`, `reloadList`, `loadMore`, `fail`. `#listSeq` drops stale list responses. |
+| `lib/app.svelte.ts` | `class App` with `$state` fields and `$derived` values (`inScope`, `folders`, `folderName`, `summary`, `showOffline`). Singleton `app`. Actions: `start`, `sync`, `addAccount`, `signInAgain`, `removeAccount`, `refreshAll`, `setScope`, `setFolder`, `reloadList`, `loadMore`, `fail`. `#listSeq` drops stale list responses. |
 | `lib/AccountBar.svelte` | Scope tabs, add account, sign-in-needed notes, two-step sign out (local `confirming` state). |
 | `lib/SyncBar.svelte` | Folder select, Sync button, summary line, per-account progress and failures. |
 | `lib/MessageList.svelte` | Rows (unread bold, star, account label in unified view), "Load more", empty states. |

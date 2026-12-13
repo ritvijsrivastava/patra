@@ -32,10 +32,10 @@ Pattern for a sync test (`sync.rs`):
 |---|---|
 | `db.rs` | Migrations valid (V1 + V2); foreign keys stay off; account upsert idempotent and case-insensitive; `list_accounts` order, `get_account`; V2 index exists; upsert updates in place and replaces labels; unknown label skipped; unknown account rejected; deletes leave no orphans; label removal; `delete_account` only touches its account; folder membership queries; unified vs single-account lists, Archive in the unified list, keyset paging with equal dates; orphan sweep; per-account `sync_state`; `stored_remote_ids`; `Db::run` |
 | `mail.rs` | Unified list pages through all accounts with a cursor; single-account list; empty folder; limit clamped |
-| `gmail/mod.rs` | Errors serialize as `{kind, message}`; `account_view` works with no network (flag, totals, folders) |
+| `gmail/mod.rs` | Errors serialize as `{kind, message}` (including `wrong_account`); `account_view` works with no network (flag, totals, folders); `check_signed_in_as` accepts the same account (any case) and rejects another; any account is accepted when none is expected |
 | `gmail/session.rs` | Busy account refuses a second operation while others are free; one sign-in at a time; a cached session keeps its slowed pace |
 | `gmail/config.rs` | Desktop client parses; web client rejected |
-| `gmail/oauth.rs` | PKCE vector from RFC 7636; verifier length and uniqueness; callback parsing (success, denied, favicon, garbage); loopback server accepts right state and rejects wrong one |
+| `gmail/oauth.rs` | `auth_url` adds `login_hint` only when given (and keeps the other parameters); PKCE vector from RFC 7636; verifier length and uniqueness; callback parsing (success, denied, favicon, garbage); loopback server accepts right state and rejects wrong one |
 | `gmail/folder.rs` | Label folder membership; Archive membership for each excluded label; id round trip and unknown id rejected; sync keys |
 | `gmail/rate_limit.rs` | Rate-limit detection; backoff doubling, cap, `Retry-After`; jitter range; only the first failure of a pause is new; slow-down once per cooldown and capped |
 | `gmail/api.rs` | Address forms; quota note; roles; error message fallback; message conversion (with and without headers); 401 refresh once and retry; second 401 gives `NeedsLogin`; rate-limit retry; other 403 not retried; per-folder list queries; history parsing; label total; missing messages; partial results kept when a fetch fails; a bad date skips one message; 400 on a page token gives `InvalidPageToken`; a closed port gives `Offline`; pause affects other requests; pacing |
@@ -45,6 +45,7 @@ Pattern for a sync test (`sync.rs`):
 
 | Gap | Risk |
 |---|---|
+| `gmail_login` renewing a specific account (Google hint, browser, mismatch end to end) | Only the pure parts are tested. Verify manually (steps in plans/small-fixes-ki04-ki06-ki14.md section 3). |
 | Tauri commands (`accounts_list`, `gmail_refresh`, `gmail_login`, `gmail_sync`, `gmail_logout`, `messages_list`) | Wiring, `State` injection, and event emission untested (no `AppHandle` in tests). Their logic is in tested functions (`account_view`, `list_page`, `sync::sync`, `AccountLocks`); the glue (`sync_account`, `sync_one`, `open_session`) is not. |
 | Keystore (`secrets.rs`) | Needs a Secret Service. Not run in tests. |
 | `config_dir`, `open_browser`, startup `setup` | Untested glue. |

@@ -243,6 +243,16 @@ class App {
     });
   }
 
+  /** Renews the sign-in of one account. A different Google account is rejected. */
+  async signInAgain(accountId: number) {
+    await this.#run("login", async () => {
+      await api.login(accountId);
+      this.offline = false;
+      await this.loadAccounts();
+      await this.reloadList();
+    });
+  }
+
   async removeAccount(id: number) {
     await this.#run("logout", async () => {
       await api.logout(id);

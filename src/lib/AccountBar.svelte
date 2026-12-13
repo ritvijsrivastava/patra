@@ -34,7 +34,9 @@
       <p class="note">
         Google no longer accepts the saved sign-in for <strong>{account.email}</strong>. Its stored
         mail is still shown.
-        <button onclick={() => app.addAccount()} disabled={app.busy !== ""}>Sign in again</button>
+        <button onclick={() => app.signInAgain(account.id)} disabled={app.busy !== ""}>
+          {app.busy === "login" ? "Waiting for browser…" : "Sign in again"}
+        </button>
       </p>
     {:else if account.auth === "keystore_unavailable"}
       <p class="note">

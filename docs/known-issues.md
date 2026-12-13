@@ -9,7 +9,6 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-10 | Low | Android and non-Linux sign-in not implemented |
 | KI-11 | Low | Plan says "many readers"; code has one connection |
 | KI-12 | Low | `csp` is null |
-| KI-14 | Low | "Sign in again" can add a different account instead of renewing the flagged one |
 | KI-15 | Low | Offline detection can take up to 30 s and may misclassify a slow network |
 | KI-16 | Low | Page-token rejection is detected by "HTTP 400 on a request with a token" (UNVERIFIED) |
 
@@ -21,9 +20,6 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 
 ## KI-12
 **`csp` is null.** `tauri.conf.json` sets no Content Security Policy. Fix before rendering mail. See [security.md](security.md).
-
-## KI-14
-**"Sign in again" can add a different account instead of renewing the flagged one.** The button runs the generic browser sign-in. If the user picks another Google account, a new account row is created and the flagged one stays flagged. There is no check that the email matches. Fix: pass the expected email as Google's `login_hint`, and warn when the returned email differs.
 
 ## KI-15
 **Offline detection can take up to 30 s and may misclassify a slow network.** `Error::Offline` comes from `reqwest::Error::is_connect() || is_timeout()`. When the route silently drops packets, the 30 s client timeout must pass first. A very slow connection that times out is reported as "offline". `navigator.onLine` is only a hint.
@@ -44,6 +40,7 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-07 | A rejected page token had no recovery | `Error::InvalidPageToken`, restart from page one in `sync_folder` (see KI-16 for the open caveat) |
 | KI-08 | One failed fetch aborted the whole batch | `Fetched.error`: partial results are stored first; bad messages skipped |
 | KI-13 | Multi-account change not run in a Tauri window or against real Gmail | Manual run of the checklist (plans/multi-account-and-fixes.md section 7 and the extended list): reported by the user as all working as expected |
+| KI-14 | "Sign in again" could add a different account instead of renewing the flagged one | `login_hint` plus an email check; a different account is rejected with `wrong_account` before anything is saved (ADR-034). End-to-end behaviour with real Google not yet run (manual steps in the plan) |
 | KI-06 | Spam/trash "synced" rule counted `in_progress` | By design, made explicit: renamed to `folder_requested`, documented, tested (ADR-033). Requiring `done` would lose data |
 | KI-04 | Page title was the template text | `src/app.html` title is `Patra`; window title in `tauri.conf.json` is `Patra` (`productName` and `identifier` unchanged so data paths stay) |
 | KI-09 | `gmail_status` needed the network | Replaced by `accounts_list` (local) and `gmail_refresh` (network) |

@@ -1,6 +1,6 @@
 # Plan: KI-14, KI-04, KI-06
 
-Status: **PLAN ONLY. Nothing here is built.** Written from the code at commit `4e856c4`.
+Status: **IMPLEMENTED.** KI-04 (commit `dd5c259`), KI-06 (`c6b4f83`), KI-14 (this change). Section 7 lists deviations. KI-14's end-to-end behaviour with real Google has not been run yet: use the manual test in section 3.
 Issues: see [../known-issues.md](../known-issues.md).
 
 | Order | Issue | One-line change | Size |
@@ -193,3 +193,14 @@ Each step ends with `cargo test` and `npm run check` green, its docs updated, an
 1. **Mismatch on "Sign in again": reject, or offer to add it as a new account?** [Reject with the message above. Adding stays a separate, deliberate action.]
 2. **KI-06: option A (keep the rule, make it explicit) or option B (require `done`)?** [A, because B loses data; see section 2.]
 3. **Window title casing: `Patra`?** [Yes. The lower-case `patra` stays in `productName` and `identifier` so data paths do not change.]
+
+## 7. As built
+
+| Plan said | As built |
+|---|---|
+| Three commits | KI-04 and the plan file shared the first commit (`dd5c259`); KI-06 and KI-14 each have their own. |
+| KI-06: 3 new tests | 3 new tests (`sync.rs`), via one helper `sync_with_a_label_change_on`. The test fake labels ids starting with `trash` as `TRASH`. A temporary strict rule made the in-progress test fail, then was reverted. |
+| KI-14: `check_signed_in_as` plus `auth_url` tests | Both done. Also extended the error serialization test. 87 Rust tests in total (was 81). |
+| KI-14: new action `signInAgain` | Done; the button shows "Waiting for browser…" while the sign-in runs. |
+| Manual test for KI-14 | Not yet run (needs two Google accounts). |
+| Questions 1 to 3 | Answered with the defaults: reject a mismatch, keep the KI-06 rule and make it explicit, window title `Patra`. |

@@ -41,6 +41,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-031 | Local-first account list, last-known totals in `sync_state` | Accepted |
 | ADR-032 | Minimal read-only message list pulled forward from Phase 3 | Accepted |
 | ADR-033 | Spam and Trash are kept once the user started syncing them | Accepted |
+| ADR-034 | "Sign in again" verifies the account that signs in | Accepted |
 
 ---
 
@@ -213,6 +214,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 - **Why:** The UI must tell "no internet" from other failures to show a banner and keep local data visible. Plain strings forced string matching.
 - **Offline detection:** `From<reqwest::Error>`: `is_connect() || is_timeout()` becomes `Error::Offline`. The browser's `navigator.onLine` is only a hint (unreliable in Linux WebViews). See KI-15.
 - **Privacy rules from ADR-020 stay:** URLs are stripped from network errors; Gmail error bodies are logged, not returned.
+- **Added later:** kind `wrong_account` (`Error::WrongAccount { expected, got }`), see ADR-034.
 
 ## ADR-030: Shared session per account, per-account locks
 - **Context:** `open_session` built a new `Api` for every command, so rate-limit pacing reset each time (KI-01), and nothing stopped two operations running on one account (KI-03).
@@ -241,3 +243,14 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 - **Rejected:** (B) require `done` plus a repair step that re-lists folders left `in_progress`: more code and state for no user benefit. (C) a separate "started" marker: `folder:<ID>:state` already says it.
 - **Tests:** `incremental_sync_keeps_spam_while_the_spam_folder_is_in_progress`, `..._keeps_trash_once_the_trash_folder_was_synced`, `..._keeps_trash_out_until_the_trash_folder_is_requested` (asking for Spam does not open Trash), plus the existing spam tests. Checked by temporarily making the rule strict: the in-progress test fails.
 - **Where:** `gmail/sync.rs`.
+
+## ADR-034: "Sign in again" verifies the account that signs in
+- **Context:** KI-14. The "Sign in again" button ran the generic sign-in. Choosing another Google account created a new account and left the flagged one flagged.
+- **Decision:** `gmail_login(accountId?)`. With an id, the sign-in renews that account:
+  1. Google is asked to preselect it (`login_hint=<email>` in the auth URL, `oauth::auth_url`). This is only a hint; the user can still choose another account.
+  2. After `profile()` and **before anything is saved**, `check_signed_in_as(expected, got)` compares the emails (lower-cased). A different account fails with `Error::WrongAccount { expected, got }` (kind `wrong_account`). No account row, keystore entry, or session is written, and the `needs_login` flag is unchanged.
+  3. Without an id (`+ Add account`, the empty-state button) any account is accepted, as before. Signing in with an already added email silently renews it (unchanged).
+- **Rejected:** offering to add the other account as a new one from this button. The button names a specific account, so a different one is a mistake; **+ Add account** stays the deliberate way.
+- **Wrong token is not revoked.** It exists only in memory and is dropped. Revoking at Google might revoke the whole grant for that user and client, which could break an account already added with that email (UNVERIFIED how Google scopes it). An unused grant at Google is harmless; the user can remove it in their Google account settings.
+- **Why a pure check function:** `gmail_login` needs an `AppHandle`, the browser, and Google, so it cannot be unit tested. `check_signed_in_as` and `auth_url` are tested directly.
+- **Where:** `gmail/oauth.rs` (`auth_url`), `gmail/mod.rs` (`check_signed_in_as`, `gmail_login`, `Error::WrongAccount`), `src/lib/app.svelte.ts` (`signInAgain`), `src/lib/AccountBar.svelte`.

@@ -389,14 +389,16 @@ async fn open_session(app: &tauri::AppHandle, sessions: &Sessions, account: &Acc
 ```
 click "+ Add account" / "Sign in again" → app.addAccount() → invoke("gmail_login")
   0. LoginLock.try_lock()               second sign-in at once → Error::Busy
+     account_id given (Sign in again)?  look up its email = `expected`
   1. config::load                       client_id, secret, auth_uri, token_uri
   2. http()                             reqwest client, 30 s timeout, user agent patra/0.1.0
   3. Pkce::new() / new_state()
   4. TcpListener::bind(127.0.0.1:0)     OS picks a free port
-  5. auth_url(...), emit "gmail-auth-url", open the browser
+  5. auth_url(... , expected as login_hint), emit "gmail-auth-url", open the browser
   6. wait_for_code(listener, state)     (5 min timeout) tiny HTTP server
   7. exchange_code(...)                 POST token endpoint with code + verifier
   8. Api::new(...) + api.profile()      GET /profile → email
+     check_signed_in_as(expected, email) different account → Error::WrongAccount, nothing saved
   9. upsert_account(lowercase email)    same email reuses the row; gives the id
  10. secrets::save(id, ...)             keystore entry "gmail:<id>"
  11. sessions.replace(id, api)          new session for this account
@@ -411,6 +413,8 @@ let _only_one_login = login.try_lock()?;                  // <- LoginLock: one b
 // ... same OAuth steps as before ...
 let api = Arc::new(Api::new(http, cfg, refresh_token.clone(), tokens.access_token));
 let profile = api.profile().await?;
+// Renewing an account? A different Google account stops here, before anything is saved.
+check_signed_in_as(expected.as_deref(), &profile.email_address)?;
 
 let email = profile.email_address.to_lowercase();          // <- Me@x.com and me@x.com are one account
 let id = db.run({ let email = email.clone(); move |c| db::upsert_account(c, "gmail", &email) }).await?;
@@ -774,7 +778,7 @@ export const listMessages = (accountId: number | null, folder: string, cursor: C
 
 // Need the network. They reject with `{ kind: "offline" }` when Google cannot be reached.
 export const refreshAccount = (accountId: number) => invoke<Account>("gmail_refresh", { accountId });
-export const login = () => invoke<Account>("gmail_login");
+export const login = (accountId?: number) => invoke<Account>("gmail_login", { accountId });   // <- with an id: renew that account
 export const syncAccounts = (accountIds: number[], folder: string) =>
   invoke<SyncReport[]>("gmail_sync", { accountIds, folder });
 export const logout = (accountId: number) => invoke<void>("gmail_logout", { accountId });
@@ -1309,6 +1313,7 @@ pub enum Error {
     NeedsLogin,          // <- refresh token rejected or missing: sign in again
     NotFound,            // <- Gmail answered 404
     Offline,             // <- connect failure or timeout
+    WrongAccount { expected: String, got: String },   // <- "Sign in again" finished with another account
     Busy,                // <- a sync or sign-out already runs for this account
     BadRequest,          // <- Gmail 400 (internal)
     InvalidPageToken,    // <- 400 on a request with a page token (internal)
@@ -1320,6 +1325,7 @@ impl Error {
         match self {
             Error::NeedsLogin => "needs_login", Error::NotFound => "not_found",
             Error::Offline => "offline", Error::Busy => "busy",
+            Error::WrongAccount { .. } => "wrong_account",
             Error::BadRequest | Error::InvalidPageToken | Error::Other(_) => "other",
         }
     }
@@ -2119,7 +2125,7 @@ Row relations (kept by code, not by SQLite):
 
 ## 11. Tests
 
-Run: `cd src-tauri && cargo test` (84 tests). Frontend: `npm run check` and `npm run build`.
+Run: `cd src-tauri && cargo test` (87 tests). Frontend: `npm run check` and `npm run build`.
 No test calls Google. The API base URL and revoke URL point to unresolvable hosts in test builds, and tests use the local fake server in `test_support.rs`.
 The frontend has no tests.
 

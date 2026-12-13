@@ -41,6 +41,8 @@ pub enum Error {
     BadRequest,
     /// Gmail rejected a saved `pageToken`. Internal: `sync_folder` restarts from page one.
     InvalidPageToken,
+    /// Signed in with a different Google account than the one being renewed.
+    WrongAccount { expected: String, got: String },
     Other(String),
 }
 
@@ -52,6 +54,7 @@ impl Error {
             Error::NotFound => "not_found",
             Error::Offline => "offline",
             Error::Busy => "busy",
+            Error::WrongAccount { .. } => "wrong_account",
             Error::BadRequest | Error::InvalidPageToken | Error::Other(_) => "other",
         }
     }
@@ -71,6 +74,10 @@ impl fmt::Display for Error {
             }
             Error::BadRequest => f.write_str("Gmail rejected the request (HTTP 400)"),
             Error::InvalidPageToken => f.write_str("Gmail rejected the saved page token"),
+            Error::WrongAccount { expected, got } => write!(
+                f,
+                "You signed in as {got}, but this account is {expected}. Choose {expected} in the Google sign-in, or use + Add account to add {got}."
+            ),
         }
     }
 }
@@ -343,16 +350,39 @@ pub async fn gmail_refresh(
     account_view(&db, account).await
 }
 
+/// Fails with `WrongAccount` unless `got` is the account being renewed. `expected` is `None`
+/// when any account is welcome (adding an account). Emails compare without regard to case.
+fn check_signed_in_as(expected: Option<&str>, got: &str) -> Result<(), Error> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let (expected, got) = (expected.to_lowercase(), got.to_lowercase());
+    if expected == got {
+        return Ok(());
+    }
+    info!("sign-in as {got} rejected: renewing {expected}");
+    Err(Error::WrongAccount { expected, got })
+}
+
 /// Signs in with Google in the browser and adds the account (or renews an existing one with
 /// the same email). One sign-in at a time.
+///
+/// With `account_id` the sign-in renews that account: Google is asked to preselect it, and a
+/// different account is rejected (`WrongAccount`) before anything is saved. Without it, any
+/// account is accepted.
 #[tauri::command]
 pub async fn gmail_login(
     app: tauri::AppHandle,
     db: State<'_, Db>,
     sessions: State<'_, Sessions>,
     login: State<'_, LoginLock>,
+    account_id: Option<i64>,
 ) -> Result<AccountView, Error> {
     let _only_one_login = login.try_lock()?;
+    let expected = match account_id {
+        Some(id) => Some(require_account(&db, id).await?.email),
+        None => None,
+    };
     let cfg = config::load(&config_dir(&app)?)?;
     let http = http()?;
     let pkce = oauth::Pkce::new()?;
@@ -360,7 +390,13 @@ pub async fn gmail_login(
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let redirect_uri = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    let url = oauth::auth_url(&cfg, &redirect_uri, &state, &pkce.challenge)?;
+    let url = oauth::auth_url(
+        &cfg,
+        &redirect_uri,
+        &state,
+        &pkce.challenge,
+        expected.as_deref(),
+    )?;
 
     let _ = app.emit("gmail-auth-url", &url);
     open_browser(&url);
@@ -380,6 +416,10 @@ pub async fn gmail_login(
         tokens.access_token,
     ));
     let profile = api.profile().await?;
+    // Nothing has been saved yet: a wrong account leaves no trace. The tokens are only in
+    // memory and are dropped. They are not revoked: revoking might revoke the grant of an
+    // account added earlier with the same email.
+    check_signed_in_as(expected.as_deref(), &profile.email_address)?;
 
     // The account row comes first: its id names the keystore entry.
     let email = profile.email_address.to_lowercase();
@@ -535,6 +575,31 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(error).unwrap()["kind"], kind);
         }
+        let wrong = check_signed_in_as(Some("a@example.com"), "b@example.com").unwrap_err();
+        let wrong = serde_json::to_value(wrong).unwrap();
+        assert_eq!(wrong["kind"], "wrong_account");
+        let message = wrong["message"].as_str().unwrap();
+        assert!(message.contains("signed in as b@example.com"), "{message}");
+        assert!(message.contains("this account is a@example.com"), "{message}");
+        assert!(message.contains("+ Add account"), "{message}");
+    }
+
+    #[test]
+    fn signing_in_again_accepts_only_the_same_account() {
+        assert!(check_signed_in_as(Some("me@example.com"), "me@example.com").is_ok());
+        assert!(
+            check_signed_in_as(Some("Me@Example.com"), "me@EXAMPLE.com").is_ok(),
+            "case does not matter"
+        );
+        assert!(matches!(
+            check_signed_in_as(Some("a@example.com"), "b@example.com"),
+            Err(Error::WrongAccount { .. })
+        ));
+    }
+
+    #[test]
+    fn any_account_is_welcome_when_none_is_expected() {
+        assert!(check_signed_in_as(None, "anyone@example.com").is_ok());
     }
 
     #[tokio::test]

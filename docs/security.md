@@ -21,6 +21,7 @@ How secrets and mail data are handled today, and what is planned. Reasons: [deci
 | Forged redirect / CSRF | Random `state` compared on return; mismatch gives 400 and an error | `oauth::wait_for_code` |
 | Other local processes reading the redirect | Loopback on `127.0.0.1` with an OS-chosen random port, accepted once | `gmail_login` |
 | Hanging login | 5-minute overall timeout; 5 s read timeout per connection; 8 KB request cap | `LOGIN_TIMEOUT`, `READ_TIMEOUT` |
+| Renewing the wrong account (a different Google account chosen in "Sign in again") | `login_hint` preselects the expected account; the returned email is checked before anything is saved; a mismatch is `wrong_account` and nothing is stored. The wrong token stays in memory only and is dropped, not revoked (revoking might hit an account added earlier with that email; UNVERIFIED). | `oauth::auth_url`, `check_signed_in_as` |
 | Two sign-ins at once (two loopback listeners, mixed-up state) | `LoginLock`: a second `gmail_login` fails with `busy` | `gmail::session::LoginLock` |
 | Lost refresh token | Always request `access_type=offline` + `prompt=consent` | `auth_url` |
 | Token left behind on sign-out | Revoke at Google (best effort), delete keystore entry, delete local rows, drop the cached session. Sign-out holds the account lock, so it cannot overlap a sync. | `gmail_logout` |
@@ -47,7 +48,7 @@ How secrets and mail data are handled today, and what is planned. Reasons: [deci
 | `tauri.conf.json` has `"csp": null` | The app page has no Content Security Policy. Today the UI renders only trusted text, so low risk. Must be fixed before rendering mail. | Set a strict CSP in Phase 3. |
 | SQLite database not encrypted | Anyone with file access can read headers and snippets | Not planned; rely on disk encryption. Document if that changes. |
 | Keystore only on Linux | No secure storage on Android, macOS, Windows | Needed before Android works. |
-| "Sign in again" does not check the email | The user can authorize a different Google account (KI-14) | Pass `login_hint`, compare the returned email. |
+| A wrong-account sign-in leaves an unused grant at Google | The user authorized Patra for the other account; nothing is stored locally, but the grant remains until removed in their Google account settings | Accepted (ADR-034). |
 | `google_client.json` permissions are advice only | A world-readable file leaks the client secret | Could check permissions at load. |
 | `open_browser` uses `xdg-open` with the URL as an argument (no shell) | No injection, since arguments are not shell-parsed | none |
 

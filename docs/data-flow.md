@@ -57,12 +57,13 @@ sequenceDiagram
     participant DB as SQLite
     participant KS as Keystore
 
-    UI->>C: invoke("gmail_login")
+    UI->>C: invoke("gmail_login", accountId?)
     C->>C: take LoginLock (Busy if another sign-in is open)
+    C->>DB: with accountId: look up its email (expected)
     C->>C: load google_client.json, PKCE verifier+challenge, state
     C->>LS: bind port 0 (OS picks the port)
     C-->>UI: event gmail-auth-url (fallback link)
-    C->>B: xdg-open auth URL
+    C->>B: xdg-open auth URL (with login_hint=expected when renewing)
     B->>G: user signs in and consents
     G-->>B: redirect to http://127.0.0.1:port/?code&state
     B->>LS: GET /?code=...&state=...
@@ -71,6 +72,7 @@ sequenceDiagram
     C->>G: POST token (code + verifier)
     G-->>C: access_token + refresh_token
     C->>GM: GET profile (email)
+    C->>C: renewing? email must equal expected, else wrong_account and stop (nothing saved)
     C->>DB: upsert_account(lowercase email) gives id (same email reuses the row)
     C->>KS: save "gmail:id" = {email, refresh_token}
     C->>C: Sessions.replace(id, Api)
@@ -80,7 +82,7 @@ sequenceDiagram
     UI->>C: accounts_list, messages_list (reload)
 ```
 
-Failure exits: 5-minute timeout, state mismatch (400 page + error), user cancels (`?error=`), no refresh token returned, another sign-in already open (`busy`), no network (`offline`).
+Failure exits: 5-minute timeout, state mismatch (400 page + error), user cancels (`?error=`), no refresh token returned, another sign-in already open (`busy`), no network (`offline`), a different account than the one being renewed (`wrong_account`).
 
 ## 3. Sync (one or many accounts)
 

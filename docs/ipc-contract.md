@@ -13,7 +13,7 @@ Registered in `lib.rs` (`generate_handler!`). All are `async` and return a Promi
 | `accounts_list` | `gmail/mod.rs` | none | `Account[]` | **No** (SQLite + keystore) | none |
 | `messages_list` | `mail.rs` | `{ accountId: number \| null, folder: string, cursor: Cursor \| null, limit?: number }` | `MessagePage` | **No** (SQLite) | none |
 | `gmail_refresh` | `gmail/mod.rs` | `{ accountId }` | `Account` | Yes | Stores the latest Inbox size; sets or clears the needs-login flag |
-| `gmail_login` | `gmail/mod.rs` | none | `Account` | Yes | Opens the browser, listens on `127.0.0.1:<port>`, writes account row + keystore entry, caches the session. Emits `gmail-auth-url`. One at a time (`Busy` otherwise). |
+| `gmail_login` | `gmail/mod.rs` | `{ accountId?: number }` | `Account` | Yes | Opens the browser, listens on `127.0.0.1:<port>`, writes account row + keystore entry, caches the session. Emits `gmail-auth-url`. One at a time (`Busy` otherwise). With `accountId` it renews that account: Google preselects it and a different account is rejected with `wrong_account` before anything is saved. |
 | `gmail_sync` | `gmail/mod.rs` | `{ accountIds: number[], folder: string }` | `SyncReport[]` | Yes | Syncs labels and the folder for each account **in parallel**. Emits `gmail-sync-progress`. |
 | `gmail_logout` | `gmail/mod.rs` | `{ accountId }` | `void` | Yes (revoke, best effort) | Revokes the token, clears the keystore entry, deletes the account and all its local data, drops the session. |
 
@@ -32,7 +32,7 @@ Removed: `gmail_status` (replaced by `accounts_list` for local state and `gmail_
 TypeScript (`src/lib/api.ts`), mirroring Rust:
 
 ```ts
-type AppError = { kind: "offline" | "needs_login" | "busy" | "not_found" | "other"; message: string };
+type AppError = { kind: "offline" | "needs_login" | "busy" | "not_found" | "wrong_account" | "other"; message: string };
 
 type Folder = { id: string; name: string; synced: boolean; stored: number };
 type AuthState = "ok" | "needs_login" | "keystore_unavailable";
@@ -87,6 +87,7 @@ A rejection is an object `{ kind, message }` (supersedes plain strings, ADR-029)
 | `needs_login` | Sign-in missing or rejected. | Show "Sign in again" for that account. |
 | `busy` | A sync or sign-out is already running for the account, or a sign-in is already open. | Show the message. |
 | `not_found` | Gmail no longer has the item. Rarely reaches the UI. | Show the message. |
+| `wrong_account` | "Sign in again" was completed with a different Google account than the one being renewed. Nothing was saved. | Show the message (it says which account to choose, or to use + Add account). |
 | `other` | Everything else. | Show the message. |
 
 Known messages:
@@ -97,6 +98,7 @@ Known messages:
 | `A sync or sign-out is already running for this account.` | `Error::Busy` |
 | `Google rejected the saved sign-in. Sign in again.` | `Error::NeedsLogin` |
 | `Gmail rejected the request (HTTP 400)` | `Error::BadRequest` (rare; page-token case is handled inside sync) |
+| `You signed in as <got>, but this account is <expected>. Choose <expected> in the Google sign-in, or use + Add account to add <got>.` | `Error::WrongAccount` from `gmail_login` |
 | `cannot read <path>: ...` / `google_client.json is not valid JSON` / `... has no "installed" section...` | `config.rs` |
 | `Timed out waiting for sign-in in the browser` | `gmail_login`, 5 minutes |
 | `Sign-in was not completed (<reason>)` / `state mismatch in OAuth redirect` | `oauth::wait_for_code` |
@@ -121,8 +123,8 @@ See [database.md](database.md#sync_state).
 | File | Role |
 |---|---|
 | `api.ts` | Types, `toAppError`, one typed wrapper per command and event. |
-| `app.svelte.ts` | The shared state (`app`): `accounts`, `scope`, `folderId`, `rows`, `next`, `busy`, `error`, `offline`, `progress`, `reports`, plus actions (`start`, `sync`, `addAccount`, `removeAccount`, `refreshAll`, `setScope`, `setFolder`, `reloadList`, `loadMore`). |
-| `AccountBar.svelte` | Scope tabs ("All accounts" + each account), "+ Add account", sign-in-needed notes, two-step sign out. |
+| `app.svelte.ts` | The shared state (`app`): `accounts`, `scope`, `folderId`, `rows`, `next`, `busy`, `error`, `offline`, `progress`, `reports`, plus actions (`start`, `sync`, `addAccount`, `signInAgain`, `removeAccount`, `refreshAll`, `setScope`, `setFolder`, `reloadList`, `loadMore`). |
+| `AccountBar.svelte` | Scope tabs ("All accounts" + each account), "+ Add account", sign-in-needed notes with "Sign in again" (`app.signInAgain(account.id)`), two-step sign out. |
 | `SyncBar.svelte` | Folder dropdown, Sync button (label depends on scope), counts, per-account progress, per-account failures. |
 | `MessageList.svelte` | Read-only message rows, "Load more". Rows are not clickable yet. |
 | `OfflineBanner.svelte` | Shown when `offline` (a Rust error said so) or `browserOffline` (the browser's hint). |

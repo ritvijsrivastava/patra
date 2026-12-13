@@ -45,11 +45,14 @@ impl Pkce {
     }
 }
 
+/// `login_hint` asks Google to preselect that account. It is only a hint: the user can still
+/// choose another account, so the caller must check which account signed in.
 pub fn auth_url(
     cfg: &ClientConfig,
     redirect_uri: &str,
     state: &str,
     challenge: &str,
+    login_hint: Option<&str>,
 ) -> Result<String, Error> {
     let mut url = url::Url::parse(&cfg.auth_uri)
         .map_err(|e| Error::Other(format!("bad auth_uri in google_client.json: {e}")))?;
@@ -64,6 +67,9 @@ pub fn auth_url(
         // offline + consent: make Google return a refresh token every time.
         .append_pair("access_type", "offline")
         .append_pair("prompt", "consent");
+    if let Some(hint) = login_hint {
+        url.query_pairs_mut().append_pair("login_hint", hint);
+    }
     Ok(url.into())
 }
 
@@ -273,6 +279,40 @@ pub async fn revoke(http: &reqwest::Client, refresh_token: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_config() -> ClientConfig {
+        ClientConfig {
+            client_id: "id".into(),
+            client_secret: "secret".into(),
+            auth_uri: "https://accounts.example.com/auth".into(),
+            token_uri: "https://accounts.example.com/token".into(),
+        }
+    }
+
+    fn query_of(url: &str) -> std::collections::HashMap<String, String> {
+        url::Url::parse(url)
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn auth_url_carries_the_login_hint_only_when_given() {
+        let cfg = test_config();
+        let plain = auth_url(&cfg, "http://127.0.0.1:1", "s", "c", None).unwrap();
+        let plain = query_of(&plain);
+        assert!(!plain.contains_key("login_hint"));
+        assert_eq!(plain["code_challenge_method"], "S256");
+        assert_eq!(plain["prompt"], "consent");
+
+        let hinted = auth_url(&cfg, "http://127.0.0.1:1", "s", "c", Some("me@example.com")).unwrap();
+        assert!(hinted.contains("login_hint=me%40example.com"), "{hinted}");
+        let hinted = query_of(&hinted);
+        assert_eq!(hinted["login_hint"], "me@example.com");
+        assert_eq!(hinted["client_id"], "id", "the other parameters stay");
+        assert_eq!(hinted["state"], "s");
+    }
 
     #[test]
     fn pkce_matches_rfc7636_appendix_b() {

@@ -5,7 +5,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 /** Rust sends every error as `{ kind, message }`. */
 export type AppError = {
-  kind: "offline" | "needs_login" | "busy" | "not_found" | "other";
+  kind: "offline" | "needs_login" | "busy" | "not_found" | "wrong_account" | "other";
   message: string;
 };
 
@@ -71,7 +71,9 @@ export const listMessages = (
 
 // Need the network. They reject with `{ kind: "offline" }` when Google cannot be reached.
 export const refreshAccount = (accountId: number) => invoke<Account>("gmail_refresh", { accountId });
-export const login = () => invoke<Account>("gmail_login");
+// With `accountId` the sign-in renews that account: Google preselects it, and a different
+// account is rejected with `{ kind: "wrong_account" }`. Without it any account is accepted.
+export const login = (accountId?: number) => invoke<Account>("gmail_login", { accountId });
 export const syncAccounts = (accountIds: number[], folder: string) =>
   invoke<SyncReport[]>("gmail_sync", { accountIds, folder });
 
