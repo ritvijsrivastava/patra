@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Phase 4 step 3: src-tauri/src/search_query.rs (parse the typed text, build a safe FTS5 query, report ignored terms), 26 tests including a 4,000-input fuzz through SQLite. Not wired to a command yet.
 - 2026-12-13: Phase 4 step 2: schema V4 (message_search, trigram), index kept current by upsert_messages, save_body, delete_messages, delete_account and sweep_orphans; migration hook indexes existing bodies. 254 Rust tests. Index size about 11 KB per opened message (measured).
 - 2026-12-13: Phase 4 step 1: src-tauri/src/text.rs (plain text from stored HTML for the search index, 16 tests); added unicode-normalization. Not wired in yet.
 - 2026-12-13: Phase 4 plan: terms under 3 characters are ignored and reported (no slow scan). Still plan only.

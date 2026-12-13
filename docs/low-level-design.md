@@ -216,6 +216,20 @@ Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`,
 | `collapse_whitespace` | Public: reused by the index for header columns if needed |
 | Dependency | `unicode-normalization` added in step 1 for `excerpt.rs` (step 4). The offline build works with it |
 
+## 13g. `search_query.rs` (Phase 4, step 3; not wired to a command yet)
+
+Pure. `parse_query(typed) -> ParsedQuery { terms, ignored }` and `build_match(&[Term]) -> Option<String>`.
+
+| Rule | Detail |
+|---|---|
+| Terms | Whitespace separates terms. `"quoted words"` is one term with single spaces (runs of whitespace collapsed, so it matches the index text). An unclosed quote runs to the end of the input |
+| Filters | `from:` (sender), `to:` (recipients), `subject:`, in any letter case, also with a quoted value (`from:"two words"`). Any other `word:x` is plain text. A filter with no value is left out and reported |
+| Left out and reported (`ignored`, as typed, in order, at most 20) | Terms under 3 characters (counted in characters after dropping control characters; a phrase counts its inner spaces); every term after the 12th |
+| Cut, not reported | A term over 64 characters is cut to 64 (a piece of a long word still finds it). Interpretation of the plan's "each at most 64 characters" |
+| Control characters | Dropped before counting and before building (a NUL cannot reach the query) |
+| Build | Each term becomes `"term"` with `"` doubled, a filtered one `column : "term"`, all joined by ` AND `. FTS5 operators typed by the user are plain text. No terms gives `None` (no search, no error). Checked against SQLite: a column filter applies to its own term only |
+| Not here | Folding case and accents: the trigram index does that on both sides |
+
 ## 13e. `links.rs`
 
 | Item | Detail |
