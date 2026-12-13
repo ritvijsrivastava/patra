@@ -171,6 +171,16 @@ Constraints worth knowing:
 | `http()`, `client(connect_timeout)` | `reqwest::Client` with a 10 s connect timeout and a 30 s request timeout (`CONNECT_TIMEOUT`, `REQUEST_TIMEOUT`). `client` takes the connect timeout so a test can use a short one. |
 | `blocking(f)`, `open_browser(url)`, `config_dir(app)` | As before. |
 
+## 13b. `sanitize.rs` (Phase 3, step 1; not wired into a command yet)
+
+| Item | Detail |
+|---|---|
+| `sanitize_html(untrusted) -> Sanitized { html, had_remote_content }` | Stage 1: `ammonia` allow-list. Removed with content: `script style iframe object embed form noscript template title`. Schemes: `http https mailto data`; relative URLs denied; `rel="noopener noreferrer"` on links; comments stripped. Stage 2: `mark_remote_images` |
+| Attribute filter | `a href` only `http://`, `https://`, `mailto:`. `img src` only `http(s)` (blocked in stage 2) or `data:image/{png,jpeg,gif,webp}`; SVG, `cid:`, relative and everything else removed |
+| `mark_remote_images(clean)` | Scans ammonia's output. Safe because ammonia always writes `name="value"` and escapes `<` in text. Renames `src` to `data-patra-src` on `<img>` with an `http(s)` source and reports it. `srcset` and `data-*` input attributes never survive ammonia |
+| Why a scan and not a DOM walk | ammonia's DOM type is private (`ammonia_unstable` cfg only). Adding a second HTML parser only for one rename was worse |
+| Deviation from the plan | Also drops `noscript`, `template`, `title` with content (same policy, text would otherwise show in the page) |
+
 ## 14. Concurrency map
 
 | Resource | Protection | Held across `.await`? |

@@ -1,6 +1,9 @@
 mod db;
 mod gmail;
 mod mail;
+// Used from step 4 of the Phase 3 plan; until then only the tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod sanitize;
 
 use tauri::Manager;
 
