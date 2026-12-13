@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Phase 4 plan updated with decisions: selectable order (best match default, newest, oldest), fuzzy matching, / and Ctrl+K shortcuts. Still plan only.
 - 2026-12-13: Added docs/plans/phase-4-search.md (plan only, no code).
 - 2026-12-13: KI-18 and KI-19 tested by the user in the built app.
 - 2026-12-13: KI-18 fixed: <style> blocks in mail are kept after filtering (sanitize_css::filter_stylesheet, repeat-until-stable sanitizing, class and id attributes kept). 221 Rust tests.
