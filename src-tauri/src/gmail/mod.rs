@@ -26,6 +26,12 @@ use tauri::{Emitter, Manager, State};
 use tokio::net::TcpListener;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+/// Longest wait to open a connection. When packets are silently dropped (no route, a captive
+/// network) a connect would otherwise hang until the request timeout. After this the call fails
+/// with `Error::Offline`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest wait for a whole request, including the response.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub enum Error {
@@ -200,8 +206,13 @@ fn now() -> i64 {
 }
 
 fn http() -> Result<reqwest::Client, Error> {
+    client(CONNECT_TIMEOUT)
+}
+
+fn client(connect_timeout: Duration) -> Result<reqwest::Client, Error> {
     Ok(reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
+        .connect_timeout(connect_timeout)
+        .timeout(REQUEST_TIMEOUT)
         .user_agent(concat!("patra/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }
@@ -605,6 +616,29 @@ mod tests {
         assert!(message.contains("signed in as b@example.com"), "{message}");
         assert!(message.contains("this account is a@example.com"), "{message}");
         assert!(message.contains("+ Add account"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_never_completes_is_reported_as_offline_quickly() {
+        // 192.0.2.1 is TEST-NET-1 (RFC 5737): reserved, never routed. Packets to it are dropped
+        // or rejected, so the connect cannot succeed. With a short connect timeout the call must
+        // fail fast as Offline instead of waiting for the 30 s request timeout.
+        let client = client(Duration::from_millis(300)).unwrap();
+        let started = std::time::Instant::now();
+        let failure = client.get("http://192.0.2.1:81/").send().await.unwrap_err();
+        let error = Error::from(failure);
+        assert!(matches!(error, Error::Offline), "{error:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_connect_timeout_is_shorter_than_the_request_timeout() {
+        assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert!(CONNECT_TIMEOUT < REQUEST_TIMEOUT);
     }
 
     #[test]

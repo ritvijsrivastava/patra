@@ -9,7 +9,7 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-10 | Low | Android and non-Linux sign-in not implemented |
 | KI-11 | Low | Plan says "many readers"; code has one connection |
 | KI-12 | Low | `csp` is null |
-| KI-15 | Low | Offline detection can take up to 30 s and may misclassify a slow network |
+| KI-15 | Low | A very slow network can be reported as offline |
 | KI-16 | Low | Page-token rejection is detected by "HTTP 400 on a request with a token" (UNVERIFIED) |
 | KI-17 | Low | One early "Sign in again" right after revoking ended with a token Google rejected (not reproduced) |
 
@@ -23,7 +23,7 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 **`csp` is null.** `tauri.conf.json` sets no Content Security Policy. Fix before rendering mail. See [security.md](security.md).
 
 ## KI-15
-**Offline detection can take up to 30 s and may misclassify a slow network.** `Error::Offline` comes from `reqwest::Error::is_connect() || is_timeout()`. When the route silently drops packets, the 30 s client timeout must pass first. A very slow connection that times out is reported as "offline". `navigator.onLine` is only a hint.
+**A very slow network can be reported as offline.** `Error::Offline` comes from `reqwest::Error::is_connect() || is_timeout()`. The connect timeout is 10 s and the whole-request timeout is 30 s (`CONNECT_TIMEOUT`, `REQUEST_TIMEOUT` in `gmail/mod.rs`). A connection slower than that is reported as "not connected to the internet" even though some network exists. `navigator.onLine` is only a hint. (The earlier part of this issue, up to 30 s before an unreachable network was detected, is fixed: a connect that never completes now fails as `Offline` after 10 s. UNVERIFIED whether reqwest's connect timeout also covers DNS lookup; a failing lookup normally fails fast anyway.) Possible later refinement: tell a slow network apart from no network in the message.
 
 ## KI-16
 **Page-token rejection is detected by "HTTP 400 on a request with a token" (UNVERIFIED).** Gmail's exact status for a stale `pageToken` has not been observed. If it is not 400, the recovery (`Error::InvalidPageToken`, restart from page one) will not trigger and the old symptom (every sync of that folder fails) remains. Workaround: delete `folder:<ID>:page_token` from `sync_state`.

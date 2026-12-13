@@ -391,7 +391,7 @@ click "+ Add account" / "Sign in again" → app.addAccount() → invoke("gmail_l
   0. LoginLock.try_lock()               second sign-in at once → Error::Busy
      account_id given (Sign in again)?  look up its email = `expected`
   1. config::load                       client_id, secret, auth_uri, token_uri
-  2. http()                             reqwest client, 30 s timeout, user agent patra/0.1.0
+  2. http()                             reqwest client, 10 s connect timeout, 30 s request timeout, user agent patra/0.1.0
   3. Pkce::new() / new_state()
   4. TcpListener::bind(127.0.0.1:0)     OS picks a free port
   5. auth_url(... , expected as login_hint), emit "gmail-auth-url", open the browser
@@ -1385,8 +1385,15 @@ pub struct FolderInfo { id: String, name: String, synced: bool, stored: i64 }
 Helpers:
 
 ```rust
-fn http() -> Result<reqwest::Client, Error> {          // <- 30 s timeout, user agent patra/<version>
-    Ok(reqwest::Client::builder().timeout(Duration::from_secs(30))
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);   // <- a connect that never completes → Offline after 10 s
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);   // <- a whole request, including the response
+
+fn http() -> Result<reqwest::Client, Error> { client(CONNECT_TIMEOUT) }
+
+fn client(connect_timeout: Duration) -> Result<reqwest::Client, Error> {   // <- the parameter lets a test use 300 ms
+    Ok(reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(REQUEST_TIMEOUT)
         .user_agent(concat!("patra/", env!("CARGO_PKG_VERSION"))).build()?)
 }
 

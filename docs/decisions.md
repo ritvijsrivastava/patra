@@ -212,7 +212,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 - **Supersedes:** ADR-020.
 - **Decision:** `gmail::Error` serializes as `{ "kind": "...", "message": "..." }`. Kinds: `offline`, `needs_login`, `busy`, `not_found`, `other`. New variants: `Offline`, `Busy`, plus internal `BadRequest` and `InvalidPageToken` (both report as `other`).
 - **Why:** The UI must tell "no internet" from other failures to show a banner and keep local data visible. Plain strings forced string matching.
-- **Offline detection:** `From<reqwest::Error>`: `is_connect() || is_timeout()` becomes `Error::Offline`. The browser's `navigator.onLine` is only a hint (unreliable in Linux WebViews). See KI-15.
+- **Offline detection:** `From<reqwest::Error>`: `is_connect() || is_timeout()` becomes `Error::Offline`. The browser's `navigator.onLine` is only a hint (unreliable in Linux WebViews). Timeouts: connect 10 s (`CONNECT_TIMEOUT`), whole request 30 s (`REQUEST_TIMEOUT`), so a network that silently drops packets is reported as offline after 10 s, not 30 s. See KI-15.
 - **Privacy rules from ADR-020 stay:** URLs are stripped from network errors; Gmail error bodies are logged, not returned.
 - **Added later:** kind `wrong_account` (`Error::WrongAccount { expected, got }`), see ADR-034.
 

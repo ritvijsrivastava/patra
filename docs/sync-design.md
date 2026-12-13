@@ -115,7 +115,7 @@ A `400` from Gmail becomes `Error::BadRequest` (logged with Gmail's message). It
 - 401 once: refresh the access token and retry. 401 twice: `NeedsLogin`.
 - 404: `Error::NotFound` (the caller decides).
 - Any other error: logged with Gmail's message, returned as `Other` with a hint to check the Gmail API is enabled.
-- Client timeout: 30 s per request.
+- Client timeouts: 10 s to connect (`CONNECT_TIMEOUT`), 30 s for a whole request (`REQUEST_TIMEOUT`). A failed connect or a timeout becomes `Error::Offline`.
 
 ## 6. Invariants
 

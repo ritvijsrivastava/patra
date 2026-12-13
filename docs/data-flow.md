@@ -259,7 +259,7 @@ Internal control flow also uses errors: `NotFound` from `history` triggers `repa
 | App start, account tabs, folder counts, message list | Work (SQLite and keystore only). |
 | Inbox total | Shown from `sync_state` with "as of <date>" while the banner is up. |
 | `gmail_refresh` (automatic at start, "Try again") | Rejects with `offline`; banner stays. |
-| Sync | Each account's report has `error.kind = "offline"`; banner shown; no red error. |
+| Sync | Each account's report has `error.kind = "offline"`; banner shown; no red error. A network that drops packets is detected after the 10 s connect timeout. |
 | Add account | Rejects with `offline` (the token exchange needs Google). |
 | Sign out | Works locally; the Google revoke fails silently. |
 

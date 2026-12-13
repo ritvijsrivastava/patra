@@ -168,7 +168,8 @@ Constraints worth knowing:
 | `account_view(db, account)` | Local view: `needs_login` flag, last-known totals, keystore check, folder infos. |
 | `folder_infos(db, id)` | Per default folder: state and stored count, in one `db.run`. |
 | `mark_needs_login`, `record_inbox_total`, `require_account` | Small helpers. |
-| `http()`, `blocking(f)`, `open_browser(url)`, `config_dir(app)` | As before. |
+| `http()`, `client(connect_timeout)` | `reqwest::Client` with a 10 s connect timeout and a 30 s request timeout (`CONNECT_TIMEOUT`, `REQUEST_TIMEOUT`). `client` takes the connect timeout so a test can use a short one. |
+| `blocking(f)`, `open_browser(url)`, `config_dir(app)` | As before. |
 
 ## 14. Concurrency map
 
