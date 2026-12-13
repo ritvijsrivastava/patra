@@ -165,7 +165,7 @@ flowchart LR
 |---|---|---|
 | Shell | Tauri 2 | Rust backend, small footprint, Linux and Android targets (ADR-001) |
 | UI | SvelteKit + Svelte 5 (runes), `adapter-static`, SSR off | Tauri has no Node server (ADR-001) |
-| Storage | SQLite via `rusqlite` 0.40 (`bundled`), WAL | Local-first, FTS5 available later (ADR-003) |
+| Storage | SQLite via `rusqlite` 0.43 (`bundled`), WAL | Local-first, FTS5 available later (ADR-003) |
 | Migrations | `rusqlite_migration` | Version in `PRAGMA user_version` (ADR-004) |
 | HTTP | `reqwest` 0.13, rustls | Async, no OpenSSL (ADR-015) |
 | Async | `tokio` (net, io-util, time, rt, sync) | Same runtime Tauri uses; `sync` for per-account locks |

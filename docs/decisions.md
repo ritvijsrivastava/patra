@@ -11,7 +11,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-001 | Tauri + SvelteKit SPA | Accepted |
 | ADR-002 | Local-first; UI reads only SQLite | Accepted (UI read side not built) |
 | ADR-003 | `rusqlite` with `spawn_blocking`, not `sqlx` | Accepted |
-| ADR-004 | `rusqlite_migration`, `rusqlite` pinned to 0.40 | Accepted |
+| ADR-004 | `rusqlite_migration`, `rusqlite` pinned to 0.40 | Superseded by ADR-041 (pin only) |
 | ADR-005 | No foreign keys | Accepted |
 | ADR-006 | Integrity by single delete paths and orphan sweep | Accepted |
 | ADR-007 | `sync_state` as per-account key/value | Accepted |
@@ -48,6 +48,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-038 | Scope `gmail.modify`; a token without it is `needs_scope` | Accepted (Phase 5 step 1) |
 | ADR-039 | Outbox: local-first label changes in `pending_actions` | Accepted (Phase 5 step 3) |
 | ADR-040 | Actions: label table, how the outbox sends, failure rules | Accepted (Phase 5 step 4) |
+| ADR-041 | `rusqlite` pinned to 0.43 (bundled SQLite security fix) | Accepted |
 
 ---
 
@@ -334,3 +335,9 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
   8. `Membership::HasLabelButNone`: Inbox, Sent and Drafts leave out messages that carry `SPAM` or `TRASH`, as Gmail's own listing does. Without it a message trashed from Sent stayed in the Sent list.
 - **Rejected:** one `modify` for every trash (the plan names `messages.trash`); batching trash and spam now (unverified).
 - **Where:** `gmail/action.rs`, `gmail/outbox.rs`, `mail.rs` (`act_on_message`, `message_act`), `gmail/folder.rs`, `db.rs` (`Membership`).
+
+## ADR-041: `rusqlite` pinned to 0.43
+- **Context:** `cargo audit` reported RUSTSEC-2026-0459 (`libsqlite3-sys` 0.38, bundled C SQLite CVE-2026-119375), fixed from `libsqlite3-sys` 0.39. `rusqlite` 0.40 uses 0.38.
+- **Decision:** Pin `rusqlite` 0.43 (`libsqlite3-sys` 0.40) and `rusqlite_migration` 2.9. This supersedes the pin in ADR-004; the rest of ADR-004 still holds.
+- **Constraint:** `rusqlite_migration` 2.9 needs `rusqlite` 0.43, so 0.44 cannot be used (two `libsqlite3-sys` copies are not allowed, `links = "sqlite3"`).
+- **Where:** `src-tauri/Cargo.toml`.

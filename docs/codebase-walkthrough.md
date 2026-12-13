@@ -917,7 +917,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]    # <- rlib: desktop binary. cdyli
 [dependencies]
 tauri = { version = "2", features = [] }                       # app framework
 serde = { version = "1", features = ["derive"] }               # (de)serialize structs
-rusqlite = { version = "0.40.0", features = ["bundled"] }      # SQLite compiled in
+rusqlite = { version = "0.43.0", features = ["bundled"] }      # SQLite compiled in
 rusqlite_migration = "2.6.0"                                   # schema versions
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form", "query"] }   # HTTP
 tokio = { version = "1.54.1", features = ["net", "io-util", "time", "rt"] }   # TCP, timers, spawn_blocking

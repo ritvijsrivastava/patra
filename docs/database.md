@@ -1,6 +1,6 @@
 # Database design
 
-Engine: SQLite through `rusqlite` 0.40 (`bundled`). File: `~/.local/share/dev.patra.app/patra.db` (plus `-wal` and `-shm`). All SQL is in `src-tauri/src/db.rs`.
+Engine: SQLite through `rusqlite` 0.43 (`bundled`). File: `~/.local/share/dev.patra.app/patra.db` (plus `-wal` and `-shm`). All SQL is in `src-tauri/src/db.rs`.
 
 Why these choices: [decisions.md](decisions.md) ADR-002 to ADR-007.
 

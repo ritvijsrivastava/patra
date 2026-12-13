@@ -13,7 +13,7 @@ Status: Phase 0 and Phase 1 (Linux only) done. Phase 2 is implemented and tested
 - Sync window is configurable per account. Default: about 6 months on Android, "all" on desktop. Headers are always synced. Bodies sync only inside the window.
 
 ### Database access
-- DECIDED: `rusqlite` (sync API) with `rusqlite_migration`. `rusqlite` is pinned to 0.40 because `rusqlite_migration` 2.6 does not support 0.41 yet. The bundled SQLite turns foreign keys ON by default, so the connection setup turns them OFF explicitly (tested). Phase 0 already proved bundled SQLite with FTS5 on `rusqlite`. Run DB work inside `tokio::task::spawn_blocking`.
+- DECIDED: `rusqlite` (sync API) with `rusqlite_migration`. `rusqlite` is pinned to 0.43 because `rusqlite_migration` 2.9 does not support 0.44 yet (ADR-041; 0.40 was pinned before, ADR-004). The bundled SQLite turns foreign keys ON by default, so the connection setup turns them OFF explicitly (tested). Phase 0 already proved bundled SQLite with FTS5 on `rusqlite`. Run DB work inside `tokio::task::spawn_blocking`.
 - `rusqlite_migration` handles migrations. It tracks the version in `PRAGMA user_version` and runs an ordered list of SQL strings. No migration files, no async runtime requirement.
 - Not using `sqlx`. Its main gains (async, compile-time checked queries) cost a build-time DB or offline query cache, and FTS5 support in its bundled SQLite is UNVERIFIED. Revisit only if the data layer outgrows hand-written queries.
 - All SQL lives in one `db` module. No SQL in sync or UI command code.
@@ -203,6 +203,8 @@ Header fetching:
 4. DONE (tested by the user in the built app). Search: FTS5 trigram index over header text and opened bodies, search box, three orders, excerpts. See docs/plans/phase-4-search.md and ADR-036. Originally: bodies in window, FTS5 index, search box. (2 days)
 
 5. DONE (tested by the user in the built app, against real Gmail). Actions: archive and move to Inbox, move to Trash and restore, star and unstar, mark read and unread (also on open), mark as spam and not spam, and a Starred section at the top of the list. Needs `gmail.modify`. Works offline: actions apply locally and go through an outbox (`pending_actions`, schema V5) that sends them when online, in batches (`messages.batchModify`) when 10 or more share a change. Not included: permanent delete, multi-select. See docs/plans/phase-5-actions.md. (about 29 hours, 4 days)
+
+6. PLANNED (plan only, no code). Multi-select actions (same actions as for one message, per folder; no keyboard shortcuts yet), a 5-second undo for every action (changes are held back from Gmail for 5 seconds), and attachments: save, Save all, `cid:` inline images. See docs/plans/phase-6-multiselect-attachments.md. (about 44 hours, 5 to 6 days)
 
 Estimates assume one developer working full days.
 
