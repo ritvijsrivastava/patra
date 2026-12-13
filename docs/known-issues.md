@@ -16,7 +16,7 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-19 | Low | Links in plain-text mail are not clickable (planned for after Phase 3) |
 
 ## KI-10
-**Android and non-Linux sign-in not implemented.** `secrets::init` returns an error off Linux; `open_browser` does nothing off Linux; Android OAuth approach is open (ADR-027).
+**Android and non-Linux sign-in not implemented.** `secrets::init` returns an error off Linux; `open_browser` does nothing off Linux, and `open_link` (links in messages) returns an error off Linux; Android OAuth approach is open (ADR-027).
 
 ## KI-11
 **Plan says "many readers"; code has one connection.** `PLAN.md` says "one writer, many readers". `Db` is one `Mutex<Connection>`. Reads (message lists) and writes (sync) share it. Syncing several accounts in parallel serializes their writes, and a list query waits for the current batch transaction (short). Revisit with a read-only second connection if the UI stutters during a big sync.

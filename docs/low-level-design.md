@@ -203,6 +203,14 @@ Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`,
 | Decoding | base64url, padded or not (`URL_SAFE_NO_PAD_INDIFFERENT`) |
 | Plan deviation | None in behaviour. Added: the `truncated` handling of un-inlined text parts (the plan listed such parts as attachments) |
 
+## 13e. `links.rs`
+
+| Item | Detail |
+|---|---|
+| `validate(link) -> Url` | Trims, parses with `url`, accepts `http`/`https` with a host and `mailto`; refuses everything else and links over 4096 bytes (`Error::BadRequest`) |
+| `open_external(url)` | `xdg-open` on Linux, spawned and not awaited; elsewhere an error. `gmail::open_browser` (sign-in page) calls it and ignores the result |
+| `open_link` (command) | `validate` then `open_external` with the normalized URL (never starts with `-`) |
+
 ## 13d. `gmail/mod.rs`: reading a message
 
 | Item | Detail |

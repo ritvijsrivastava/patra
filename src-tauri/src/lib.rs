@@ -1,5 +1,6 @@
 mod db;
 mod gmail;
+mod links;
 mod mail;
 mod sanitize;
 mod sanitize_css;
@@ -39,7 +40,8 @@ pub fn run() {
             gmail::gmail_sync,
             gmail::gmail_logout,
             mail::messages_list,
-            mail::message_get
+            mail::message_get,
+            links::open_link
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

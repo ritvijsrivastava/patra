@@ -237,11 +237,9 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| Error::Other(format!("background task failed: {e}")))?
 }
 
+/// Opens the sign-in page. Failure is not an error: the UI also shows the link to copy.
 fn open_browser(url: &str) {
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(not(target_os = "linux"))]
-    let _ = url; // the UI also shows the link
+    let _ = crate::links::open_external(url);
 }
 
 fn config_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Error> {

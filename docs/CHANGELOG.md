@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Phase 3 step 5a: added src-tauri/src/links.rs and the open_link command (http, https, mailto only; Linux). gmail::open_browser now uses it. 191 tests.
 - 2026-12-13: Phase 3 plan status updated: backend steps 1 to 4 done, frontend paused on two open questions (link clicks in the sandboxed iframe, TS/Svelte formatter).
 - 2026-12-13: Phase 3 step 4: Api::fetch_full, gmail::download_body, mail::open_message and the message_get command (stored bodies open offline; sanitizing and storing happen on first open). 186 tests.
 - 2026-12-13: Phase 3 step 3: schema V3 (message_bodies, attachments), DB functions save_body/get_body/get_message_header, delete and sweep paths cover the new tables, list rows carry has_body. 170 tests. Plan clarification: message_bodies also has a truncated column (the plan asked for a flag, section 4).
