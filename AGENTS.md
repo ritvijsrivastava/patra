@@ -50,5 +50,7 @@ Rules for the docs:
 | Run app | `npm run tauri dev` |
 | Rust tests | `cd src-tauri && cargo test` |
 | Frontend check | `npm run check` |
+| Rust format and lint | `cd src-tauri && cargo fmt && cargo clippy --all-targets` (no warnings) |
+| Frontend format | `npm run format` (Prettier, print width 100); `npm run format:check` to verify |
 
 Tests must never hit Google (test builds use unresolvable base URLs; use `gmail/test_support.rs`).

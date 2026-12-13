@@ -1,0 +1,9 @@
+build
+.svelte-kit
+node_modules
+src-tauri
+docs
+package-lock.json
+static
+*.md
+.vscode

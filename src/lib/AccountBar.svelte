@@ -56,8 +56,10 @@
               confirming = null;
               void app.removeAccount(account.id);
             }}
-            disabled={app.busy !== ""}>Yes, sign out</button
+            disabled={app.busy !== ""}
           >
+            Yes, sign out
+          </button>
           <button onclick={() => (confirming = null)}>Cancel</button>
         {:else}
           <button onclick={() => (confirming = account.id)} disabled={app.busy !== ""}>

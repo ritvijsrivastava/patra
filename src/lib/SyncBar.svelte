@@ -30,7 +30,9 @@
 
   <p class="small">
     {#if app.summary.unsynced > 0}
-      {app.summary.unsynced === app.inScope.length ? "Not synced yet." : "Some accounts are not synced yet."}
+      {app.summary.unsynced === app.inScope.length
+        ? "Not synced yet."
+        : "Some accounts are not synced yet."}
     {/if}
     Stored on this device: {app.summary.stored.toLocaleString()}
     {#if app.summary.total !== null}

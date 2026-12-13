@@ -216,7 +216,8 @@ class App {
 
   /** Syncs the selected folder: all accounts at once in the unified view, else one account. */
   async sync() {
-    const targets = this.scope === "all" ? this.inScope.filter((a) => a.auth !== "needs_login") : this.inScope;
+    const targets =
+      this.scope === "all" ? this.inScope.filter((a) => a.auth !== "needs_login") : this.inScope;
     if (targets.length === 0) {
       this.error = { kind: "other", message: "No account can sync. Sign in first." };
       return;

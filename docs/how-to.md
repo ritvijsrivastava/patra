@@ -78,6 +78,8 @@ Forgot step 2: JS gets "command not found". Two commands with the same function 
 | Run the app | `npm run tauri dev` |
 | Rust tests | `cd src-tauri && cargo test` |
 | Frontend check | `npm run check` (type-check) and `npm run build` (production build) |
+| Format | `cd src-tauri && cargo fmt`; `npm run format` (Prettier, config in `.prettierrc`, ignores in `.prettierignore`: Markdown, docs, Rust, build output) |
+| Lint Rust | `cd src-tauri && cargo clippy --all-targets` (keep at zero warnings) |
 | Start over | delete `~/.local/share/dev.patra.app/patra.db` (recreated on start) |
 | Force a repair | delete the account's `history_id` row from `sync_state` |
 | Clear a stuck "sign in needed" flag | delete the account's `needs_login` row from `sync_state` (a fresh sign-in also clears it) |

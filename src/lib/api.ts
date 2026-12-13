@@ -72,7 +72,8 @@ export const listMessages = (
 ) => invoke<MessagePage>("messages_list", { accountId, folder, cursor, limit });
 
 // Need the network. They reject with `{ kind: "offline" }` when Google cannot be reached.
-export const refreshAccount = (accountId: number) => invoke<Account>("gmail_refresh", { accountId });
+export const refreshAccount = (accountId: number) =>
+  invoke<Account>("gmail_refresh", { accountId });
 // With `accountId` the sign-in renews that account: Google preselects it, and a different
 // account is rejected with `{ kind: "wrong_account" }`. Without it any account is accepted.
 export const login = (accountId?: number) => invoke<Account>("gmail_login", { accountId });
