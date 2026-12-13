@@ -7,28 +7,12 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | ID | Severity | Title |
 |---|---|---|
 | KI-10 | Low | Android and non-Linux sign-in not implemented |
-| KI-11 | Low | Plan says "many readers"; code has one connection |
-| KI-15 | Low | A very slow network can be reported as offline |
-| KI-16 | Low | Page-token rejection is detected by "HTTP 400 on a request with a token" (UNVERIFIED) |
-| KI-17 | Low | One early "Sign in again" right after revoking ended with a token Google rejected (not reproduced) |
 | KI-18 | Low | `<style>` blocks in HTML mail are dropped, so some newsletters look plain (planned for after Phase 3) |
 | KI-19 | Low | Links in plain-text mail are not clickable (planned for after Phase 3) |
 | KI-21 | Low | `cid:` inline images in mail are not shown (the sanitizer drops them) |
 
 ## KI-10
 **Android and non-Linux sign-in not implemented.** `secrets::init` returns an error off Linux; `open_browser` does nothing off Linux, and `open_link` (links in messages) returns an error off Linux; Android OAuth approach is open (ADR-027).
-
-## KI-11
-**Plan says "many readers"; code has one connection.** `PLAN.md` says "one writer, many readers". `Db` is one `Mutex<Connection>`. Reads (message lists) and writes (sync) share it. Syncing several accounts in parallel serializes their writes, and a list query waits for the current batch transaction (short). Revisit with a read-only second connection if the UI stutters during a big sync.
-
-## KI-15
-**A very slow network can be reported as offline.** `Error::Offline` comes from `reqwest::Error::is_connect() || is_timeout()`. The connect timeout is 10 s and the whole-request timeout is 30 s (`CONNECT_TIMEOUT`, `REQUEST_TIMEOUT` in `gmail/mod.rs`). A connection slower than that is reported as "not connected to the internet" even though some network exists. `navigator.onLine` is only a hint. (The earlier part of this issue, up to 30 s before an unreachable network was detected, is fixed: a connect that never completes now fails as `Offline` after 10 s. UNVERIFIED whether reqwest's connect timeout also covers DNS lookup; a failing lookup normally fails fast anyway.) Possible later refinement: tell a slow network apart from no network in the message.
-
-## KI-16
-**Page-token rejection is detected by "HTTP 400 on a request with a token" (UNVERIFIED).** Gmail's exact status for a stale `pageToken` has not been observed. If it is not 400, the recovery (`Error::InvalidPageToken`, restart from page one) will not trigger and the old symptom (every sync of that folder fails) remains. Workaround: delete `folder:<ID>:page_token` from `sync_state`.
-
-## KI-17
-**One early "Sign in again" right after revoking ended with a token Google rejected (not reproduced).** During the first manual test of KI-14 the keystore entry was rewritten (08:52:27 UTC) but there was no "signed in account" log line, and Google then answered `invalid_grant: Token has been expired or revoked.` for the stored token. Checked and ruled out: keystore reads and overwrites (also across processes), the DB flag logic, network. A second attempt a few minutes later worked, and so did every later attempt. Suspected: Google's revoke had not fully taken effect when the new consent was granted (UNVERIFIED). Logging added (`1531788`) so a repeat leaves a trace. If it happens again: look in `patra.log` for `sign-in failed`, `new sign-in saved`, and Google's `invalid_grant` reason.
 
 ## KI-18
 **`<style>` blocks in HTML mail are dropped.** Only `style=` attributes are kept, filtered by an allow-list (plan section 5a). Mail that relies on `<style>` looks plainer. Not built yet: Phase 3 is not started. Planned follow-up: parse the blocks and inline the safe rules into elements. Decided to do this after Phase 3.
@@ -58,3 +42,19 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-12 | `csp` was null | Strict CSP in `tauri.conf.json` (ADR-035), guarded by `src/lib/csp.test.ts`. Only applies to the built app, not `tauri dev` (see security.md). Verified in Chromium and, by the user, in the built app |
 | KI-04 | Page title was the template text | `src/app.html` title is `Patra`; window title in `tauri.conf.json` is `Patra` (`productName` and `identifier` unchanged so data paths stay) |
 | KI-09 | `gmail_status` needed the network | Replaced by `accounts_list` (local) and `gmail_refresh` (network) |
+
+## Dropped for now
+
+Not fixed and not tracked as open (decision: 2026-12-13). Reintroduce an entry in the table above if one starts to matter. The text is kept so nothing is lost; other docs still mention these IDs.
+
+### KI-11
+**Plan says "many readers"; code has one connection.** `PLAN.md` says "one writer, many readers". `Db` is one `Mutex<Connection>`. Reads (message lists) and writes (sync) share it. Syncing several accounts in parallel serializes their writes, and a list query waits for the current batch transaction (short). Revisit with a read-only second connection if the UI stutters during a big sync.
+
+### KI-15
+**A very slow network can be reported as offline.** `Error::Offline` comes from `reqwest::Error::is_connect() || is_timeout()`. The connect timeout is 10 s and the whole-request timeout is 30 s (`CONNECT_TIMEOUT`, `REQUEST_TIMEOUT` in `gmail/mod.rs`). A connection slower than that is reported as "not connected to the internet" even though some network exists. `navigator.onLine` is only a hint. (The earlier part of this issue, up to 30 s before an unreachable network was detected, is fixed: a connect that never completes now fails as `Offline` after 10 s. UNVERIFIED whether reqwest's connect timeout also covers DNS lookup; a failing lookup normally fails fast anyway.) Possible later refinement: tell a slow network apart from no network in the message.
+
+### KI-16
+**Page-token rejection is detected by "HTTP 400 on a request with a token" (UNVERIFIED).** Gmail's exact status for a stale `pageToken` has not been observed. If it is not 400, the recovery (`Error::InvalidPageToken`, restart from page one) will not trigger and the old symptom (every sync of that folder fails) remains. Workaround: delete `folder:<ID>:page_token` from `sync_state`.
+
+### KI-17
+**One early "Sign in again" right after revoking ended with a token Google rejected (not reproduced).** During the first manual test of KI-14 the keystore entry was rewritten (08:52:27 UTC) but there was no "signed in account" log line, and Google then answered `invalid_grant: Token has been expired or revoked.` for the stored token. Checked and ruled out: keystore reads and overwrites (also across processes), the DB flag logic, network. A second attempt a few minutes later worked, and so did every later attempt. Suspected: Google's revoke had not fully taken effect when the new consent was granted (UNVERIFIED). Logging added (`1531788`) so a repeat leaves a trace. If it happens again: look in `patra.log` for `sign-in failed`, `new sign-in saved`, and Google's `invalid_grant` reason.

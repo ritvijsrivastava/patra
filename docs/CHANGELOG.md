@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Dropped KI-11, KI-15, KI-16, KI-17 from the open list (kept under 'Dropped for now' in known-issues.md). KI-18 and KI-19 raised to P0.
 - 2026-12-13: Phase 3 tested by the user in the built app; closed KI-20. Marking messages read is deferred to the actions phase.
 - 2026-12-13: Removed the "Saved" pill from the message list (requested). has_body is still returned by messages_list but not shown.
 - 2026-12-13: Phase 3 step 7: docs swept (architecture, README, PLAN, walkthrough pointer, known issues KI-20 and KI-21, plan marked implemented). Phase 3 complete pending a manual test of the built app.
