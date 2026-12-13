@@ -25,7 +25,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-015 | Hand-rolled OAuth (PKCE, loopback) | Accepted |
 | ADR-016 | Bring-your-own Google credentials | Accepted |
 | ADR-017 | Refresh token in OS keystore, keyed `gmail:<account_id>` | Accepted |
-| ADR-018 | Scope `gmail.readonly` | Accepted |
+| ADR-018 | Scope `gmail.readonly` | Superseded by ADR-038 |
 | ADR-019 | No `Provider` trait yet | Accepted |
 | ADR-020 | Errors reach the UI as plain strings | Superseded by ADR-029 |
 | ADR-021 | Progress via closure; sync code is Tauri-free | Accepted |
@@ -45,6 +45,9 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-035 | Rendering mail: sanitize on write, sandboxed iframe with one pinned script, strict app CSP | Accepted |
 | ADR-036 | Search: a trigram full-text index, terms under 3 characters ignored | Accepted |
 | ADR-037 | Search: the whole typed text first, then some of the words; excerpts that show the words together | Accepted |
+| ADR-038 | Scope `gmail.modify`; a token without it is `needs_scope` | Accepted (Phase 5 step 1) |
+| ADR-039 | Outbox: local-first label changes in `pending_actions` | Accepted (Phase 5 step 3) |
+| ADR-040 | Actions: label table, how the outbox sends, failure rules | Accepted (Phase 5 step 4) |
 
 ---
 
@@ -154,6 +157,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 - **Gap:** Only Linux (Secret Service) is implemented.
 
 ## ADR-018: Scope `gmail.readonly`
+- **Status:** Superseded by ADR-038.
 - **Decision:** Request only read access. Adding `gmail.modify` and `gmail.send` later needs re-consent.
 
 ## ADR-019: No `Provider` trait yet
@@ -295,3 +299,38 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 - **Consequences:** an OR-style query returns more rows, so multi-word searches cost more (measured 350 ms worst case, four common words over 20,000 messages, debug build). The 500 cap counts partial matches. KI-23 and KI-22 are unchanged.
 - **Where:** `search_query.rs` (`MatchPlan`, `build_plan`), `db.rs` (`search_messages`, `SearchCursor`), `mail.rs`, `excerpt.rs`, `src/lib/{MessageList.svelte,searchStatus.ts}`.
 
+## ADR-038: Scope `gmail.modify`; a token without it is `needs_scope`
+- **Context:** Phase 5 (mail actions, `docs/plans/phase-5-actions.md`) changes labels, trashes and untrashes. `gmail.readonly` cannot do that. Supersedes ADR-018.
+- **Decision:**
+  1. `SCOPE` in `gmail/oauth.rs` is `https://www.googleapis.com/auth/gmail.modify`. It is a superset, so reading still works. It cannot send mail or delete it permanently.
+  2. Accounts signed in before this change hold a read-only token. Gmail answers their first change with 403. `Api::get` (and the write calls added in step 2) map a 403 whose body names `insufficientPermissions` or `ACCESS_TOKEN_SCOPE_INSUFFICIENT` to `Error::NeedsScope` (kind `needs_scope`, message "Patra needs permission to change mail. Sign in again."). It is not retried.
+  3. The existing "Sign in again" flow (ADR-034) renews the token and asks for the new scope (`prompt=consent` is already set). No new sign-in screen.
+- **Why:** The scope is the least that allows labels and trash. `gmail.send` comes with compose.
+- **Rejected:** keeping `gmail.readonly` and asking for `gmail.modify` only when the first action is tried (a second consent flow and a state that the account is half-permitted); `https://mail.google.com/` (full access, includes permanent delete).
+- **UNVERIFIED:** the exact 403 body for a missing scope (both known spellings are matched); that an unverified app may request `gmail.modify` for the account in use (the README now says to add it on the consent screen).
+- **Where:** `gmail/oauth.rs` (`SCOPE`), `gmail/api.rs` (`is_insufficient_scope`, `get`), `gmail/mod.rs` (`Error::NeedsScope`), `src/lib/api.ts` (`AppError`).
+
+## ADR-039: Outbox: local-first label changes in `pending_actions`
+- **Context:** Phase 5 actions (archive, trash, star, read, spam) must work offline, and the UI reads only SQLite (`docs/plans/phase-5-actions.md`, sections 3 and 4). This reverses the first draft ("Gmail first, then store").
+- **Decision:**
+  1. `db::enqueue_action` changes the message locally and merges the change into one `pending_actions` row per message, in one transaction (schema V5). A sender (step 4) sends the rows to Gmail later.
+  2. A change that undoes the waiting one cancels it (star, unstar: nothing to send). The row's `seq` is bumped on every merge; a send deletes the row only if `seq` is unchanged.
+  3. `upsert_messages` applies a waiting change on top of what Gmail reports, so a sync cannot undo it.
+  4. **Added column `sending` (not in the plan's table).** Without it, a cancel could delete a row whose change is already on its way to Gmail: archive, picked for sending, move to Inbox cancels the row, the send succeeds, and Gmail has the message archived while Patra shows it in the Inbox. With `sending = 1` (set by `claim_pending`, cleared by `finish_pending`, `release_pending`, `fail_pending` and at start), a merge records the undo instead of cancelling, and the row is sent again.
+  5. New delete paths join the integrity rules (`docs/database.md` section 4): `finish_pending`, `drop_pending`, and the outbox rows in `delete_account`, `delete_messages`, `sweep_orphans`. `AGENTS.md` lists them (step 8).
+- **Rejected:** deleting a row on cancel even while it is being sent (loses the undo, above); keeping the cancelled row with an empty change (the sender would delete it without telling Gmail about the undo).
+- **Where:** `db.rs` (`SCHEMA_V5`, `LabelChange`, `enqueue_action`, `claim_pending`, `finish_pending`, ...).
+
+## ADR-040: Actions: label table, how the outbox sends, failure rules
+- **Context:** `docs/plans/phase-5-actions.md` sections 1 and 4. ADR-039 stores the changes; this is how they are sent.
+- **Decision:**
+  1. `gmail/action.rs` has one `Action` enum and one pure `Action::labels()`. Trash adds `TRASH` and removes `INBOX` locally, so the message leaves the Inbox at once.
+  2. `outbox::plan_sends` (pure) groups waiting rows by exact change. A group of 10 or more goes in `messages.batchModify` (chunks of 500); smaller groups and lone rows go in single calls. Rows that touch `TRASH` or `SPAM` are **never batched** until a real batch with those labels is checked (UNVERIFIED; `NOT_BATCHED` in `outbox.rs` is the one line to change).
+  3. A single send: a change that adds `TRASH` is `messages.trash` (a removed `INBOX` needs no call of its own), one that removes `TRASH` is `messages.untrash`, and what is left is one `messages.modify`. The labels Gmail reports replace the local ones.
+  4. Failure rules: `Offline`, `NeedsLogin`, `NeedsScope` stop the send and keep every row with no failure counted; 404 drops the row; a failed batch is retried one by one; any other error counts an attempt, and 5 in a row drop the row and fetch the message again. A row that failed is not tried again within the same call. Rate limits use the `Api` pacing and backoff.
+  5. `NeedsLogin` and `NeedsScope` mark the account `needs_login` (ADR-038), so the existing "Sign in again" renews it. The cost: unified sync skips the account until then.
+  6. After a send is confirmed, a message that carries `SPAM` or `TRASH` is deleted locally if that folder was never requested (ADR-033), unless a newer change is waiting for it.
+  7. A send starts after each action, at start, after every sync, from `outbox_send_now`, and from a timer (60 s; 300 s after 5 failed rounds). Two sends of one account never overlap (`Outbox` lock); a trigger that finds a send running is skipped and the timer catches anything it missed.
+  8. `Membership::HasLabelButNone`: Inbox, Sent and Drafts leave out messages that carry `SPAM` or `TRASH`, as Gmail's own listing does. Without it a message trashed from Sent stayed in the Sent list.
+- **Rejected:** one `modify` for every trash (the plan names `messages.trash`); batching trash and spam now (unverified).
+- **Where:** `gmail/action.rs`, `gmail/outbox.rs`, `mail.rs` (`act_on_message`, `message_act`), `gmail/folder.rs`, `db.rs` (`Membership`).

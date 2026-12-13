@@ -14,7 +14,7 @@ use rusqlite::{
 use rusqlite_migration::{M, Migrations};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     error::Error,
     path::Path,
     sync::{Arc, Mutex, PoisonError},
@@ -166,12 +166,31 @@ fn index_existing_bodies(tx: &Transaction) -> rusqlite_migration::HookResult {
     Ok(())
 }
 
+/// Schema version 5: the outbox for mail actions (Phase 5). One row per message with the net
+/// label change that Gmail has not confirmed yet. No foreign keys: rows are removed by
+/// `delete_account`, `delete_messages`, `sweep_orphans`, `finish_pending` and `drop_pending`.
+const SCHEMA_V5: &str = "
+CREATE TABLE pending_actions (
+    account_id INTEGER NOT NULL,
+    remote_id TEXT NOT NULL,              -- the provider's message id
+    add_labels TEXT NOT NULL,             -- JSON array of provider label ids: the net change
+    remove_labels TEXT NOT NULL,
+    seq INTEGER NOT NULL,                 -- bumped on every merge
+    created_at INTEGER NOT NULL,          -- seconds since the Unix epoch
+    attempts INTEGER NOT NULL DEFAULT 0,  -- failed sends in a row
+    last_error TEXT,
+    sending INTEGER NOT NULL DEFAULT 0,   -- 1 while a sender has picked the row
+    PRIMARY KEY (account_id, remote_id)
+);
+";
+
 fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
         M::up(SCHEMA_V1),
         M::up(SCHEMA_V2),
         M::up(SCHEMA_V3),
         M::up_with_hook(SCHEMA_V4, index_existing_bodies),
+        M::up(SCHEMA_V5),
     ])
 }
 
@@ -386,20 +405,26 @@ pub struct NewMessage {
 }
 
 /// Which stored messages a folder holds, described by label remote ids.
+#[allow(clippy::enum_variant_names)] // the names read as the rule: has this label, has none of these
 pub enum Membership<'a> {
     /// Carries this label.
     HasLabel(&'a str),
     /// Carries none of these labels.
     HasNoneOf(&'a [&'a str]),
+    /// Carries the first label and none of the others (a mailbox folder without the messages
+    /// that were trashed or marked as spam, which Gmail's own listing leaves out).
+    HasLabelButNone(&'a str, &'a [&'a str]),
 }
 
 impl Membership<'_> {
     /// Whether a message with these labels is in the folder.
     pub fn matches(&self, labels: &[String]) -> bool {
+        let has = |label: &str| labels.iter().any(|l| l == label);
         match self {
-            Membership::HasLabel(label) => labels.iter().any(|l| l == label),
-            Membership::HasNoneOf(excluded) => {
-                !labels.iter().any(|l| excluded.contains(&l.as_str()))
+            Membership::HasLabel(label) => has(label),
+            Membership::HasNoneOf(excluded) => !excluded.iter().any(|l| has(l)),
+            Membership::HasLabelButNone(label, excluded) => {
+                has(label) && !excluded.iter().any(|l| has(l))
             }
         }
     }
@@ -409,28 +434,34 @@ impl Membership<'_> {
     /// remote ids such as `INBOX` are the same strings in every Gmail account.
     /// Placeholders are numbered from `?1`; the caller continues after `params.len()`.
     fn filter(&self, account: Option<i64>) -> (String, Vec<Value>) {
-        let (negate, labels) = match self {
-            Membership::HasLabel(label) => ("", vec![*label]),
-            Membership::HasNoneOf(labels) => ("NOT ", labels.to_vec()),
+        let (required, excluded): (Vec<&str>, Vec<&str>) = match self {
+            Membership::HasLabel(label) => (vec![*label], vec![]),
+            Membership::HasNoneOf(labels) => (vec![], labels.to_vec()),
+            Membership::HasLabelButNone(label, labels) => (vec![*label], labels.to_vec()),
         };
         let mut params: Vec<Value> = Vec::new();
-        let mut sql = String::new();
+        let mut conditions: Vec<String> = Vec::new();
         if let Some(id) = account {
             params.push(Value::Integer(id));
-            sql.push_str("m.account_id = ?1 AND ");
+            conditions.push("m.account_id = ?1".to_string());
         }
-        let first = params.len() + 1;
-        let marks: Vec<String> = (first..first + labels.len())
-            .map(|i| format!("?{i}"))
-            .collect();
-        sql.push_str(&format!(
-            "{negate}EXISTS (
+        for (negate, labels) in [("", required), ("NOT ", excluded)] {
+            if labels.is_empty() {
+                continue;
+            }
+            let first = params.len() + 1;
+            let marks: Vec<String> = (first..first + labels.len())
+                .map(|i| format!("?{i}"))
+                .collect();
+            conditions.push(format!(
+                "{negate}EXISTS (
                 SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id
                 WHERE ml.message_id = m.id AND l.remote_id IN ({}))",
-            marks.join(", ")
-        ));
-        params.extend(labels.into_iter().map(|l| Value::Text(l.to_string())));
-        (sql, params)
+                marks.join(", ")
+            ));
+            params.extend(labels.into_iter().map(|l| Value::Text(l.to_string())));
+        }
+        (conditions.join(" AND "), params)
     }
 }
 
@@ -492,7 +523,7 @@ pub fn delete_account(conn: &mut Connection, account_id: i64) -> rusqlite::Resul
         "DELETE FROM message_search WHERE rowid IN (SELECT id FROM messages WHERE account_id = ?1)",
         [account_id],
     )?;
-    for table in ["messages", "labels", "sync_state"] {
+    for table in ["messages", "labels", "sync_state", "pending_actions"] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE account_id = ?1"),
             [account_id],
@@ -555,7 +586,8 @@ fn delete_labels(tx: &Transaction, account_id: i64, remote_ids: &[String]) -> ru
 
 // ---- messages -------------------------------------------------------------------------------
 
-/// Inserts or updates messages and replaces their label links, in one transaction.
+/// Inserts or updates messages and replaces their label links, in one transaction. A message
+/// with a waiting change (`pending_actions`) keeps that change on top of the labels given.
 pub fn upsert_messages(
     conn: &mut Connection,
     account_id: i64,
@@ -569,6 +601,13 @@ pub fn upsert_messages(
             .collect::<Result<_, _>>()?
     };
     for m in messages {
+        // A change that Gmail has not confirmed yet is applied on top of what Gmail sent, so a
+        // sync cannot undo it.
+        let (label_remote_ids, is_read, is_starred) =
+            match pending_change(&tx, account_id, &m.remote_id)? {
+                Some(change) => change.applied_to(&m.label_ids, m.is_read, m.is_starred),
+                None => (m.label_ids.clone(), m.is_read, m.is_starred),
+            };
         let message_id: i64 = tx.query_row(
             "INSERT INTO messages (account_id, remote_id, thread_id, subject, from_name, from_addr,
                                    to_addrs, cc_addrs, bcc_addrs, date, snippet, is_read, is_starred)
@@ -582,7 +621,7 @@ pub fn upsert_messages(
              RETURNING id",
             params![
                 account_id, m.remote_id, m.thread_id, m.subject, m.from_name, m.from_addr,
-                m.to_addrs, m.cc_addrs, m.bcc_addrs, m.date, m.snippet, m.is_read, m.is_starred
+                m.to_addrs, m.cc_addrs, m.bcc_addrs, m.date, m.snippet, is_read, is_starred
             ],
             |r| r.get(0),
         )?;
@@ -591,7 +630,7 @@ pub fn upsert_messages(
             "DELETE FROM message_labels WHERE message_id = ?1",
             [message_id],
         )?;
-        for remote_label in &m.label_ids {
+        for remote_label in &label_remote_ids {
             match label_ids.get(remote_label) {
                 Some(label_id) => {
                     tx.execute(
@@ -610,8 +649,8 @@ pub fn upsert_messages(
     tx.commit()
 }
 
-/// Removes messages with their label links, body, attachments and search index row, in one
-/// transaction. Unknown ids are ignored.
+/// Removes messages with their label links, body, attachments, search index row and waiting
+/// changes (`pending_actions`), in one transaction. Unknown ids are ignored.
 pub fn delete_messages(
     conn: &mut Connection,
     account_id: i64,
@@ -637,11 +676,452 @@ pub fn delete_messages(
             params![account_id, remote_id],
         )?;
         tx.execute(
+            "DELETE FROM pending_actions WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id, remote_id],
+        )?;
+        tx.execute(
             "DELETE FROM messages WHERE account_id = ?1 AND remote_id = ?2",
             params![account_id, remote_id],
         )?;
     }
     tx.commit()
+}
+
+// ---- pending actions (the outbox) -----------------------------------------------------------
+
+/// A net change to a message's labels, by provider label id. Both lists are sorted and hold no
+/// duplicates, and no label is in both.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LabelChange {
+    pub add: Vec<String>,
+    pub remove: Vec<String>,
+}
+
+impl LabelChange {
+    pub fn is_empty(&self) -> bool {
+        self.add.is_empty() && self.remove.is_empty()
+    }
+
+    /// This change followed by one more (`add` and `remove` are the new action's labels).
+    ///
+    /// With `cancel`, undoing a label this change had set removes it from the change: it was
+    /// absent (or present) before the first action, so nothing is left to send. Star then unstar
+    /// leaves an empty change. Without `cancel` (the change is being sent right now, so Gmail
+    /// will have it) the undo is recorded instead, and the next send reverses it.
+    pub fn then(&self, add: &[&str], remove: &[&str], cancel: bool) -> LabelChange {
+        let mut adds: BTreeSet<String> = self.add.iter().cloned().collect();
+        let mut removes: BTreeSet<String> = self.remove.iter().cloned().collect();
+        for label in add {
+            let undone = removes.remove(*label);
+            if !(undone && cancel) {
+                adds.insert(label.to_string());
+            }
+        }
+        for label in remove {
+            let undone = adds.remove(*label);
+            if !(undone && cancel) {
+                removes.insert(label.to_string());
+            }
+        }
+        LabelChange {
+            add: adds.into_iter().collect(),
+            remove: removes.into_iter().collect(),
+        }
+    }
+
+    /// The labels and flags a message ends up with when this change is applied to `labels`.
+    /// Returns (labels, is_read, is_starred).
+    pub fn applied_to(
+        &self,
+        labels: &[String],
+        is_read: bool,
+        is_starred: bool,
+    ) -> (Vec<String>, bool, bool) {
+        let mut result: Vec<String> = labels
+            .iter()
+            .filter(|l| !self.remove.contains(l))
+            .cloned()
+            .collect();
+        for label in &self.add {
+            if !result.contains(label) {
+                result.push(label.clone());
+            }
+        }
+        let (is_read, is_starred) = self.flags(is_read, is_starred);
+        (result, is_read, is_starred)
+    }
+
+    /// `is_read` and `is_starred` after this change: they follow `UNREAD` and `STARRED`.
+    fn flags(&self, is_read: bool, is_starred: bool) -> (bool, bool) {
+        let touched = |list: &[String], label: &str| list.iter().any(|l| l == label);
+        let is_read = if touched(&self.remove, "UNREAD") {
+            true
+        } else if touched(&self.add, "UNREAD") {
+            false
+        } else {
+            is_read
+        };
+        let is_starred = if touched(&self.add, "STARRED") {
+            true
+        } else if touched(&self.remove, "STARRED") {
+            false
+        } else {
+            is_starred
+        };
+        (is_read, is_starred)
+    }
+}
+
+/// One row of `pending_actions`: a change Gmail has not confirmed yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAction {
+    pub account_id: i64,
+    pub remote_id: String,
+    pub change: LabelChange,
+    /// Bumped on every merge. A send only removes the row if this is unchanged.
+    pub seq: i64,
+    pub created_at: i64,
+    /// Failed sends in a row.
+    pub attempts: i64,
+    pub last_error: Option<String>,
+}
+
+const PENDING_COLUMNS: &str =
+    "account_id, remote_id, add_labels, remove_labels, seq, created_at, attempts, last_error";
+
+fn pending_from_row(r: &rusqlite::Row) -> rusqlite::Result<PendingAction> {
+    let labels = |i: usize| -> rusqlite::Result<Vec<String>> {
+        let json: String = r.get(i)?;
+        serde_json::from_str(&json).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, Box::new(e))
+        })
+    };
+    Ok(PendingAction {
+        account_id: r.get(0)?,
+        remote_id: r.get(1)?,
+        change: LabelChange {
+            add: labels(2)?,
+            remove: labels(3)?,
+        },
+        seq: r.get(4)?,
+        created_at: r.get(5)?,
+        attempts: r.get(6)?,
+        last_error: r.get(7)?,
+    })
+}
+
+fn labels_json(labels: &[String]) -> String {
+    serde_json::to_string(labels).expect("strings always serialize")
+}
+
+/// The waiting change of one message, if any.
+fn pending_change(
+    conn: &Connection,
+    account_id: i64,
+    remote_id: &str,
+) -> rusqlite::Result<Option<LabelChange>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {PENDING_COLUMNS} FROM pending_actions WHERE account_id = ?1 AND remote_id = ?2"),
+            params![account_id, remote_id],
+            pending_from_row,
+        )
+        .optional()?
+        .map(|p| p.change))
+}
+
+/// Adds and removes label links on a message and keeps `is_read` and `is_starred` in step.
+/// Labels this account does not have are skipped (the flags still follow).
+fn apply_labels(
+    tx: &Transaction,
+    account_id: i64,
+    message_id: i64,
+    change: &LabelChange,
+) -> rusqlite::Result<()> {
+    let label_id = |remote_id: &str| -> rusqlite::Result<Option<i64>> {
+        tx.query_row(
+            "SELECT id FROM labels WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id, remote_id],
+            |r| r.get(0),
+        )
+        .optional()
+    };
+    for remote_id in &change.add {
+        if let Some(id) = label_id(remote_id)? {
+            tx.execute(
+                "INSERT OR IGNORE INTO message_labels (message_id, label_id) VALUES (?1, ?2)",
+                [message_id, id],
+            )?;
+        }
+    }
+    for remote_id in &change.remove {
+        if let Some(id) = label_id(remote_id)? {
+            tx.execute(
+                "DELETE FROM message_labels WHERE message_id = ?1 AND label_id = ?2",
+                [message_id, id],
+            )?;
+        }
+    }
+    let (is_read, is_starred): (bool, bool) = tx.query_row(
+        "SELECT is_read, is_starred FROM messages WHERE id = ?1",
+        [message_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (is_read, is_starred) = change.flags(is_read, is_starred);
+    tx.execute(
+        "UPDATE messages SET is_read = ?2, is_starred = ?3 WHERE id = ?1",
+        params![message_id, is_read, is_starred],
+    )?;
+    Ok(())
+}
+
+/// Makes a message carry exactly these labels, as Gmail reported them after a change.
+fn set_message_labels(
+    tx: &Transaction,
+    account_id: i64,
+    message_id: i64,
+    labels: &[String],
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM message_labels WHERE message_id = ?1",
+        [message_id],
+    )?;
+    for remote_id in labels {
+        tx.execute(
+            "INSERT OR IGNORE INTO message_labels (message_id, label_id)
+             SELECT ?1, id FROM labels WHERE account_id = ?2 AND remote_id = ?3",
+            params![message_id, account_id, remote_id],
+        )?;
+    }
+    let has = |label: &str| labels.iter().any(|l| l == label);
+    tx.execute(
+        "UPDATE messages SET is_read = ?2, is_starred = ?3 WHERE id = ?1",
+        params![message_id, !has("UNREAD"), has("STARRED")],
+    )?;
+    Ok(())
+}
+
+/// Applies an action to a message and records it for sending, in one transaction.
+///
+/// The labels change locally at once (`message_labels`, `is_read`, `is_starred`). The change is
+/// merged into the message's `pending_actions` row: a change that undoes the waiting one removes
+/// it (the row is deleted when nothing is left), unless a sender has picked the row (`sending`),
+/// in which case the undo is recorded and sent. Returns the updated list row. Fails with
+/// `QueryReturnedNoRows` when the message does not exist.
+pub fn enqueue_action(
+    conn: &mut Connection,
+    message_id: i64,
+    add: &[&str],
+    remove: &[&str],
+    now: i64,
+) -> rusqlite::Result<MessageRow> {
+    let tx = conn.transaction()?;
+    let (account_id, remote_id): (i64, String) = tx.query_row(
+        "SELECT account_id, remote_id FROM messages WHERE id = ?1",
+        [message_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let action = LabelChange::default().then(add, remove, false);
+    apply_labels(&tx, account_id, message_id, &action)?;
+
+    let waiting: Option<(PendingAction, bool)> = tx
+        .query_row(
+            &format!("SELECT {PENDING_COLUMNS}, sending FROM pending_actions WHERE account_id = ?1 AND remote_id = ?2"),
+            params![account_id, remote_id],
+            |r| Ok((pending_from_row(r)?, r.get(8)?)),
+        )
+        .optional()?;
+    let (before, sending) = match &waiting {
+        Some((p, sending)) => (p.change.clone(), *sending),
+        None => (LabelChange::default(), false),
+    };
+    let merged = before.then(add, remove, !sending);
+    if merged.is_empty() {
+        tx.execute(
+            "DELETE FROM pending_actions WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id, remote_id],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO pending_actions (account_id, remote_id, add_labels, remove_labels, seq, created_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)
+             ON CONFLICT (account_id, remote_id) DO UPDATE SET
+                add_labels = excluded.add_labels, remove_labels = excluded.remove_labels,
+                seq = seq + 1, attempts = 0, last_error = NULL",
+            params![
+                account_id,
+                remote_id,
+                labels_json(&merged.add),
+                labels_json(&merged.remove),
+                now
+            ],
+        )?;
+    }
+    let row = message_row(&tx, message_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    tx.commit()?;
+    Ok(row)
+}
+
+/// Every waiting change of the account, oldest first. The UI shows counts only; tests and
+/// diagnostics read the rows.
+#[allow(dead_code)]
+pub fn pending_for_account(
+    conn: &Connection,
+    account_id: i64,
+) -> rusqlite::Result<Vec<PendingAction>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {PENDING_COLUMNS} FROM pending_actions WHERE account_id = ?1
+         ORDER BY created_at, remote_id"
+    ))?;
+    stmt.query_map([account_id], pending_from_row)?.collect()
+}
+
+/// How many changes wait to be sent: for one account, or for all accounts with `None`.
+pub fn count_pending(conn: &Connection, account: Option<i64>) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT count(*) FROM pending_actions WHERE ?1 IS NULL OR account_id = ?1",
+        [account],
+        |r| r.get(0),
+    )
+}
+
+/// Picks the account's changes that no sender has picked yet and marks them as being sent.
+/// Returns them with the `seq` they had. Give them back with [`release_pending`],
+/// [`finish_pending`], [`fail_pending`] or [`drop_pending`].
+pub fn claim_pending(
+    conn: &mut Connection,
+    account_id: i64,
+) -> rusqlite::Result<Vec<PendingAction>> {
+    let tx = conn.transaction()?;
+    let rows = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT {PENDING_COLUMNS} FROM pending_actions WHERE account_id = ?1 AND sending = 0
+             ORDER BY created_at, remote_id"
+        ))?;
+        stmt.query_map([account_id], pending_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    tx.execute(
+        "UPDATE pending_actions SET sending = 1 WHERE account_id = ?1 AND sending = 0",
+        [account_id],
+    )?;
+    tx.commit()?;
+    Ok(rows)
+}
+
+/// Gives picked changes back without counting a failure (for example: offline).
+pub fn release_pending(
+    conn: &mut Connection,
+    account_id: i64,
+    remote_ids: &[String],
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    for remote_id in remote_ids {
+        tx.execute(
+            "UPDATE pending_actions SET sending = 0 WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id, remote_id],
+        )?;
+    }
+    tx.commit()
+}
+
+/// Gives every picked change back. Run at start: a sender that died left its picks marked.
+pub fn release_all_pending(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE pending_actions SET sending = 0 WHERE sending = 1",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Records that a send of this message's change failed: counts it, keeps the reason and gives the
+/// row back. Returns the failed sends in a row.
+pub fn fail_pending(
+    conn: &Connection,
+    account_id: i64,
+    remote_id: &str,
+    error: &str,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "UPDATE pending_actions SET attempts = attempts + 1, last_error = ?3, sending = 0
+         WHERE account_id = ?1 AND remote_id = ?2
+         RETURNING attempts",
+        params![account_id, remote_id, error],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(|attempts| attempts.unwrap_or(0))
+}
+
+/// Gmail accepted the change that had `seq` when it was picked.
+///
+/// - `seq` unchanged: the row is deleted.
+/// - `seq` changed (the user acted again meanwhile): the row stays, no longer marked as being sent,
+///   and will be sent again. Repeating a label change is harmless.
+///
+/// `labels` are the labels Gmail reports for the message after a single `modify`, `trash` or
+/// `untrash`; they replace the local ones, with any change still waiting applied on top. A batch
+/// answers with nothing, so pass `None`: the labels set at click time stand.
+/// Returns whether the row was deleted.
+pub fn finish_pending(
+    conn: &mut Connection,
+    account_id: i64,
+    remote_id: &str,
+    seq: i64,
+    labels: Option<&[String]>,
+) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    let row = tx
+        .query_row(
+            &format!("SELECT {PENDING_COLUMNS} FROM pending_actions WHERE account_id = ?1 AND remote_id = ?2"),
+            params![account_id, remote_id],
+            pending_from_row,
+        )
+        .optional()?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let done = row.seq == seq;
+    if done {
+        tx.execute(
+            "DELETE FROM pending_actions WHERE account_id = ?1 AND remote_id = ?2 AND seq = ?3",
+            params![account_id, remote_id, seq],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE pending_actions SET sending = 0, attempts = 0, last_error = NULL
+             WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id, remote_id],
+        )?;
+    }
+    if let Some(labels) = labels {
+        let message_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+                params![account_id, remote_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(message_id) = message_id {
+            set_message_labels(&tx, account_id, message_id, labels)?;
+            if !done {
+                apply_labels(&tx, account_id, message_id, &row.change)?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(done)
+}
+
+/// Removes a waiting change without sending it (Gmail no longer has the message, or the change
+/// failed too often). The local labels stay as they are: the caller fetches the message again to
+/// show Gmail's real ones.
+pub fn drop_pending(conn: &Connection, account_id: i64, remote_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM pending_actions WHERE account_id = ?1 AND remote_id = ?2",
+        params![account_id, remote_id],
+    )?;
+    Ok(())
 }
 
 /// Which of `remote_ids` are already stored.
@@ -681,6 +1161,32 @@ pub fn folder_remote_ids(
         .collect()
 }
 
+/// The labels (provider ids) a stored message carries, or `None` when it is not stored.
+pub fn message_label_ids(
+    conn: &Connection,
+    account_id: i64,
+    remote_id: &str,
+) -> rusqlite::Result<Option<Vec<String>>> {
+    let message: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+            params![account_id, remote_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(message) = message else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT l.remote_id FROM message_labels ml JOIN labels l ON l.id = ml.label_id
+         WHERE ml.message_id = ?1 ORDER BY l.remote_id",
+    )?;
+    let labels = stmt
+        .query_map([message], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(Some(labels))
+}
+
 /// How many stored messages are in the folder.
 pub fn count_folder(
     conn: &Connection,
@@ -695,9 +1201,53 @@ pub fn count_folder(
     )
 }
 
+/// Which messages a list keeps, by star.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarFilter {
+    All,
+    /// Only starred messages.
+    Only,
+    /// Everything except starred messages (the Starred section shows those).
+    Without,
+}
+
+/// The columns of a list row, in the order [`row_from`] reads them.
+const ROW_COLUMNS: &str = "m.id, m.account_id, a.email, m.subject, m.from_name, m.from_addr,
+                m.date, m.snippet, m.is_read, m.is_starred, b.message_id IS NOT NULL";
+const ROW_TABLES: &str = "messages m JOIN accounts a ON a.id = m.account_id
+              LEFT JOIN message_bodies b ON b.message_id = m.id";
+
+fn row_from(r: &rusqlite::Row) -> rusqlite::Result<MessageRow> {
+    Ok(MessageRow {
+        id: r.get(0)?,
+        account_id: r.get(1)?,
+        account_email: r.get(2)?,
+        subject: r.get(3)?,
+        from_name: r.get(4)?,
+        from_addr: r.get(5)?,
+        date: r.get(6)?,
+        snippet: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+        is_read: r.get(8)?,
+        is_starred: r.get(9)?,
+        has_body: r.get(10)?,
+    })
+}
+
+/// One list row by message id, or `None` when there is no such message.
+pub fn message_row(conn: &Connection, message_id: i64) -> rusqlite::Result<Option<MessageRow>> {
+    conn.query_row(
+        &format!("SELECT {ROW_COLUMNS} FROM {ROW_TABLES} WHERE m.id = ?1"),
+        [message_id],
+        row_from,
+    )
+    .optional()
+}
+
 /// One page of messages in the folder, newest first. `account` limits the list to one account;
 /// `None` merges all accounts. `after` is the last row of the previous page (keyset paging,
-/// so the pages stay stable while a sync inserts rows).
+/// so the pages stay stable while a sync inserts rows). The short form of
+/// [`list_messages_by_star`] without a star filter; the app calls that one.
+#[cfg(test)]
 pub fn list_messages(
     conn: &Connection,
     account: Option<i64>,
@@ -705,14 +1255,25 @@ pub fn list_messages(
     after: Option<Cursor>,
     limit: i64,
 ) -> rusqlite::Result<Vec<MessageRow>> {
+    list_messages_by_star(conn, account, folder, after, limit, StarFilter::All)
+}
+
+/// [`list_messages`] with a filter on the star. The paging cursor does not depend on the filter.
+pub fn list_messages_by_star(
+    conn: &Connection,
+    account: Option<i64>,
+    folder: &Membership,
+    after: Option<Cursor>,
+    limit: i64,
+    star: StarFilter,
+) -> rusqlite::Result<Vec<MessageRow>> {
     let (filter, mut params) = folder.filter(account);
-    let mut sql = format!(
-        "SELECT m.id, m.account_id, a.email, m.subject, m.from_name, m.from_addr,
-                m.date, m.snippet, m.is_read, m.is_starred, b.message_id IS NOT NULL
-         FROM messages m JOIN accounts a ON a.id = m.account_id
-              LEFT JOIN message_bodies b ON b.message_id = m.id
-         WHERE {filter}"
-    );
+    let mut sql = format!("SELECT {ROW_COLUMNS} FROM {ROW_TABLES} WHERE {filter}");
+    match star {
+        StarFilter::All => {}
+        StarFilter::Only => sql.push_str(" AND m.is_starred = 1"),
+        StarFilter::Without => sql.push_str(" AND m.is_starred = 0"),
+    }
     if let Some(c) = after {
         let n = params.len();
         sql.push_str(&format!(
@@ -730,22 +1291,26 @@ pub fn list_messages(
     ));
     params.push(Value::Integer(limit));
     let mut stmt = conn.prepare(&sql)?;
-    stmt.query_map(params_from_iter(params), |r| {
-        Ok(MessageRow {
-            id: r.get(0)?,
-            account_id: r.get(1)?,
-            account_email: r.get(2)?,
-            subject: r.get(3)?,
-            from_name: r.get(4)?,
-            from_addr: r.get(5)?,
-            date: r.get(6)?,
-            snippet: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
-            is_read: r.get(8)?,
-            is_starred: r.get(9)?,
-            has_body: r.get(10)?,
-        })
-    })?
-    .collect()
+    stmt.query_map(params_from_iter(params), row_from)?
+        .collect()
+}
+
+/// The starred messages of the folder for the Starred section: the newest `limit`, and how many
+/// there are in all.
+pub fn list_starred(
+    conn: &Connection,
+    account: Option<i64>,
+    folder: &Membership,
+    limit: i64,
+) -> rusqlite::Result<(Vec<MessageRow>, i64)> {
+    let rows = list_messages_by_star(conn, account, folder, None, limit, StarFilter::Only)?;
+    let (filter, params) = folder.filter(account);
+    let total = conn.query_row(
+        &format!("SELECT count(*) FROM messages m WHERE {filter} AND m.is_starred = 1"),
+        params_from_iter(params),
+        |r| r.get(0),
+    )?;
+    Ok((rows, total))
 }
 
 /// One stored message header, or `None` when there is no such message.
@@ -1054,8 +1619,8 @@ pub fn count_messages(conn: &Connection, account_id: i64) -> rusqlite::Result<i6
     )
 }
 
-/// Deletes rows whose message or label no longer exists: label links, bodies, attachments and
-/// search index rows.
+/// Deletes rows whose message or label no longer exists: label links, bodies, attachments,
+/// search index rows and waiting changes.
 /// Returns how many it removed. Anything above zero means a delete path skipped its cleanup,
 /// which is a bug.
 pub fn sweep_orphans(conn: &Connection) -> rusqlite::Result<usize> {
@@ -1072,6 +1637,12 @@ pub fn sweep_orphans(conn: &Connection) -> rusqlite::Result<usize> {
     }
     removed += conn.execute(
         "DELETE FROM message_search WHERE rowid NOT IN (SELECT id FROM messages)",
+        [],
+    )?;
+    removed += conn.execute(
+        "DELETE FROM pending_actions WHERE NOT EXISTS
+           (SELECT 1 FROM messages m
+            WHERE m.account_id = pending_actions.account_id AND m.remote_id = pending_actions.remote_id)",
         [],
     )?;
     Ok(removed)
@@ -1899,7 +2470,7 @@ mod tests {
         let after = conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap();
-        assert_eq!(after, 4);
+        assert_eq!(after, 5);
     }
 
     // ---- search index (schema V4) -----------------------------------------------------------
@@ -2243,7 +2814,7 @@ mod tests {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            4
+            5
         );
         assert_eq!(
             count(&conn, "message_search"),
@@ -3194,5 +3765,766 @@ mod tests {
             serde_json::to_string(&SearchNext::After(cursor)).unwrap(),
             r#"{"after":{"tier":1,"date":5,"id":9}}"#
         );
+    }
+
+    // ---- actions and the outbox (schema V5, Phase 5) ----------------------------------------
+
+    /// An account with the labels actions use, and a message with flags that follow its labels.
+    fn acting() -> (Connection, i64) {
+        let mut conn = memory();
+        let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
+        let labels = ["INBOX", "STARRED", "UNREAD", "TRASH", "SPAM"].map(label);
+        sync_labels(&mut conn, account, &labels).unwrap();
+        (conn, account)
+    }
+
+    /// A message whose `is_read` and `is_starred` follow its labels, as Gmail's do.
+    fn flagged(remote_id: &str, labels: &[&str]) -> NewMessage {
+        let mut m = message(remote_id, labels);
+        m.is_read = !labels.contains(&"UNREAD");
+        m.is_starred = labels.contains(&"STARRED");
+        m
+    }
+
+    fn stored(conn: &mut Connection, account: i64, remote_id: &str, labels: &[&str]) -> i64 {
+        upsert_messages(conn, account, &[flagged(remote_id, labels)]).unwrap();
+        conn.query_row(
+            "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+            params![account, remote_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// The labels a message carries locally, sorted.
+    fn labels_of(conn: &Connection, id: i64) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT l.remote_id FROM message_labels ml JOIN labels l ON l.id = ml.label_id
+                 WHERE ml.message_id = ?1 ORDER BY l.remote_id",
+            )
+            .unwrap();
+        stmt.query_map([id], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn change(add: &[&str], remove: &[&str]) -> LabelChange {
+        LabelChange {
+            add: add.iter().map(|s| s.to_string()).collect(),
+            remove: remove.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn waiting(conn: &Connection, account: i64) -> Vec<PendingAction> {
+        pending_for_account(conn, account).unwrap()
+    }
+
+    #[test]
+    fn schema_v5_creates_the_outbox_table_without_foreign_keys() {
+        let conn = memory();
+        assert_eq!(count(&conn, "pending_actions"), 0);
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 5);
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'pending_actions'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!sql.to_uppercase().contains("REFERENCES"), "{sql}");
+    }
+
+    #[test]
+    fn upgrading_a_version_4_database_adds_the_outbox_and_keeps_its_messages() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 4).unwrap();
+        let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
+        sync_labels(&mut conn, account, &[label("INBOX")]).unwrap();
+        // The way a version 4 database stored it: the outbox table does not exist yet.
+        conn.execute(
+            "INSERT INTO messages (account_id, remote_id, thread_id, date, is_read, is_starred)
+             VALUES (?1, 'm1', 't', 1, 1, 0)",
+            [account],
+        )
+        .unwrap();
+
+        migrations().to_latest(&mut conn).unwrap();
+
+        assert_eq!(count_messages(&conn, account).unwrap(), 1);
+        assert_eq!(count(&conn, "pending_actions"), 0);
+    }
+
+    // The merge rules, without a database.
+
+    #[test]
+    fn a_change_that_undoes_the_waiting_one_cancels_it() {
+        let star = change(&["STARRED"], &[]);
+        assert!(
+            star.then(&[], &["STARRED"], true).is_empty(),
+            "star, unstar"
+        );
+        let archive = change(&[], &["INBOX"]);
+        assert!(
+            archive.then(&["INBOX"], &[], true).is_empty(),
+            "archive, move to Inbox"
+        );
+        let spam = change(&["SPAM"], &["INBOX"]);
+        assert!(
+            spam.then(&["INBOX"], &["SPAM"], true).is_empty(),
+            "spam, not spam"
+        );
+        let trash = change(&["TRASH"], &[]);
+        assert!(
+            trash.then(&[], &["TRASH"], true).is_empty(),
+            "trash, restore"
+        );
+        let read = change(&[], &["UNREAD"]);
+        assert!(read.then(&["UNREAD"], &[], true).is_empty(), "read, unread");
+    }
+
+    #[test]
+    fn changes_to_different_labels_add_up() {
+        let archive = change(&[], &["INBOX"]);
+        assert_eq!(
+            archive.then(&["TRASH"], &[], true),
+            change(&["TRASH"], &["INBOX"])
+        );
+        let starred = archive.then(&["STARRED"], &["UNREAD"], true);
+        assert_eq!(starred, change(&["STARRED"], &["INBOX", "UNREAD"]));
+        assert_eq!(
+            starred.then(&[], &["STARRED"], true),
+            change(&[], &["INBOX", "UNREAD"]),
+            "only the star is undone"
+        );
+    }
+
+    #[test]
+    fn repeating_a_change_changes_nothing() {
+        let star = change(&["STARRED"], &[]);
+        assert_eq!(star.then(&["STARRED"], &[], true), star);
+        assert_eq!(star.then(&["STARRED"], &[], false), star);
+    }
+
+    #[test]
+    fn an_undo_while_the_change_is_being_sent_is_recorded_not_cancelled() {
+        let star = change(&["STARRED"], &[]);
+        assert_eq!(
+            star.then(&[], &["STARRED"], false),
+            change(&[], &["STARRED"])
+        );
+        let archive = change(&[], &["INBOX"]);
+        assert_eq!(
+            archive.then(&["INBOX"], &[], false),
+            change(&["INBOX"], &[])
+        );
+    }
+
+    #[test]
+    fn a_change_applies_to_labels_and_flags() {
+        let (labels, is_read, is_starred) = change(&["STARRED", "TRASH"], &["INBOX", "UNREAD"])
+            .applied_to(&strings(&["INBOX", "UNREAD"]), false, false);
+        assert_eq!(labels, ["STARRED", "TRASH"]);
+        assert!(is_read && is_starred);
+        let (labels, is_read, is_starred) =
+            change(&["UNREAD"], &["STARRED"]).applied_to(&strings(&["STARRED"]), true, true);
+        assert_eq!(labels, ["UNREAD"]);
+        assert!(!is_read && !is_starred);
+        let untouched = change(&["TRASH"], &[]).applied_to(&strings(&["INBOX"]), true, true);
+        assert_eq!(untouched, (strings(&["INBOX", "TRASH"]), true, true));
+    }
+
+    // Actions in the database.
+
+    #[test]
+    fn an_action_changes_labels_and_flags_at_once_and_returns_the_row() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX", "UNREAD"]);
+
+        let row = enqueue_action(&mut conn, id, &["STARRED"], &["UNREAD"], 100).unwrap();
+
+        assert!(row.is_read && row.is_starred);
+        assert_eq!(row.id, id);
+        assert_eq!(labels_of(&conn, id), ["INBOX", "STARRED"]);
+        let header = get_message_header(&conn, id).unwrap().unwrap();
+        assert!(header.is_read && header.is_starred);
+        let listed = list_messages(&conn, None, &Membership::HasLabel("INBOX"), None, 10).unwrap();
+        assert_eq!(listed, [row]);
+    }
+
+    #[test]
+    fn an_action_leaves_the_net_change_in_the_outbox() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 100).unwrap();
+
+        let rows = waiting(&conn, account);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!((row.account_id, row.remote_id.as_str()), (account, "m1"));
+        assert_eq!(row.change, change(&[], &["INBOX"]));
+        assert_eq!((row.seq, row.created_at, row.attempts), (1, 100, 0));
+        assert_eq!(row.last_error, None);
+        assert_eq!(count_pending(&conn, Some(account)).unwrap(), 1);
+        assert_eq!(count_pending(&conn, None).unwrap(), 1);
+    }
+
+    #[test]
+    fn there_is_one_row_per_message_and_every_merge_bumps_seq() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        let other = stored(&mut conn, account, "m2", &["INBOX"]);
+
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 100).unwrap();
+        enqueue_action(&mut conn, id, &["TRASH"], &[], 200).unwrap();
+        enqueue_action(&mut conn, other, &["STARRED"], &[], 300).unwrap();
+
+        let rows = waiting(&conn, account);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].change,
+            change(&["TRASH"], &["INBOX"]),
+            "archive then trash"
+        );
+        assert_eq!(rows[0].seq, 2);
+        assert_eq!(rows[0].created_at, 100, "the row keeps its first time");
+        assert_eq!(rows[1].remote_id, "m2");
+        assert_eq!(rows[1].seq, 1);
+        assert_eq!(labels_of(&conn, id), ["TRASH"]);
+    }
+
+    #[test]
+    fn star_then_unstar_leaves_nothing_to_send_and_the_message_as_it_was() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 100).unwrap();
+        assert_eq!(count_pending(&conn, None).unwrap(), 1);
+        let row = enqueue_action(&mut conn, id, &[], &["STARRED"], 101).unwrap();
+
+        assert_eq!(count_pending(&conn, None).unwrap(), 0);
+        assert!(!row.is_starred);
+        assert_eq!(labels_of(&conn, id), ["INBOX"]);
+    }
+
+    #[test]
+    fn archive_then_move_to_inbox_and_spam_then_not_spam_cancel_out() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+        enqueue_action(&mut conn, id, &["INBOX"], &[], 2).unwrap();
+        assert_eq!(count_pending(&conn, None).unwrap(), 0);
+
+        enqueue_action(&mut conn, id, &["SPAM"], &["INBOX"], 3).unwrap();
+        assert_eq!(labels_of(&conn, id), ["SPAM"]);
+        enqueue_action(&mut conn, id, &["INBOX"], &["SPAM"], 4).unwrap();
+        assert_eq!(count_pending(&conn, None).unwrap(), 0);
+        assert_eq!(labels_of(&conn, id), ["INBOX"]);
+    }
+
+    #[test]
+    fn an_action_with_no_labels_creates_no_row() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &[], &[], 1).unwrap();
+        assert_eq!(count_pending(&conn, None).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_action_on_an_unknown_message_fails_and_writes_nothing() {
+        let (mut conn, _) = acting();
+        let result = enqueue_action(&mut conn, 999, &["STARRED"], &[], 1);
+        assert!(matches!(result, Err(rusqlite::Error::QueryReturnedNoRows)));
+        assert_eq!(count(&conn, "pending_actions"), 0);
+    }
+
+    #[test]
+    fn flags_follow_the_change_even_when_the_account_lacks_the_label() {
+        let mut conn = memory();
+        let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
+        sync_labels(&mut conn, account, &[label("INBOX")]).unwrap();
+        let id = stored(&mut conn, account, "m1", &["INBOX", "UNREAD"]);
+        assert!(!message_row(&conn, id).unwrap().unwrap().is_read);
+
+        let row = enqueue_action(&mut conn, id, &["STARRED"], &["UNREAD"], 1).unwrap();
+
+        assert!(row.is_read && row.is_starred);
+        assert_eq!(labels_of(&conn, id), ["INBOX"], "no STARRED label to link");
+    }
+
+    #[test]
+    fn a_new_action_resets_the_failure_count() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+        assert_eq!(fail_pending(&conn, account, "m1", "boom").unwrap(), 1);
+        assert_eq!(fail_pending(&conn, account, "m1", "boom again").unwrap(), 2);
+        let row = &waiting(&conn, account)[0];
+        assert_eq!(
+            (row.attempts, row.last_error.as_deref()),
+            (2, Some("boom again"))
+        );
+
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 2).unwrap();
+
+        let row = &waiting(&conn, account)[0];
+        assert_eq!((row.attempts, row.last_error.clone()), (0, None));
+        assert_eq!(fail_pending(&conn, account, "nobody", "x").unwrap(), 0);
+    }
+
+    // Sending: picking, finishing, giving back.
+
+    #[test]
+    fn a_picked_change_is_not_picked_again_until_it_is_given_back() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+
+        let first = claim_pending(&mut conn, account).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].remote_id.as_str(), first[0].seq), ("m1", 1));
+        assert!(claim_pending(&mut conn, account).unwrap().is_empty());
+        assert_eq!(count_pending(&conn, None).unwrap(), 1, "still waiting");
+
+        release_pending(&mut conn, account, &strings(&["m1"])).unwrap();
+        assert_eq!(claim_pending(&mut conn, account).unwrap().len(), 1);
+        release_all_pending(&conn).unwrap();
+        assert_eq!(claim_pending(&mut conn, account).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn picking_covers_one_account_only() {
+        let (mut conn, a) = acting();
+        let b = upsert_account(&conn, "gmail", "b@example.com").unwrap();
+        sync_labels(&mut conn, b, &[label("INBOX")]).unwrap();
+        let ma = stored(&mut conn, a, "m1", &["INBOX"]);
+        let mb = stored(&mut conn, b, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, ma, &[], &["INBOX"], 1).unwrap();
+        enqueue_action(&mut conn, mb, &[], &["INBOX"], 1).unwrap();
+
+        assert_eq!(claim_pending(&mut conn, a).unwrap().len(), 1);
+        assert_eq!(claim_pending(&mut conn, b).unwrap().len(), 1);
+        assert_eq!(count_pending(&conn, Some(a)).unwrap(), 1);
+        assert_eq!(count_pending(&conn, Some(b)).unwrap(), 1);
+    }
+
+    #[test]
+    fn finishing_with_the_same_seq_deletes_the_row() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+        let picked = claim_pending(&mut conn, account).unwrap();
+
+        let removed = finish_pending(&mut conn, account, "m1", picked[0].seq, None).unwrap();
+
+        assert!(removed);
+        assert_eq!(count_pending(&conn, None).unwrap(), 0);
+        assert_eq!(
+            labels_of(&conn, id),
+            Vec::<String>::new(),
+            "click-time labels stand"
+        );
+    }
+
+    #[test]
+    fn finishing_after_a_newer_action_keeps_the_new_row() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+        let picked = claim_pending(&mut conn, account).unwrap();
+        // The user acts again while the first change is on its way.
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 2).unwrap();
+
+        let removed = finish_pending(&mut conn, account, "m1", picked[0].seq, None).unwrap();
+
+        assert!(!removed);
+        let rows = waiting(&conn, account);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].seq, 2);
+        assert_eq!(rows[0].change, change(&["STARRED"], &["INBOX"]));
+        assert_eq!(
+            claim_pending(&mut conn, account).unwrap().len(),
+            1,
+            "given back, so it is sent again"
+        );
+    }
+
+    #[test]
+    fn an_undo_while_sending_is_not_lost() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap(); // archive
+        let picked = claim_pending(&mut conn, account).unwrap(); // on its way to Gmail
+        enqueue_action(&mut conn, id, &["INBOX"], &[], 2).unwrap(); // move to Inbox again
+
+        assert_eq!(
+            count_pending(&conn, None).unwrap(),
+            1,
+            "Gmail still has to hear of it"
+        );
+        assert!(!finish_pending(&mut conn, account, "m1", picked[0].seq, None).unwrap());
+
+        let again = claim_pending(&mut conn, account).unwrap();
+        assert_eq!(again[0].change, change(&["INBOX"], &[]));
+        assert_eq!(labels_of(&conn, id), ["INBOX"]);
+    }
+
+    #[test]
+    fn finishing_stores_the_labels_gmail_reports() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX", "UNREAD"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+        let picked = claim_pending(&mut conn, account).unwrap();
+
+        // Gmail says the message also got starred on the web.
+        let reported = strings(&["STARRED", "UNREAD"]);
+        finish_pending(&mut conn, account, "m1", picked[0].seq, Some(&reported)).unwrap();
+
+        assert_eq!(labels_of(&conn, id), ["STARRED", "UNREAD"]);
+        let row = message_row(&conn, id).unwrap().unwrap();
+        assert!(row.is_starred && !row.is_read);
+        assert_eq!(count_pending(&conn, None).unwrap(), 0);
+    }
+
+    #[test]
+    fn reported_labels_keep_a_newer_waiting_change_on_top() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX", "UNREAD"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+        let picked = claim_pending(&mut conn, account).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &["UNREAD"], 2).unwrap();
+
+        let reported = strings(&["UNREAD"]); // Gmail's answer to the first change
+        finish_pending(&mut conn, account, "m1", picked[0].seq, Some(&reported)).unwrap();
+
+        assert_eq!(labels_of(&conn, id), ["STARRED"]);
+        let row = message_row(&conn, id).unwrap().unwrap();
+        assert!(row.is_starred && row.is_read);
+    }
+
+    #[test]
+    fn finishing_a_row_that_is_gone_does_nothing() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        assert!(!finish_pending(&mut conn, account, "m1", 1, Some(&strings(&["TRASH"]))).unwrap());
+        assert_eq!(
+            labels_of(&conn, id),
+            ["INBOX"],
+            "labels untouched without a row"
+        );
+    }
+
+    #[test]
+    fn a_dropped_change_leaves_the_local_labels_alone() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+
+        drop_pending(&conn, account, "m1").unwrap();
+
+        assert_eq!(count_pending(&conn, None).unwrap(), 0);
+        assert_eq!(labels_of(&conn, id), Vec::<String>::new());
+    }
+
+    // The outbox and sync.
+
+    #[test]
+    fn a_sync_cannot_undo_a_waiting_change() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX", "UNREAD"]);
+        enqueue_action(
+            &mut conn,
+            id,
+            &["STARRED", "TRASH"],
+            &["INBOX", "UNREAD"],
+            1,
+        )
+        .unwrap();
+
+        // Gmail still reports the old labels.
+        upsert_messages(&mut conn, account, &[flagged("m1", &["INBOX", "UNREAD"])]).unwrap();
+
+        assert_eq!(labels_of(&conn, id), ["STARRED", "TRASH"]);
+        let row = message_row(&conn, id).unwrap().unwrap();
+        assert!(row.is_starred && row.is_read);
+        assert_eq!(count_pending(&conn, None).unwrap(), 1, "still waiting");
+    }
+
+    #[test]
+    fn a_sync_keeps_what_gmail_says_about_labels_the_change_does_not_touch() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
+
+        // Meanwhile Gmail's web UI marked the message unread.
+        upsert_messages(&mut conn, account, &[flagged("m1", &["INBOX", "UNREAD"])]).unwrap();
+
+        assert_eq!(labels_of(&conn, id), ["INBOX", "STARRED", "UNREAD"]);
+        let row = message_row(&conn, id).unwrap().unwrap();
+        assert!(row.is_starred && !row.is_read);
+    }
+
+    #[test]
+    fn once_the_change_is_sent_a_sync_is_believed_again() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
+        let picked = claim_pending(&mut conn, account).unwrap();
+        finish_pending(&mut conn, account, "m1", picked[0].seq, None).unwrap();
+
+        upsert_messages(&mut conn, account, &[flagged("m1", &["INBOX"])]).unwrap();
+
+        assert!(!message_row(&conn, id).unwrap().unwrap().is_starred);
+    }
+
+    #[test]
+    fn a_sync_only_touches_the_message_that_has_a_waiting_change() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        let other = stored(&mut conn, account, "m2", &["INBOX"]);
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
+
+        upsert_messages(&mut conn, account, &[flagged("m2", &["INBOX"])]).unwrap();
+
+        assert!(!message_row(&conn, other).unwrap().unwrap().is_starred);
+    }
+
+    #[test]
+    fn a_waiting_change_belongs_to_its_account() {
+        let (mut conn, a) = acting();
+        let b = upsert_account(&conn, "gmail", "b@example.com").unwrap();
+        sync_labels(&mut conn, b, &["INBOX", "STARRED"].map(label)).unwrap();
+        let ma = stored(&mut conn, a, "same", &["INBOX"]);
+        enqueue_action(&mut conn, ma, &["STARRED"], &[], 1).unwrap();
+
+        upsert_messages(&mut conn, b, &[flagged("same", &["INBOX"])]).unwrap();
+
+        let in_b: bool = conn
+            .query_row(
+                "SELECT is_starred FROM messages WHERE account_id = ?1 AND remote_id = 'same'",
+                [b],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!in_b, "account a's waiting star does not reach account b");
+    }
+
+    // Integrity: no orphan rows.
+
+    #[test]
+    fn deleting_a_message_removes_its_waiting_change_only() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        let other = stored(&mut conn, account, "m2", &["INBOX"]);
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
+        enqueue_action(&mut conn, other, &["STARRED"], &[], 1).unwrap();
+
+        delete_messages(&mut conn, account, &strings(&["m1"])).unwrap();
+
+        let rows = waiting(&conn, account);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].remote_id, "m2");
+        assert_eq!(sweep_orphans(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn deleting_an_account_removes_its_waiting_changes_only() {
+        let (mut conn, a) = acting();
+        let b = upsert_account(&conn, "gmail", "b@example.com").unwrap();
+        sync_labels(&mut conn, b, &["INBOX", "STARRED"].map(label)).unwrap();
+        let ma = stored(&mut conn, a, "m1", &["INBOX"]);
+        let mb = stored(&mut conn, b, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, ma, &["STARRED"], &[], 1).unwrap();
+        enqueue_action(&mut conn, mb, &["STARRED"], &[], 1).unwrap();
+
+        delete_account(&mut conn, a).unwrap();
+
+        assert_eq!(count_pending(&conn, Some(a)).unwrap(), 0);
+        assert_eq!(count_pending(&conn, Some(b)).unwrap(), 1);
+        assert_eq!(sweep_orphans(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_sweep_removes_waiting_changes_whose_message_is_gone() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
+        // A delete path that forgot its cleanup.
+        conn.execute("DELETE FROM messages WHERE id = ?1", [id])
+            .unwrap();
+
+        assert_eq!(
+            sweep_orphans(&conn).unwrap(),
+            4,
+            "two links, the index row and the waiting change"
+        );
+        assert_eq!(count(&conn, "pending_actions"), 0);
+        assert_eq!(sweep_orphans(&conn).unwrap(), 0);
+    }
+
+    // The Starred section.
+
+    /// m1 to m5, newest first by number: m1 (date 50) is the newest. m1, m3 and m5 are starred.
+    fn with_stars() -> (Connection, i64) {
+        let (mut conn, account) = acting();
+        for (n, starred) in [(1, true), (2, false), (3, true), (4, false), (5, true)] {
+            let mut m = flagged(
+                &format!("m{n}"),
+                if starred {
+                    &["INBOX", "STARRED"]
+                } else {
+                    &["INBOX"]
+                },
+            );
+            m.date = 60 - n * 10;
+            m.subject = Some(format!("m{n}"));
+            upsert_messages(&mut conn, account, &[m]).unwrap();
+        }
+        (conn, account)
+    }
+
+    #[test]
+    fn the_starred_section_lists_the_starred_messages_newest_first_with_their_number() {
+        let (conn, account) = with_stars();
+        let inbox = Membership::HasLabel("INBOX");
+
+        let (rows, total) = list_starred(&conn, Some(account), &inbox, 100).unwrap();
+
+        assert_eq!(subjects(&rows), ["m1", "m3", "m5"]);
+        assert_eq!(total, 3);
+        let (capped, total) = list_starred(&conn, None, &inbox, 2).unwrap();
+        assert_eq!(subjects(&capped), ["m1", "m3"], "the newest ones");
+        assert_eq!(total, 3, "the number counts all of them");
+    }
+
+    #[test]
+    fn a_starred_message_is_in_the_section_or_the_list_never_both() {
+        let (conn, _) = with_stars();
+        let inbox = Membership::HasLabel("INBOX");
+
+        let (starred, _) = list_starred(&conn, None, &inbox, 100).unwrap();
+        let rest =
+            list_messages_by_star(&conn, None, &inbox, None, 100, StarFilter::Without).unwrap();
+        let all = list_messages(&conn, None, &inbox, None, 100).unwrap();
+
+        assert_eq!(subjects(&rest), ["m2", "m4"]);
+        let mut both: Vec<i64> = starred.iter().chain(&rest).map(|r| r.id).collect();
+        both.sort_unstable();
+        let mut every: Vec<i64> = all.iter().map(|r| r.id).collect();
+        every.sort_unstable();
+        assert_eq!(
+            both, every,
+            "together they are the whole folder, with no repeats"
+        );
+    }
+
+    #[test]
+    fn paging_the_list_without_stars_uses_the_same_cursor() {
+        let (conn, _) = with_stars();
+        let inbox = Membership::HasLabel("INBOX");
+        let first =
+            list_messages_by_star(&conn, None, &inbox, None, 1, StarFilter::Without).unwrap();
+        let cursor = Cursor {
+            date: first[0].date,
+            id: first[0].id,
+        };
+        let second =
+            list_messages_by_star(&conn, None, &inbox, Some(cursor), 1, StarFilter::Without)
+                .unwrap();
+        assert_eq!(
+            (subjects(&first), subjects(&second)),
+            (vec!["m2".to_string()], vec!["m4".to_string()])
+        );
+        let all = list_messages(&conn, None, &inbox, None, 100).unwrap();
+        assert_eq!(all.len(), 5, "the plain list is unchanged");
+    }
+
+    #[test]
+    fn starring_moves_a_message_into_the_section_and_unstarring_moves_it_back() {
+        let (mut conn, _) = with_stars();
+        let inbox = Membership::HasLabel("INBOX");
+        let id: i64 = conn
+            .query_row("SELECT id FROM messages WHERE remote_id = 'm2'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
+        let (starred, total) = list_starred(&conn, None, &inbox, 100).unwrap();
+        assert_eq!(
+            (subjects(&starred), total),
+            (strings(&["m1", "m2", "m3", "m5"]), 4)
+        );
+
+        enqueue_action(&mut conn, id, &[], &["STARRED"], 2).unwrap();
+        let rest =
+            list_messages_by_star(&conn, None, &inbox, None, 100, StarFilter::Without).unwrap();
+        assert_eq!(subjects(&rest), ["m2", "m4"], "back at its date position");
+    }
+
+    #[test]
+    fn the_starred_section_follows_the_folder_and_account() {
+        let (mut conn, a) = with_stars();
+        let b = upsert_account(&conn, "gmail", "b@example.com").unwrap();
+        sync_labels(&mut conn, b, &["INBOX", "STARRED"].map(label)).unwrap();
+        upsert_messages(&mut conn, b, &[flagged("b1", &["INBOX", "STARRED"])]).unwrap();
+        let archive = Membership::HasNoneOf(&["INBOX", "SENT"]);
+        upsert_messages(&mut conn, a, &[flagged("old", &["STARRED"])]).unwrap();
+
+        let inbox = Membership::HasLabel("INBOX");
+        assert_eq!(list_starred(&conn, Some(a), &inbox, 100).unwrap().1, 3);
+        assert_eq!(list_starred(&conn, Some(b), &inbox, 100).unwrap().1, 1);
+        assert_eq!(list_starred(&conn, None, &inbox, 100).unwrap().1, 4);
+        let (rows, total) = list_starred(&conn, Some(a), &archive, 100).unwrap();
+        assert_eq!(
+            (subjects(&rows), total),
+            (strings(&["hi"]), 1),
+            "Archive holds `old`"
+        );
+    }
+
+    #[test]
+    fn a_label_folder_without_trashed_and_spam_leaves_them_out_in_sql_too() {
+        let (mut conn, account) = acting();
+        // `acting()` has no SENT label: add it.
+        sync_labels(
+            &mut conn,
+            account,
+            &["INBOX", "STARRED", "UNREAD", "TRASH", "SPAM", "SENT"].map(label),
+        )
+        .unwrap();
+        for (id, labels) in [
+            ("s1", vec!["SENT"]),
+            ("s2", vec!["SENT", "TRASH"]),
+            ("s3", vec!["SENT", "SPAM"]),
+        ] {
+            let mut m = flagged(id, &[]);
+            m.label_ids = labels.iter().map(|s| s.to_string()).collect();
+            m.subject = Some(id.into());
+            upsert_messages(&mut conn, account, &[m]).unwrap();
+        }
+        let sent = Membership::HasLabelButNone("SENT", &["SPAM", "TRASH"]);
+
+        let rows = list_messages(&conn, Some(account), &sent, None, 10).unwrap();
+        assert_eq!(subjects(&rows), ["s1"]);
+        assert_eq!(count_folder(&conn, account, &sent).unwrap(), 1);
+        assert_eq!(
+            folder_remote_ids(&conn, account, &sent).unwrap(),
+            HashSet::from(["s1".to_string()])
+        );
+        let all = list_messages(&conn, None, &sent, None, 10).unwrap();
+        assert_eq!(subjects(&all), ["s1"], "the unified view too");
+        assert!(sent.matches(&strings(&["SENT"])));
+        assert!(!sent.matches(&strings(&["SENT", "TRASH"])));
+        assert!(!sent.matches(&strings(&["INBOX"])));
     }
 }

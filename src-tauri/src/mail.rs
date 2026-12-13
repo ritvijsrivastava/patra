@@ -4,10 +4,10 @@
 
 use crate::db::{
     self, Cursor, Db, MAX_BEST_MATCHES, MessageHeader, MessageRow, SearchCursor, SearchNext,
-    SearchOrder, StoredBody,
+    SearchOrder, StarFilter, StoredBody,
 };
 use crate::excerpt::{self, RowText};
-use crate::gmail::{self, Error, folder::Folder, session::Sessions};
+use crate::gmail::{self, Error, action::Action, folder::Folder, session::Sessions};
 use crate::search_query;
 use serde::Serialize;
 use std::future::Future;
@@ -15,6 +15,8 @@ use tauri::State;
 
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
+/// Most rows the Starred section shows. The rest are counted, and found by searching.
+const STARRED_LIMIT: i64 = 100;
 
 /// One page of a message list.
 #[derive(Serialize)]
@@ -25,6 +27,8 @@ pub struct MessagePage {
 }
 
 /// The messages of `folder`, newest first. `account_id: None` merges all accounts (unified view).
+/// The short form of [`list_page_by_star`] without a star filter.
+#[cfg(test)]
 pub async fn list_page(
     db: &Db,
     account_id: Option<i64>,
@@ -32,13 +36,26 @@ pub async fn list_page(
     cursor: Option<Cursor>,
     limit: i64,
 ) -> Result<MessagePage, Error> {
+    list_page_by_star(db, account_id, folder, cursor, limit, StarFilter::All).await
+}
+
+/// [`list_page`] with a filter on the star. `StarFilter::Without` is the list under the Starred
+/// section: the same cursor, with the starred messages left out.
+pub async fn list_page_by_star(
+    db: &Db,
+    account_id: Option<i64>,
+    folder: &Folder,
+    cursor: Option<Cursor>,
+    limit: i64,
+    star: StarFilter,
+) -> Result<MessagePage, Error> {
     let limit = limit.clamp(1, MAX_LIMIT);
     let folder = folder.clone();
     // Ask for one more row than the page holds: its presence says there is a next page.
     let mut rows = db
         .run(move |c| {
             let membership = folder.membership();
-            db::list_messages(c, account_id, &membership, cursor, limit + 1)
+            db::list_messages_by_star(c, account_id, &membership, cursor, limit + 1, star)
         })
         .await?;
     let next = if rows.len() as i64 > limit {
@@ -58,6 +75,47 @@ pub async fn list_page(
 pub struct MessageView {
     pub header: MessageHeader,
     pub body: StoredBody,
+    /// The ids of the folders the message is in now (`INBOX`, `ARCHIVE`, ...). The UI offers the
+    /// actions that fit them.
+    pub folders: Vec<String>,
+}
+
+/// The Starred section: the newest starred messages of a folder, and how many there are.
+#[derive(Serialize, Debug, PartialEq)]
+pub struct StarredSection {
+    pub rows: Vec<MessageRow>,
+    /// All starred messages in the folder and scope, also those past the cap.
+    pub total: i64,
+}
+
+/// The Starred section for `folder`. Empty for Trash and Spam: starred mail there is not worth
+/// pinning. Capped at [`STARRED_LIMIT`] rows.
+pub async fn starred_section(
+    db: &Db,
+    account_id: Option<i64>,
+    folder: &Folder,
+) -> Result<StarredSection, Error> {
+    if matches!(folder.id(), "TRASH" | "SPAM") {
+        return Ok(StarredSection {
+            rows: Vec::new(),
+            total: 0,
+        });
+    }
+    let folder = folder.clone();
+    let (rows, total) = db
+        .run(move |c| db::list_starred(c, account_id, &folder.membership(), STARRED_LIMIT))
+        .await?;
+    Ok(StarredSection { rows, total })
+}
+
+/// The starred messages of a folder, for the section above the list. Not used while searching.
+#[tauri::command]
+pub async fn messages_starred(
+    db: State<'_, Db>,
+    account_id: Option<i64>,
+    folder: String,
+) -> Result<StarredSection, Error> {
+    starred_section(&db, account_id, &Folder::parse(&folder)?).await
 }
 
 /// Opens a message. Reads the stored body; when there is none, `download` fetches and stores it
@@ -76,6 +134,8 @@ where
         })
         .await?;
     let header = header.ok_or_else(|| Error::Other(format!("unknown message {message_id}")))?;
+    let folders = folders_of(db, &header).await?;
+    let body_was_stored = stored.is_some();
     let body = match stored {
         Some(body) => body,
         None => {
@@ -85,7 +145,31 @@ where
                 .ok_or(Error::NotFound)?
         }
     };
-    Ok(MessageView { header, body })
+    // The labels may have changed while the body downloaded: read them last.
+    let folders = if body_was_stored {
+        folders
+    } else {
+        folders_of(db, &header).await?
+    };
+    Ok(MessageView {
+        header,
+        body,
+        folders,
+    })
+}
+
+/// The ids of the folders the stored message is in.
+async fn folders_of(db: &Db, header: &MessageHeader) -> Result<Vec<String>, Error> {
+    let (account_id, remote_id) = (header.account_id, header.remote_id.clone());
+    let labels = db
+        .run(move |c| db::message_label_ids(c, account_id, &remote_id))
+        .await?
+        .unwrap_or_default();
+    Ok(Folder::defaults()
+        .into_iter()
+        .filter(|f| f.contains(&labels))
+        .map(|f| f.id().to_string())
+        .collect())
 }
 
 /// A message with its body. Downloads the body once if the message was never opened; after
@@ -102,6 +186,39 @@ pub async fn message_get(
         gmail::download_body(app, db, sessions, &header).await
     })
     .await
+}
+
+/// Applies an action to a message: the labels change in SQLite at once, the change is recorded in
+/// the outbox, and a send to Gmail is started in the background. Returns the updated list row.
+/// Works offline and never waits for Gmail: the change reaches Gmail when it can (see
+/// `gmail/outbox.rs`). Takes no account lock, so it is never `busy`.
+pub async fn act_on_message(db: &Db, message_id: i64, action: Action) -> Result<MessageRow, Error> {
+    let labels = action.labels();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    db.run(move |c| db::enqueue_action(c, message_id, labels.add, labels.remove, now))
+        .await
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => {
+                Error::Other(format!("unknown message {message_id}"))
+            }
+            other => other.into(),
+        })
+}
+
+/// Archive, trash, star, mark read or unread, spam and their reverses, for one message. See
+/// [`act_on_message`].
+#[tauri::command]
+pub async fn message_act(
+    app: tauri::AppHandle,
+    db: State<'_, Db>,
+    message_id: i64,
+    action: Action,
+) -> Result<MessageRow, Error> {
+    let row = act_on_message(&db, message_id, action).await?;
+    gmail::outbox::send_in_background(&app, row.account_id);
+    Ok(row)
 }
 
 /// One search result: the list row and the excerpt to show under it.
@@ -251,6 +368,7 @@ pub async fn messages_search(
 }
 
 /// A page of messages from SQLite. `account_id: null` is the unified view of all accounts.
+/// `exclude_starred: true` leaves out starred messages, for the list under the Starred section.
 #[tauri::command]
 pub async fn messages_list(
     db: State<'_, Db>,
@@ -258,14 +376,21 @@ pub async fn messages_list(
     folder: String,
     cursor: Option<Cursor>,
     limit: Option<i64>,
+    exclude_starred: Option<bool>,
 ) -> Result<MessagePage, Error> {
     let folder = Folder::parse(&folder)?;
-    list_page(
+    let star = if exclude_starred == Some(true) {
+        StarFilter::Without
+    } else {
+        StarFilter::All
+    };
+    list_page_by_star(
         &db,
         account_id,
         &folder,
         cursor,
         limit.unwrap_or(DEFAULT_LIMIT),
+        star,
     )
     .await
 }
@@ -1374,5 +1499,305 @@ mod tests {
             "every full match is in"
         );
         assert!(rows[..300].iter().all(|p| !*p) && rows[300..].iter().all(|p| *p));
+    }
+
+    // ---- actions (Phase 5) ------------------------------------------------------------------
+
+    /// Account `a` with the labels actions use and Inbox messages `a5`, `a4`, `a3`.
+    async fn with_action_labels() -> (Db, i64) {
+        let (db, a, _) = seeded().await;
+        db.run(move |c| {
+            let labels: Vec<NewLabel> = ["STARRED", "UNREAD", "TRASH", "SPAM", "SENT"]
+                .iter()
+                .map(|id| NewLabel {
+                    remote_id: id.to_string(),
+                    name: id.to_string(),
+                    role: None,
+                })
+                .collect();
+            let mut all = vec![NewLabel {
+                remote_id: "INBOX".into(),
+                name: "INBOX".into(),
+                role: None,
+            }];
+            all.extend(labels);
+            db::sync_labels(c, a, &all)
+        })
+        .await
+        .unwrap();
+        (db, a)
+    }
+
+    #[tokio::test]
+    async fn an_action_changes_the_list_at_once_and_needs_no_network() {
+        let (db, _) = with_action_labels().await;
+        let inbox = Folder::inbox();
+        let id = id_of(&db, "a4").await;
+
+        let row = act_on_message(&db, id, Action::Archive).await.unwrap();
+        assert_eq!(row.id, id);
+        let page = list_page(&db, None, &inbox, None, 10).await.unwrap();
+        assert_eq!(
+            subjects(&page),
+            ["b6", "a5", "a3", "b2"],
+            "a4 left the Inbox"
+        );
+        let archive = list_page(&db, None, &Folder::Archive, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(subjects(&archive), ["a4"]);
+
+        let row = act_on_message(&db, id, Action::MoveToInbox).await.unwrap();
+        assert_eq!(row.id, id);
+        let page = list_page(&db, None, &inbox, None, 10).await.unwrap();
+        assert_eq!(subjects(&page), ["b6", "a5", "a4", "a3", "b2"]);
+        let waiting = db.run(|c| db::count_pending(c, None)).await.unwrap();
+        assert_eq!(
+            waiting, 0,
+            "archive then move to Inbox leaves nothing to send"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_action_leaves_the_message_in_the_state_the_plan_says() {
+        let (db, _) = with_action_labels().await;
+        let id = id_of(&db, "a5").await;
+
+        let starred = act_on_message(&db, id, Action::Star).await.unwrap();
+        assert!(starred.is_starred);
+        let unstarred = act_on_message(&db, id, Action::Unstar).await.unwrap();
+        assert!(!unstarred.is_starred);
+        let unread = act_on_message(&db, id, Action::MarkUnread).await.unwrap();
+        assert!(!unread.is_read);
+        let read = act_on_message(&db, id, Action::MarkRead).await.unwrap();
+        assert!(read.is_read);
+
+        act_on_message(&db, id, Action::Trash).await.unwrap();
+        let inbox = list_page(&db, None, &Folder::inbox(), None, 10)
+            .await
+            .unwrap();
+        assert!(
+            !subjects(&inbox).contains(&"a5"),
+            "trashed: not in the Inbox"
+        );
+        let trash = list_page(&db, None, &Folder::Label("TRASH".into()), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(subjects(&trash), ["a5"]);
+        act_on_message(&db, id, Action::Restore).await.unwrap();
+        let trash = list_page(&db, None, &Folder::Label("TRASH".into()), None, 10)
+            .await
+            .unwrap();
+        assert!(trash.rows.is_empty());
+        let archive = list_page(&db, None, &Folder::Archive, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            subjects(&archive),
+            ["a5"],
+            "restored without INBOX: in Archive until Gmail says"
+        );
+
+        act_on_message(&db, id, Action::Spam).await.unwrap();
+        let spam = list_page(&db, None, &Folder::Label("SPAM".into()), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(subjects(&spam), ["a5"]);
+        act_on_message(&db, id, Action::NotSpam).await.unwrap();
+        let inbox = list_page(&db, None, &Folder::inbox(), None, 10)
+            .await
+            .unwrap();
+        assert!(
+            subjects(&inbox).contains(&"a5"),
+            "not spam: back in the Inbox"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_trashed_from_sent_leaves_the_sent_list() {
+        let (db, a) = with_action_labels().await;
+        db.run(move |c| {
+            let mut m = message("s1", 9);
+            m.label_ids = vec!["SENT".into()];
+            db::upsert_messages(c, a, &[m])
+        })
+        .await
+        .unwrap();
+        let sent = Folder::Label("SENT".into());
+        assert_eq!(
+            subjects(&list_page(&db, None, &sent, None, 10).await.unwrap()),
+            ["s1"]
+        );
+
+        act_on_message(&db, id_of(&db, "s1").await, Action::Trash)
+            .await
+            .unwrap();
+
+        assert!(
+            list_page(&db, None, &sent, None, 10)
+                .await
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        let trash = list_page(&db, None, &Folder::Label("TRASH".into()), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(subjects(&trash), ["s1"]);
+    }
+
+    #[tokio::test]
+    async fn an_action_on_an_unknown_message_is_an_error_and_changes_nothing() {
+        let (db, _) = with_action_labels().await;
+        let result = act_on_message(&db, 9999, Action::Archive).await;
+        assert!(matches!(result, Err(Error::Other(m)) if m.contains("9999")));
+        assert_eq!(db.run(|c| db::count_pending(c, None)).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_action_is_recorded_for_sending_with_its_net_change() {
+        let (db, a) = with_action_labels().await;
+        let id = id_of(&db, "a3").await;
+        act_on_message(&db, id, Action::Star).await.unwrap();
+        act_on_message(&db, id, Action::Archive).await.unwrap();
+
+        let rows = db
+            .run(move |c| db::pending_for_account(c, a))
+            .await
+            .unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].remote_id, "a3");
+        assert_eq!(rows[0].change.add, ["STARRED"]);
+        assert_eq!(rows[0].change.remove, ["INBOX"]);
+    }
+
+    #[tokio::test]
+    async fn the_returned_row_serializes_like_a_list_row() {
+        let (db, _) = with_action_labels().await;
+        let row = act_on_message(&db, id_of(&db, "a5").await, Action::Star)
+            .await
+            .unwrap();
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(json["is_starred"], true);
+        assert_eq!(json["subject"], "a5");
+        assert!(json["account_id"].is_i64() && json["has_body"].is_boolean());
+    }
+
+    // ---- the Starred section and the folders of an opened message (Phase 5) -----------------
+
+    #[tokio::test]
+    async fn the_starred_section_lists_starred_mail_and_the_list_below_leaves_it_out() {
+        let (db, a) = with_action_labels().await;
+        for remote in ["a5", "a3"] {
+            act_on_message(&db, id_of(&db, remote).await, Action::Star)
+                .await
+                .unwrap();
+        }
+        let inbox = Folder::inbox();
+
+        let section = starred_section(&db, Some(a), &inbox).await.unwrap();
+        assert_eq!(
+            section
+                .rows
+                .iter()
+                .filter_map(|r| r.subject.as_deref())
+                .collect::<Vec<_>>(),
+            ["a5", "a3"]
+        );
+        assert_eq!(section.total, 2);
+        let rest = list_page_by_star(&db, None, &inbox, None, 10, StarFilter::Without)
+            .await
+            .unwrap();
+        assert_eq!(
+            subjects(&rest),
+            ["b6", "a4", "b2"],
+            "the starred two are only in the section"
+        );
+        let whole = list_page(&db, None, &inbox, None, 10).await.unwrap();
+        assert_eq!(whole.rows.len(), 5, "without the filter the list is whole");
+    }
+
+    #[tokio::test]
+    async fn there_is_no_starred_section_in_trash_and_spam_or_when_nothing_is_starred() {
+        let (db, a) = with_action_labels().await;
+        let id = id_of(&db, "a5").await;
+        act_on_message(&db, id, Action::Star).await.unwrap();
+        act_on_message(&db, id, Action::Trash).await.unwrap();
+        for label in ["TRASH", "SPAM"] {
+            let section = starred_section(&db, Some(a), &Folder::Label(label.into()))
+                .await
+                .unwrap();
+            assert_eq!(
+                section,
+                StarredSection {
+                    rows: vec![],
+                    total: 0
+                },
+                "{label}"
+            );
+        }
+        let none = starred_section(&db, Some(a), &Folder::inbox())
+            .await
+            .unwrap();
+        assert_eq!(none.total, 0);
+    }
+
+    #[tokio::test]
+    async fn the_starred_section_is_capped_but_counts_them_all() {
+        let (db, a) = with_action_labels().await;
+        db.run(move |c| {
+            let many: Vec<NewMessage> = (0..105)
+                .map(|i| {
+                    let mut m = message(&format!("s{i}"), 1000 + i);
+                    m.is_starred = true;
+                    m.label_ids = vec!["INBOX".into(), "STARRED".into()];
+                    m
+                })
+                .collect();
+            db::upsert_messages(c, a, &many)
+        })
+        .await
+        .unwrap();
+
+        let section = starred_section(&db, Some(a), &Folder::inbox())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (section.rows.len() as i64, section.total),
+            (STARRED_LIMIT, 105)
+        );
+        assert_eq!(
+            section.rows[0].subject.as_deref(),
+            Some("s104"),
+            "the newest first"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_opened_message_says_which_folders_it_is_in() {
+        let (db, _) = with_action_labels().await;
+        let id = id_of(&db, "a4").await;
+        store_body(&db, id).await;
+        let opened = |db: &Db| {
+            let db = db.clone();
+            async move {
+                open_message(&db, id, |_| async { Err::<(), _>(Error::Offline) })
+                    .await
+                    .unwrap()
+            }
+        };
+
+        assert_eq!(opened(&db).await.folders, ["INBOX"]);
+        act_on_message(&db, id, Action::Archive).await.unwrap();
+        assert_eq!(opened(&db).await.folders, ["ARCHIVE"]);
+        act_on_message(&db, id, Action::Trash).await.unwrap();
+        assert_eq!(opened(&db).await.folders, ["TRASH"]);
+        act_on_message(&db, id, Action::Restore).await.unwrap();
+        act_on_message(&db, id, Action::Spam).await.unwrap();
+        assert_eq!(opened(&db).await.folders, ["SPAM"]);
+        let json = serde_json::to_value(opened(&db).await).unwrap();
+        assert_eq!(json["folders"], serde_json::json!(["SPAM"]));
     }
 }

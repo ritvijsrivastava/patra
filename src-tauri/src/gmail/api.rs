@@ -15,6 +15,7 @@ use super::{
 use crate::db::{NewLabel, NewMessage};
 use futures_util::{StreamExt, stream};
 use log::{trace, warn};
+use reqwest::Method;
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     sync::{Mutex, MutexGuard},
@@ -152,32 +153,69 @@ impl Api {
         Ok(())
     }
 
-    /// GET `path` under the user's mailbox and decode the JSON body.
-    ///
-    /// - 401: the access token expired. Refresh it once and retry.
-    /// - 429 or a rate-limit 403: wait with exponential backoff, honoring `Retry-After`.
-    /// - 404: [`Error::NotFound`], the caller decides what that means.
+    /// GET `path` under the user's mailbox and decode the JSON body. See [`Api::send`].
     async fn get<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, &str)],
     ) -> Result<T, Error> {
+        Ok(self
+            .send(Method::GET, path, query, None)
+            .await?
+            .json()
+            .await?)
+    }
+
+    /// POST `body` (JSON, or none) to `path` and decode the JSON answer. See [`Api::send`].
+    async fn post<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<T, Error> {
+        Ok(self
+            .send(Method::POST, path, query, body)
+            .await?
+            .json()
+            .await?)
+    }
+
+    /// Sends one request under the user's mailbox and returns the successful response.
+    ///
+    /// - 401: the access token expired. Refresh it once and retry.
+    /// - 403 for a missing scope: [`Error::NeedsScope`].
+    /// - 429 or a rate-limit 403: wait with exponential backoff, honoring `Retry-After`. Gmail
+    ///   rejected the request, so repeating a change is safe.
+    /// - 404: [`Error::NotFound`], the caller decides what that means.
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&serde_json::Value>,
+    ) -> Result<reqwest::Response, Error> {
         let url = format!("{}/{path}", self.base);
         let mut retries = 0;
         let mut refreshed = false;
         loop {
             self.pace().await;
-            trace!("GET {path}");
-            let resp = self
+            trace!("{method} {path}");
+            let mut request = self
                 .http
-                .get(&url)
+                .request(method.clone(), &url)
                 .query(query)
-                .bearer_auth(self.token())
-                .send()
-                .await?;
+                .bearer_auth(self.token());
+            if let Some(body) = body {
+                request = request.json(body);
+            } else if method == Method::POST {
+                // Google answers 411 to a POST without Content-Length, and reqwest leaves the
+                // header out when there is no body.
+                request = request.header(reqwest::header::CONTENT_LENGTH, "0");
+            }
+            let resp = request.send().await?;
             let status = resp.status();
             if status.is_success() {
-                return Ok(resp.json().await?);
+                return Ok(resp);
             }
             let retry_after = resp
                 .headers()
@@ -192,6 +230,10 @@ impl Api {
                     refreshed = true;
                 }
                 401 => return Err(Error::NeedsLogin),
+                403 if is_insufficient_scope(&body) => {
+                    warn!("Gmail API 403 on {path}: {}", error_message(&body));
+                    return Err(Error::NeedsScope);
+                }
                 404 => return Err(Error::NotFound),
                 400 => {
                     warn!("Gmail API 400 on {path}: {}", error_message(&body));
@@ -440,6 +482,93 @@ impl Api {
     }
 }
 
+/// Most message ids `messages.batchModify` accepts in one call.
+pub const BATCH_MODIFY_MAX_IDS: usize = 1000;
+
+/// What `messages.modify`, `trash` and `untrash` answer, trimmed by [`CHANGE_FIELDS`].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LabelsAfter {
+    /// Gmail leaves the field out when the message has no labels left.
+    #[serde(default)]
+    label_ids: Vec<String>,
+}
+
+/// Trims a change answer to the labels the message has now.
+const CHANGE_FIELDS: &str = "id,labelIds";
+
+impl Api {
+    /// Adds and removes labels on one message (`messages.modify`, 5 quota units). Returns the
+    /// labels the message has afterwards. `NotFound` when Gmail no longer has the message.
+    pub async fn modify_labels(
+        &self,
+        remote_id: &str,
+        add: &[String],
+        remove: &[String],
+    ) -> Result<Vec<String>, Error> {
+        let body = serde_json::json!({ "addLabelIds": add, "removeLabelIds": remove });
+        let answer: LabelsAfter = self
+            .post(
+                &format!("messages/{remote_id}/modify"),
+                &[("fields", CHANGE_FIELDS)],
+                Some(&body),
+            )
+            .await?;
+        Ok(answer.label_ids)
+    }
+
+    /// Adds and removes the same labels on up to [`BATCH_MODIFY_MAX_IDS`] messages in one call
+    /// (`messages.batchModify`, 50 quota units). Gmail answers with an empty body, so the
+    /// resulting labels are not known. UNVERIFIED: how it fails when one id is bad (the plan
+    /// assumes the whole call is rejected).
+    pub async fn batch_modify_labels(
+        &self,
+        remote_ids: &[String],
+        add: &[String],
+        remove: &[String],
+    ) -> Result<(), Error> {
+        if remote_ids.is_empty() {
+            return Ok(());
+        }
+        if remote_ids.len() > BATCH_MODIFY_MAX_IDS {
+            return Err(Error::Other(format!(
+                "a batch can change at most {BATCH_MODIFY_MAX_IDS} messages, got {}",
+                remote_ids.len()
+            )));
+        }
+        let body = serde_json::json!({
+            "ids": remote_ids,
+            "addLabelIds": add,
+            "removeLabelIds": remove,
+        });
+        self.send(Method::POST, "messages/batchModify", &[], Some(&body))
+            .await?;
+        Ok(())
+    }
+
+    /// Moves one message to Trash (`messages.trash`, 5 units). Returns its labels afterwards.
+    pub async fn trash(&self, remote_id: &str) -> Result<Vec<String>, Error> {
+        self.move_trash(remote_id, "trash").await
+    }
+
+    /// Takes one message out of Trash (`messages.untrash`, 5 units). Returns its labels
+    /// afterwards. UNVERIFIED: which labels Gmail leaves on it.
+    pub async fn untrash(&self, remote_id: &str) -> Result<Vec<String>, Error> {
+        self.move_trash(remote_id, "untrash").await
+    }
+
+    async fn move_trash(&self, remote_id: &str, verb: &str) -> Result<Vec<String>, Error> {
+        let answer: LabelsAfter = self
+            .post(
+                &format!("messages/{remote_id}/{verb}"),
+                &[("fields", CHANGE_FIELDS)],
+                None,
+            )
+            .await?;
+        Ok(answer.label_ids)
+    }
+}
+
 #[cfg(test)]
 impl Api {
     /// Points the client at a fake server and removes the pacing delay.
@@ -564,12 +693,29 @@ fn quota_limit_note(body: &str) -> String {
         })
 }
 
+/// True when a 403 body says the token lacks the scope for the call. UNVERIFIED against real
+/// Gmail: Google's usual body has `errors[].reason = "insufficientPermissions"` and
+/// `details[].reason = "ACCESS_TOKEN_SCOPE_INSUFFICIENT"`; either one counts.
+fn is_insufficient_scope(body: &str) -> bool {
+    let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let error = &value["error"];
+    let listed = |field: &str, reason: &str| {
+        error[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["reason"].as_str() == Some(reason))
+    };
+    listed("errors", "insufficientPermissions")
+        || listed("details", "ACCESS_TOKEN_SCOPE_INSUFFICIENT")
+}
+
 /// The `error.message` of a Gmail error body, or the whole body if it has none.
 fn error_message(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|v| v["error"]["message"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| body.to_string())
+        .unwrap_or_else(|| body.chars().take(200).collect())
 }
 
 #[cfg(test)]
@@ -596,6 +742,188 @@ mod tests {
         assert!(requests[0].starts_with("/messages/m1?"), "{requests:?}");
         assert!(requests[0].contains("format=full"), "{requests:?}");
         assert!(requests[0].contains("fields=id%2Cpayload"), "{requests:?}");
+    }
+
+    fn ids(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn modify_posts_the_label_changes_and_returns_the_labels_now() {
+        let server =
+            mock::serve(|_| (200, r#"{"id":"m1","labelIds":["STARRED","UNREAD"]}"#.into())).await;
+        let labels = mock::api(&server)
+            .modify_labels("m1", &ids(&["STARRED"]), &ids(&["INBOX"]))
+            .await
+            .unwrap();
+        assert_eq!(labels, ["STARRED", "UNREAD"]);
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "POST");
+        assert!(
+            calls[0].target.starts_with("/messages/m1/modify?"),
+            "{calls:?}"
+        );
+        assert!(
+            calls[0].target.contains("fields=id%2ClabelIds"),
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls[0].body,
+            serde_json::json!({"addLabelIds": ["STARRED"], "removeLabelIds": ["INBOX"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn modify_answers_no_labels_when_gmail_leaves_the_field_out() {
+        let server = mock::serve(|_| (200, r#"{"id":"m1"}"#.into())).await;
+        let labels = mock::api(&server)
+            .modify_labels("m1", &[], &ids(&["INBOX"]))
+            .await
+            .unwrap();
+        assert!(labels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn trash_and_untrash_post_without_a_body_and_return_the_labels() {
+        let server = mock::serve(|t| {
+            let labels = if t.contains("/untrash") {
+                r#"["UNREAD"]"#
+            } else {
+                r#"["TRASH"]"#
+            };
+            (200, format!(r#"{{"id":"m1","labelIds":{labels}}}"#))
+        })
+        .await;
+        let api = mock::api(&server);
+        assert_eq!(api.trash("m1").await.unwrap(), ["TRASH"]);
+        assert_eq!(api.untrash("m1").await.unwrap(), ["UNREAD"]);
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls[0].method, "POST");
+        assert!(
+            calls[0].target.starts_with("/messages/m1/trash?"),
+            "{calls:?}"
+        );
+        assert!(
+            calls[1].target.starts_with("/messages/m1/untrash?"),
+            "{calls:?}"
+        );
+        assert!(calls.iter().all(|c| c.body.is_null()), "{calls:?}");
+        // Google answers 411 Length Required to a POST that has no Content-Length.
+        assert!(
+            calls.iter().all(|c| c.content_length == Some(0)),
+            "a bodiless POST must say Content-Length: 0: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_modify_posts_every_id_and_accepts_an_empty_answer() {
+        let server = mock::serve(|_| (200, String::new())).await;
+        mock::api(&server)
+            .batch_modify_labels(&ids(&["a", "b"]), &[], &ids(&["INBOX"]))
+            .await
+            .unwrap();
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].method, "POST");
+        assert_eq!(calls[0].target, "/messages/batchModify");
+        assert_eq!(
+            calls[0].body,
+            serde_json::json!({"ids": ["a", "b"], "addLabelIds": [], "removeLabelIds": ["INBOX"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_batch_sends_nothing_and_an_oversized_one_is_refused() {
+        let server = mock::serve(|_| (200, String::new())).await;
+        let api = mock::api(&server);
+        api.batch_modify_labels(&[], &[], &ids(&["INBOX"]))
+            .await
+            .unwrap();
+        let too_many: Vec<String> = (0..=BATCH_MODIFY_MAX_IDS).map(|i| i.to_string()).collect();
+        let refused = api
+            .batch_modify_labels(&too_many, &[], &ids(&["INBOX"]))
+            .await;
+        assert!(matches!(refused, Err(Error::Other(_))));
+        assert!(server.calls.lock().unwrap().is_empty());
+        let exact: Vec<String> = (0..BATCH_MODIFY_MAX_IDS).map(|i| i.to_string()).collect();
+        api.batch_modify_labels(&exact, &[], &ids(&["INBOX"]))
+            .await
+            .unwrap();
+        assert_eq!(server.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_change_to_a_message_gmail_no_longer_has_is_not_found() {
+        let server = mock::serve(|_| (404, "{}".into())).await;
+        let api = mock::api(&server);
+        assert!(matches!(
+            api.modify_labels("gone", &[], &ids(&["UNREAD"])).await,
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(api.trash("gone").await, Err(Error::NotFound)));
+        assert!(matches!(
+            api.batch_modify_labels(&ids(&["gone"]), &[], &ids(&["UNREAD"]))
+                .await,
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_change_with_a_read_only_token_is_needs_scope() {
+        let body = r#"{"error":{"code":403,"errors":[{"reason":"insufficientPermissions"}]}}"#;
+        let server = mock::serve(move |_| (403, body.into())).await;
+        let api = mock::api(&server);
+        assert!(matches!(api.trash("m1").await, Err(Error::NeedsScope)));
+        assert!(matches!(
+            api.modify_labels("m1", &[], &ids(&["UNREAD"])).await,
+            Err(Error::NeedsScope)
+        ));
+        assert_eq!(server.calls.lock().unwrap().len(), 2, "never retried");
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_change_is_retried_with_the_same_body() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let server =
+            mock::serve(
+                move |_| match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => (429, "{}".into()),
+                    _ => (200, r#"{"id":"m1","labelIds":[]}"#.into()),
+                },
+            )
+            .await;
+        mock::api(&server)
+            .modify_labels("m1", &[], &ids(&["UNREAD"]))
+            .await
+            .unwrap();
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].body, calls[1].body);
+        assert_eq!(
+            calls[1].body["removeLabelIds"],
+            serde_json::json!(["UNREAD"])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_change_with_an_expired_token_refreshes_and_posts_again() {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let server = mock::serve(move |t| match t {
+            "/token" => (200, r#"{"access_token":"fresh"}"#.into()),
+            _ if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 => (401, "{}".into()),
+            _ => (200, r#"{"id":"m1","labelIds":["STARRED"]}"#.into()),
+        })
+        .await;
+        let labels = mock::api(&server)
+            .modify_labels("m1", &ids(&["STARRED"]), &[])
+            .await
+            .unwrap();
+        assert_eq!(labels, ["STARRED"]);
+        let calls = server.calls.lock().unwrap();
+        let targets: Vec<_> = calls.iter().map(|c| c.method.as_str()).collect();
+        assert_eq!(targets, ["POST", "POST", "POST"]);
+        assert_eq!(calls[0].body, calls[2].body);
     }
 
     #[tokio::test]
@@ -651,6 +979,11 @@ mod tests {
 
     #[test]
     fn error_message_is_extracted_or_falls_back_to_the_body() {
+        assert_eq!(
+            error_message(&"x".repeat(5000)).len(),
+            200,
+            "a long page is cut for the log"
+        );
         assert_eq!(
             error_message(r#"{"error":{"code":403,"message":"Quota exceeded"}}"#),
             "Quota exceeded"
@@ -750,7 +1083,7 @@ mod tests {
         let server = mock::serve(|_| {
             (
                 403,
-                r#"{"error":{"errors":[{"reason":"insufficientPermissions"}]}}"#.into(),
+                r#"{"error":{"errors":[{"reason":"accessNotConfigured"}]}}"#.into(),
             )
         })
         .await;
@@ -759,6 +1092,28 @@ mod tests {
             Err(Error::Other(_))
         ));
         assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_403_for_a_missing_scope_is_needs_scope_and_is_not_retried() {
+        for body in [
+            r#"{"error":{"code":403,"errors":[{"reason":"insufficientPermissions"}]}}"#,
+            r#"{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#,
+        ] {
+            let server = mock::serve(move |_| (403, body.into())).await;
+            let result = mock::api(&server).labels().await;
+            assert!(matches!(result, Err(Error::NeedsScope)), "{body}");
+            assert_eq!(server.requests.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn only_a_scope_error_body_counts_as_insufficient_scope() {
+        assert!(!is_insufficient_scope("not json"));
+        assert!(!is_insufficient_scope("{}"));
+        assert!(!is_insufficient_scope(
+            r#"{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}"#
+        ));
     }
 
     #[tokio::test]

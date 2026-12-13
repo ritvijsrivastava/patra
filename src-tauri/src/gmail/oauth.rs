@@ -13,7 +13,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";
+/// Read, label changes, trash and untrash. Cannot send mail or delete it permanently (ADR-038).
+const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn random_b64(bytes: usize) -> Result<String, Error> {

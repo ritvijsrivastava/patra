@@ -5,7 +5,8 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 /** Rust sends every error as `{ kind, message }`. */
 export type AppError = {
-  kind: "offline" | "needs_login" | "busy" | "not_found" | "wrong_account" | "other";
+  kind:
+    "offline" | "needs_login" | "needs_scope" | "busy" | "not_found" | "wrong_account" | "other";
   message: string;
 };
 
@@ -55,6 +56,22 @@ export type MessageRow = {
 
 export type MessagePage = { rows: MessageRow[]; next: Cursor | null };
 
+/** The Starred section: the newest starred messages of a folder, and how many there are in all. */
+export type StarredSection = { rows: MessageRow[]; total: number };
+
+/** What the user can do to a message. Each is a label change that Gmail hears of later. */
+export type Action =
+  | "archive"
+  | "move_to_inbox"
+  | "trash"
+  | "restore"
+  | "spam"
+  | "not_spam"
+  | "star"
+  | "unstar"
+  | "mark_read"
+  | "mark_unread";
+
 export type MessageHeader = {
   id: number;
   account_id: number;
@@ -97,9 +114,30 @@ export type StoredBody = {
   attachments: StoredAttachment[];
 };
 
-export type MessageView = { header: MessageHeader; body: StoredBody };
+export type MessageView = {
+  header: MessageHeader;
+  body: StoredBody;
+  /** Ids of the folders the message is in now (`INBOX`, `ARCHIVE`, `SENT`, `DRAFT`, `SPAM`, `TRASH`). */
+  folders: string[];
+};
 
 export type SyncProgress = { account_id: number; stored: number };
+
+/**
+ * One account's outbox: label changes (archive, trash, star, ...) that Gmail has not confirmed
+ * yet. Also the payload of the `gmail-outbox` event.
+ */
+export type OutboxStatus = {
+  account_id: number;
+  /** Changes waiting to be sent. */
+  pending: number;
+  /** A send is running. */
+  sending: boolean;
+  /** Why the last send stopped. The changes stay in the outbox. */
+  error: { kind: AppError["kind"]; message: string } | null;
+  /** Reasons of the changes the last send gave up on. */
+  dropped: string[];
+};
 
 /** Turns whatever a rejected `invoke` carries into an `AppError`. */
 export function toAppError(e: unknown): AppError {
@@ -112,12 +150,23 @@ export function toAppError(e: unknown): AppError {
 // Local only (SQLite and keystore): works offline.
 export const accountsList = () => invoke<Account[]>("accounts_list");
 
+// `excludeStarred` leaves starred messages out: it is the list under the Starred section.
 export const listMessages = (
   accountId: number | null,
   folder: string,
   cursor: Cursor | null,
   limit?: number,
-) => invoke<MessagePage>("messages_list", { accountId, folder, cursor, limit });
+  excludeStarred?: boolean,
+) => invoke<MessagePage>("messages_list", { accountId, folder, cursor, limit, excludeStarred });
+
+// Local only. Empty for Trash and Spam. At most 100 rows; `total` counts them all.
+export const listStarred = (accountId: number | null, folder: string) =>
+  invoke<StarredSection>("messages_starred", { accountId, folder });
+
+// Local only, and never waits for Gmail: the labels change in SQLite at once and the change is
+// sent later. Resolves with the updated list row.
+export const actOnMessage = (messageId: number, action: Action) =>
+  invoke<MessageRow>("message_act", { messageId, action });
 
 // Local for a message opened before. The first time it needs the network and can reject with
 // `{ kind: "offline" }` or `{ kind: "needs_login" }`.
@@ -161,11 +210,21 @@ export const login = (accountId?: number) => invoke<Account>("gmail_login", { ac
 export const syncAccounts = (accountIds: number[], folder: string) =>
   invoke<SyncReport[]>("gmail_sync", { accountIds, folder });
 
+// Local only (SQLite and memory): how many changes wait, and what the last send did.
+export const outboxStatus = () => invoke<OutboxStatus[]>("outbox_status");
+
+// Sends the waiting changes of these accounts now and resolves when the sends have finished.
+// A failure is in the returned status, not a rejection.
+export const outboxSendNow = (accountIds: number[]) =>
+  invoke<OutboxStatus[]>("outbox_send_now", { accountIds });
+
 // Deletes the account and its local mail.
 export const logout = (accountId: number) => invoke<void>("gmail_logout", { accountId });
 
 // Events pushed by Rust.
 export const onAuthUrl = (handler: (url: string) => void): Promise<UnlistenFn> =>
   listen<string>("gmail-auth-url", (e) => handler(e.payload));
+export const onOutbox = (handler: (s: OutboxStatus) => void): Promise<UnlistenFn> =>
+  listen<OutboxStatus>("gmail-outbox", (e) => handler(e.payload));
 export const onSyncProgress = (handler: (p: SyncProgress) => void): Promise<UnlistenFn> =>
   listen<SyncProgress>("gmail-sync-progress", (e) => handler(e.payload));

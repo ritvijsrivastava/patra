@@ -1,10 +1,12 @@
 //! Gmail account: sign-in, session restore, sign-out, and sync.
 
+pub mod action;
 pub mod api;
 pub mod config;
 pub mod folder;
 pub mod mime;
 pub mod oauth;
+pub mod outbox;
 mod rate_limit;
 pub mod secrets;
 pub mod session;
@@ -45,6 +47,9 @@ pub enum Error {
     Offline,
     /// A sync or sign-out is already running for this account.
     Busy,
+    /// Gmail answered 403 because the saved sign-in lacks the permission to change mail (it was
+    /// granted before Phase 5, with `gmail.readonly`). Signing in again asks for the new scope.
+    NeedsScope,
     /// Gmail answered 400. Internal: callers turn it into a more specific error.
     BadRequest,
     /// Gmail rejected a saved `pageToken`. Internal: `sync_folder` restarts from page one.
@@ -65,6 +70,7 @@ impl Error {
             Error::NotFound => "not_found",
             Error::Offline => "offline",
             Error::Busy => "busy",
+            Error::NeedsScope => "needs_scope",
             Error::WrongAccount { .. } => "wrong_account",
             Error::BadRequest | Error::InvalidPageToken | Error::Other(_) => "other",
         }
@@ -82,6 +88,9 @@ impl fmt::Display for Error {
             ),
             Error::Busy => {
                 f.write_str("A sync or sign-out is already running for this account.")
+            }
+            Error::NeedsScope => {
+                f.write_str("Patra needs permission to change mail. Sign in again.")
             }
             Error::BadRequest => f.write_str("Gmail rejected the request (HTTP 400)"),
             Error::InvalidPageToken => f.write_str("Gmail rejected the saved page token"),
@@ -632,7 +641,12 @@ pub async fn gmail_sync(
     let tasks = ids
         .into_iter()
         .map(|id| sync_one(&app, &db, &sessions, &locks, id, &folder));
-    Ok(futures_util::future::join_all(tasks).await)
+    let reports = futures_util::future::join_all(tasks).await;
+    // Changes that waited for the network can go out now. Nothing waits for this.
+    for report in reports.iter().filter(|r| r.ok) {
+        outbox::send_in_background(&app, report.account_id);
+    }
+    Ok(reports)
 }
 
 /// Signs out one account and deletes it and all its local mail.
@@ -678,6 +692,7 @@ mod tests {
         for (error, kind) in [
             (Error::NeedsLogin, "needs_login"),
             (Error::Busy, "busy"),
+            (Error::NeedsScope, "needs_scope"),
             (Error::NotFound, "not_found"),
         ] {
             assert_eq!(serde_json::to_value(error).unwrap()["kind"], kind);

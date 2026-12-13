@@ -11,16 +11,20 @@ Registered in `lib.rs` (`generate_handler!`). All are `async` and return a Promi
 | Command | Defined in | JS args | Resolves with | Network? | Side effects |
 |---|---|---|---|---|---|
 | `accounts_list` | `gmail/mod.rs` | none | `Account[]` | **No** (SQLite + keystore) | none |
-| `messages_list` | `mail.rs` | `{ accountId: number \| null, folder: string, cursor: Cursor \| null, limit?: number }` | `MessagePage` | **No** (SQLite) | none |
+| `messages_list` | `mail.rs` | `{ accountId: number \| null, folder: string, cursor: Cursor \| null, limit?: number, excludeStarred?: boolean }` | `MessagePage` | **No** (SQLite) | none. `excludeStarred: true` leaves starred messages out (the list under the Starred section); the cursor is unchanged |
+| `messages_starred` | `mail.rs` | `{ accountId: number \| null, folder: string }` | `StarredSection` | **No** (SQLite) | none. The newest 100 starred messages of the folder and scope, and the total. Empty for `TRASH` and `SPAM` |
 | `messages_search` | `mail.rs` | `{ accountId: number \| null, query: string, order: "best" \| "newest" \| "oldest", next?: SearchNext, limit?: number }` | `SearchPage` | **No** (SQLite) | none. The query text is never logged |
 | `message_get` | `mail.rs` | `{ messageId: number }` | `MessageView` | **Only the first time** a message is opened | Downloads the body (`format=full`), sanitizes it, stores it in `message_bodies`/`attachments`. A stored message needs no network. May set the needs-login flag. Takes no account lock, so it works while that account syncs |
+| `message_act` | `mail.rs` | `{ messageId: number, action: Action }` | `MessageRow` (the updated list row) | **No** | Changes the message's labels in SQLite at once and records the change in `pending_actions`; starts a background send to Gmail. Works offline. Never `busy`. Errors: `other` (unknown message) |
+| `outbox_status` | `gmail/outbox.rs` | none | `OutboxStatus[]` (one per account) | **No** | none |
+| `outbox_send_now` | `gmail/outbox.rs` | `{ accountIds: number[] }` | `OutboxStatus[]` | Yes | Sends the waiting changes of those accounts and waits. A failure is in the status (`error`), not a rejection. Used by "Send now" and when the browser says the network is back |
 | `open_link` | `links.rs` | `{ url: string }` | `void` | No | Opens the link in the system browser (`xdg-open` on Linux). Accepts only `http`, `https` (with a host) and `mailto`; anything else is `other` (HTTP 400 style `BadRequest`). Not supported off Linux yet (returns an error; see KI-10) |
 | `gmail_refresh` | `gmail/mod.rs` | `{ accountId }` | `Account` | Yes | Stores the latest Inbox size; sets or clears the needs-login flag |
 | `gmail_login` | `gmail/mod.rs` | `{ accountId?: number }` | `Account` | Yes | Opens the browser, listens on `127.0.0.1:<port>`, writes account row + keystore entry, caches the session. Emits `gmail-auth-url`. One at a time (`Busy` otherwise). With `accountId` it renews that account: Google preselects it and a different account is rejected with `wrong_account` before anything is saved. |
 | `gmail_sync` | `gmail/mod.rs` | `{ accountIds: number[], folder: string }` | `SyncReport[]` | Yes | Syncs labels and the folder for each account **in parallel**. Emits `gmail-sync-progress`. |
 | `gmail_logout` | `gmail/mod.rs` | `{ accountId }` | `void` | Yes (revoke, best effort) | Revokes the token, clears the keystore entry, deletes the account and all its local data, drops the session. |
 
-Injected parameters (never sent by JS): `app: AppHandle`, `db: State<Db>`, `sessions: State<Sessions>`, `locks: State<AccountLocks>`, `login: State<LoginLock>`.
+Injected parameters (never sent by JS): `app: AppHandle`, `db: State<Db>`, `sessions: State<Sessions>`, `locks: State<AccountLocks>`, `login: State<LoginLock>`, `outbox: State<Outbox>`.
 
 Removed: `gmail_status` (replaced by `accounts_list` for local state and `gmail_refresh` for network state).
 
@@ -37,7 +41,17 @@ Removed: `gmail_status` (replaced by `accounts_list` for local state and `gmail_
 TypeScript (`src/lib/api.ts`), mirroring Rust:
 
 ```ts
-type AppError = { kind: "offline" | "needs_login" | "busy" | "not_found" | "wrong_account" | "other"; message: string };
+type Action = "archive" | "move_to_inbox" | "trash" | "restore" | "spam" | "not_spam" | "star" | "unstar" | "mark_read" | "mark_unread";
+
+type OutboxStatus = {
+  account_id: number;
+  pending: number;                 // changes waiting to be sent
+  sending: boolean;                // a send is running
+  error: { kind: string; message: string } | null; // why the last send stopped: offline, needs_login, needs_scope, ...
+  dropped: string[];               // reasons of changes the last send gave up on ("N changes could not be saved")
+};
+
+type AppError = { kind: "offline" | "needs_login" | "needs_scope" | "busy" | "not_found" | "wrong_account" | "other"; message: string };
 
 type Folder = { id: string; name: string; synced: boolean; stored: number };
 type AuthState = "ok" | "needs_login" | "keystore_unavailable";
@@ -79,7 +93,12 @@ type StoredBody = {
   fetched_at: number;              // ms since epoch
   attachments: StoredAttachment[]; // names and sizes only; no download yet
 };
-type MessageView = { header: MessageHeader; body: StoredBody };
+type MessageView = {
+  header: MessageHeader; body: StoredBody;
+  folders: string[];               // ids of the folders the message is in now; the UI offers the actions that fit them
+};
+
+type StarredSection = { rows: MessageRow[]; total: number }; // total counts all, also past the 100 rows
 
 type SearchOrder = "best" | "newest" | "oldest";
 // Where the next page starts. Pass the previous page's `next` back unchanged, with the same
@@ -121,9 +140,10 @@ Rust: `AuthState`, `AccountView` (sent as `Account`), `FolderInfo`, `SyncReport`
 | Event | Payload | Emitted from | Meaning |
 |---|---|---|---|
 | `gmail-auth-url` | `string` (URL) | `gmail_login` | Sign-in link, shown as fallback if the browser did not open. |
+| `gmail-outbox` | `OutboxStatus` | `gmail/outbox.rs` (`send_account`) | A send started or ended, or an error was cleared. The status of one account |
 | `gmail-sync-progress` | `{ account_id: number, stored: number }` | closure in `sync_account`, called by `sync::store_batches` | Messages of that account stored on this device (all folders), after each batch. With parallel syncs, events of different accounts interleave. |
 
-JS: `onAuthUrl` and `onSyncProgress` in `src/lib/api.ts`. Events need no registration on the Rust side.
+JS: `onAuthUrl`, `onSyncProgress` and (step 5 and 6) `onOutbox` in `src/lib/api.ts`. Events need no registration on the Rust side.
 
 ## 4. Errors
 
@@ -133,6 +153,7 @@ A rejection is an object `{ kind, message }` (supersedes plain strings, ADR-029)
 |---|---|---|
 | `offline` | Google could not be reached (connect failure, DNS, timeout). Message: "You're not connected to the internet. Mail stored on this device is still available." | Show the offline banner; keep local data. |
 | `needs_login` | Sign-in missing or rejected. | Show "Sign in again" for that account. |
+| `needs_scope` | Gmail refused a change because the saved sign-in has only the read-only permission (granted before Phase 5). Message: "Patra needs permission to change mail. Sign in again." | Show "Sign in again" for that account. |
 | `busy` | A sync or sign-out is already running for the account, or a sign-in is already open. | Show the message. |
 | `not_found` | Gmail no longer has the item. Rarely reaches the UI. | Show the message. |
 | `wrong_account` | "Sign in again" was completed with a different Google account than the one being renewed. Nothing was saved. | Show the message (it says which account to choose, or to use + Add account). |

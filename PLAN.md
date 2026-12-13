@@ -78,6 +78,7 @@ sync_state(
 - Indexes are declared by hand. Without foreign keys nothing creates them implicitly.
 - Not in Phase 2, added by a new migration when needed: `accounts.sync_window_days` (sync window setting), `message_search` FTS5 (Phase 4). Done in Phase 3 (schema V3): `message_bodies` and `attachments` (metadata); `messages.body_state` was not needed, a body row is the state.
 - FTS5 tokenizer (Phase 4): changed to `trigram` (substring matching, case and accents ignored) at the user's request; terms under 3 characters are ignored. See ADR-036 (this line used to say `unicode61`, no trigram).
+- Done in Phase 5 (schema V5): `pending_actions`, the outbox of label changes that Gmail has not confirmed yet (one row per message; no foreign keys). See docs/database.md and ADR-039.
 - Attachments are never stored locally. Fetch on demand.
 
 ### Integrity rules (replace foreign keys)
@@ -86,7 +87,7 @@ sync_state(
 3. `delete_labels(account_id, ids)` removes `message_labels` rows for those labels, then the labels, in one transaction.
 4. `delete_account(account_id)` removes `message_labels`, `messages`, `labels`, `sync_state`, then the account, in one transaction. It also removes the keystore entry.
 5. Inserts check the parent exists inside the same transaction (account for labels and messages, message and label for `message_labels`).
-6. Reconcile ends with an orphan sweep: delete `message_labels` rows whose message or label is missing. It logs a warning if it removes anything, since that means a bug.
+6. Reconcile ends with an orphan sweep: delete `message_labels` rows whose message or label is missing, and `pending_actions` rows whose message is gone (Phase 5 outbox; `delete_account` and `delete_messages` remove them too). It logs a warning if it removes anything, since that means a bug.
 7. A test creates data, runs each delete function, and asserts no orphan rows remain.
 
 ### `sync_state`
@@ -169,7 +170,7 @@ Header fetching:
 - Bring-your-own Google Cloud OAuth client. No credentials in the repo.
 - Desktop: "Desktop app" client type, loopback redirect, PKCE. Tokens in OS keystore.
 - Keystore entry is keyed `gmail:<account_id>`. The account row is created right after OAuth succeeds, then tokens are stored under its id.
-- Scope: `gmail.readonly` first. Adding `gmail.modify` and `gmail.send` later needs re-consent.
+- Scope: `gmail.modify` since Phase 5 (it was `gmail.readonly` before; every account had to sign in again, see docs/plans/phase-5-actions.md and ADR-038). `gmail.send` comes with compose.
 - Users publish their own consent screen as "In production" (unverified) to avoid 7-day token expiry.
 - README has a step-by-step Google Cloud setup guide (done in phase 1).
 - UNVERIFIED: Android OAuth flow (Android client type with custom scheme and signing SHA-1, versus loopback). Plan to test after Phase 3.
@@ -201,13 +202,14 @@ Header fetching:
 3. DONE (tested by the user in the built app). Reading: message view, bodies, sanitized HTML, images blocked, strict CSP. See docs/plans/phase-3-message-view.md and ADR-035. Originally: message view, bodies, sanitized HTML, images blocked. (3 to 4 days) The read-only message list (flat, unified or per account, paged) was pulled forward earlier; rows were not clickable.
 4. DONE (tested by the user in the built app). Search: FTS5 trigram index over header text and opened bodies, search box, three orders, excerpts. See docs/plans/phase-4-search.md and ADR-036. Originally: bodies in window, FTS5 index, search box. (2 days)
 
+5. BUILT (tested with a fake Gmail server and in Chromium; not yet run against real Gmail). Actions: archive and move to Inbox, move to Trash and restore, star and unstar, mark read and unread (also on open), mark as spam and not spam, and a Starred section at the top of the list. Needs `gmail.modify`. Works offline: actions apply locally and go through an outbox (`pending_actions`, schema V5) that sends them when online, in batches (`messages.batchModify`) when 10 or more share a change. Not included: permanent delete, multi-select. See docs/plans/phase-5-actions.md. (about 29 hours, 4 days)
+
 Estimates assume one developer working full days.
 
 ## Later (not designed yet)
-- Actions: archive, delete, star, mark read.
 - Compose and send (`mail-builder` or `lettre`; Gmail `messages.send`).
 - Fastmail JMAP (extract provider trait here).
-- Outbox and offline compose.
+- Offline compose (the Phase 5 outbox covers label changes only).
 - Android background sync and notifications.
 - Multi-account polish, threading view details, dark mode for email HTML.
 - Gmail batch endpoint for header fetching.

@@ -3,7 +3,7 @@
 A local-first email client for Linux and Android, built with Tauri (Rust) and SvelteKit.
 Gmail first, Fastmail (JMAP) later. Design notes are in [PLAN.md](PLAN.md). Architecture, schema, data flow and decisions are in [docs/](docs/README.md).
 
-Status: early development. On Linux you can sign in with one or more Gmail accounts, sync message headers into a local SQLite database, browse them in a list (all accounts together, or one account), and open a message in a reading pane next to the list. The first time you open a message its body is downloaded and stored; after that it opens offline. HTML mail is sanitized and shown in a sandbox with remote images blocked until you press Load images. You can search all stored mail (pieces of words, accents and case ignored, `from:` `to:` `subject:` filters, best match, newest or oldest first); full text covers the messages you opened. Not yet: attachment download, `cid:` images, actions.
+Status: early development. On Linux you can sign in with one or more Gmail accounts, sync message headers into a local SQLite database, browse them in a list (all accounts together, or one account), and open a message in a reading pane next to the list. The first time you open a message its body is downloaded and stored; after that it opens offline. HTML mail is sanitized and shown in a sandbox with remote images blocked until you press Load images. You can search all stored mail (pieces of words, accents and case ignored, `from:` `to:` `subject:` filters, best match, newest or oldest first); full text covers the messages you opened. You can archive, move to Trash and restore, star, mark read or unread, and mark as spam from the reading pane; starred mail is pinned in a Starred section. Actions work offline: they change the local copy at once and are sent to Gmail when the connection is back. Not yet: attachment download, `cid:` images, permanent delete, selecting many messages, keyboard shortcuts for actions, compose.
 
 ## Gmail setup (bring your own Google credentials)
 
@@ -12,7 +12,7 @@ Patra ships no Google credentials. You create your own, which takes about 10 min
 1. In [Google Cloud Console](https://console.cloud.google.com/), create a project.
 2. APIs & Services → Library → enable **Gmail API**.
 3. Google Auth Platform → set up the app: name, support email, audience **External**.
-4. Data Access → add the scope `https://www.googleapis.com/auth/gmail.readonly`.
+4. Data Access → add the scope `https://www.googleapis.com/auth/gmail.modify` (read mail and change labels: archive, trash, star, read state; it cannot send mail or delete it permanently). If you set Patra up earlier with `gmail.readonly`, add this scope too, then use **Sign in again** for each account.
 5. Audience → add your Gmail address under **Test users**.
    (In "Testing" status, Google expires the sign-in every 7 days. Publishing the app, which stays unverified, avoids that.)
 6. Clients → create a client of type **Desktop app**, then download its JSON.

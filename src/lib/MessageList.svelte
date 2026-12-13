@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { app } from "./app.svelte";
+  import { app, STARRED_SHOWN } from "./app.svelte";
   import { splitExcerpt } from "./excerpt";
   import { everythingIgnored } from "./searchStatus";
 
@@ -20,16 +20,16 @@
    * the focused row, else the open message, else the first row. Arrow keys move between rows.
    */
   const tabStopId = $derived.by(() => {
-    const has = (id: number | null) => id !== null && app.rows.some((r) => r.id === id);
+    const has = (id: number | null) => id !== null && app.navRows.some((r) => r.id === id);
     if (has(focusedId)) return focusedId;
     if (has(app.selectedId)) return app.selectedId;
-    return app.rows[0]?.id ?? null;
+    return app.navRows[0]?.id ?? null;
   });
 
   function moveFocus(event: KeyboardEvent) {
     const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
     if (!keys.includes(event.key)) return;
-    const rows = app.rows;
+    const rows = app.navRows;
     const here = rows.findIndex((r) => r.id === focusedId);
     if (here < 0) return;
     const target =
@@ -43,8 +43,51 @@
   }
 </script>
 
+{#snippet item(row: (typeof app.rows)[number], index: number)}
+  {@const selected = row.id === app.selectedId}
+  {#if app.searchActive && row.partial && index > 0 && !app.rows[index - 1].partial}
+    <li class="group">Only some of the words match</li>
+  {/if}
+  <li class:unread={!row.is_read} class:selected>
+    <button
+      type="button"
+      class="star-toggle"
+      class:on={row.is_starred}
+      aria-pressed={row.is_starred}
+      aria-label={row.is_starred ? "Unstar" : "Star"}
+      tabindex={row.id === tabStopId ? 0 : -1}
+      onclick={() => app.act(row.id, row.is_starred ? "unstar" : "star")}
+    >
+      {row.is_starred ? "★" : "☆"}
+    </button>
+    <button
+      type="button"
+      class="row"
+      data-message-id={row.id}
+      aria-current={selected ? "true" : undefined}
+      tabindex={row.id === tabStopId ? 0 : -1}
+      onclick={() => app.openMessage(row.id)}
+      onfocus={() => (focusedId = row.id)}
+      onkeydown={moveFocus}
+    >
+      <span class="top">
+        <span class="from">{row.from_name ?? row.from_addr ?? "(unknown sender)"}</span>
+        <span class="date">{when(row.date)}</span>
+      </span>
+      <span class="subject">{row.subject ?? "(no subject)"}</span>
+      {#if app.searchActive && row.excerpt}
+        <!-- prettier-ignore -->
+        <span class="snippet excerpt">{#each splitExcerpt(row.excerpt) as piece}{#if piece.match}<mark>{piece.text}</mark>{:else}{piece.text}{/if}{/each}</span>
+      {:else}
+        <span class="snippet">{row.snippet}</span>
+      {/if}
+      {#if app.scope === "all"}<span class="account">{row.account_email}</span>{/if}
+    </button>
+  </li>
+{/snippet}
+
 <section>
-  {#if app.rows.length === 0 && !app.listLoading}
+  {#if app.rows.length === 0 && app.starred.length === 0 && !app.listLoading}
     <p class="empty">
       {#if app.searchActive}
         {app.searchInfo && everythingIgnored(app.query, app.searchInfo.ignored)
@@ -57,40 +100,36 @@
       {/if}
     </p>
   {:else}
-    <ul class="messages">
-      {#each app.rows as row, index (row.id)}
-        {@const selected = row.id === app.selectedId}
-        {#if app.searchActive && row.partial && index > 0 && !app.rows[index - 1].partial}
-          <li class="group">Only some of the words match</li>
-        {/if}
-        <li class:unread={!row.is_read} class:selected>
+    {#if app.starredTotal > 0}
+      <section class="starred" aria-label="Starred">
+        <h2>
           <button
             type="button"
-            class="row"
-            data-message-id={row.id}
-            aria-current={selected ? "true" : undefined}
-            tabindex={row.id === tabStopId ? 0 : -1}
-            onclick={() => app.openMessage(row.id)}
-            onfocus={() => (focusedId = row.id)}
-            onkeydown={moveFocus}
+            class="fold"
+            aria-expanded={!app.starredCollapsed}
+            onclick={() => (app.starredCollapsed = !app.starredCollapsed)}
           >
-            <span class="top">
-              <span class="from">{row.from_name ?? row.from_addr ?? "(unknown sender)"}</span>
-              <span class="date">{when(row.date)}</span>
-            </span>
-            <span class="subject">
-              {#if row.is_starred}<span class="star" aria-label="starred">★</span>{/if}
-              {row.subject ?? "(no subject)"}
-            </span>
-            {#if app.searchActive && row.excerpt}
-              <!-- prettier-ignore -->
-              <span class="snippet excerpt">{#each splitExcerpt(row.excerpt) as piece}{#if piece.match}<mark>{piece.text}</mark>{:else}{piece.text}{/if}{/each}</span>
-            {:else}
-              <span class="snippet">{row.snippet}</span>
-            {/if}
-            {#if app.scope === "all"}<span class="account">{row.account_email}</span>{/if}
+            <span aria-hidden="true">{app.starredCollapsed ? "▸" : "▾"}</span>
+            Starred ({app.starredTotal})
           </button>
-        </li>
+        </h2>
+        {#if !app.starredCollapsed}
+          <ul class="messages">
+            {#each app.starred as row (row.id)}
+              {@render item(row, -1)}
+            {/each}
+          </ul>
+          {#if app.starredTotal > Math.min(app.starred.length, STARRED_SHOWN)}
+            <p class="more-starred">
+              Showing {app.starred.length} of {app.starredTotal} starred. Search to find others.
+            </p>
+          {/if}
+        {/if}
+      </section>
+    {/if}
+    <ul class="messages">
+      {#each app.rows as row, index (row.id)}
+        {@render item(row, index)}
       {/each}
     </ul>
     {#if app.hasMore}
@@ -108,6 +147,8 @@
     padding: 0;
   }
   li {
+    display: flex;
+    align-items: stretch;
     border-bottom: 1px solid #ddd;
   }
   li.selected {
@@ -115,7 +156,8 @@
   }
   .row {
     display: block;
-    inline-size: 100%;
+    flex: 1;
+    min-inline-size: 0;
     min-block-size: 2.75rem;
     padding: 0.5rem 0.4rem;
     border: 0;
@@ -178,8 +220,54 @@
     color: inherit;
     border-radius: 2px;
   }
-  .star {
+  .star-toggle {
+    flex: none;
+    inline-size: 2.5rem;
+    min-block-size: 2.75rem;
+    border: 0;
+    background: none;
+    font-size: 1.1rem;
+    color: #777;
+    cursor: pointer;
+  }
+  .star-toggle.on {
     color: #d9a400;
+  }
+  .star-toggle:hover {
+    background: #f5f5f5;
+  }
+  .star-toggle:focus-visible {
+    outline: 3px solid #0b57d0;
+    outline-offset: -3px;
+  }
+  .starred {
+    margin-block-end: 0.75rem;
+    border-block-end: 2px solid #ddd;
+  }
+  .starred h2 {
+    margin: 0;
+    font-size: 0.9rem;
+  }
+  .fold {
+    inline-size: 100%;
+    min-block-size: 2.25rem;
+    padding: 0.3rem 0.4rem;
+    border: 0;
+    background: #fff9e0;
+    font: inherit;
+    font-weight: 700;
+    text-align: start;
+    cursor: pointer;
+  }
+  .fold:focus-visible {
+    outline: 3px solid #0b57d0;
+    outline-offset: -3px;
+  }
+  .more-starred {
+    margin: 0;
+    padding: 0.35rem 0.4rem;
+    font-size: 0.8rem;
+    color: #555;
   }
   .empty {
     color: #666;

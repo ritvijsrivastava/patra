@@ -72,7 +72,8 @@ Two directions of communication:
 | `src-tauri/src/db.rs` | SQLite: schema, connection, every query. |
 | `src-tauri/src/gmail/mod.rs` | Five Tauri commands (accounts, refresh, login, sync, logout), `Error`, `AccountView`, helpers. |
 | `src-tauri/src/gmail/session.rs` | `Sessions` (one `Api` per account), `AccountLocks`, `LoginLock`. |
-| `src-tauri/src/mail.rs` | `messages_list`: message lists from SQLite (read side). |
+| `src-tauri/src/mail.rs` | `messages_list`: message lists from SQLite (read side). Later phases add `message_get`, `messages_search`, `messages_starred` and `message_act`. |
+| `src-tauri/src/gmail/action.rs`, `gmail/outbox.rs` | Phase 5: the mail actions and the sender of the outbox. Not walked through here: see [low-level-design.md](low-level-design.md) section 4b and ADR-039, ADR-040. |
 | `src-tauri/src/gmail/config.rs` | Reads `google_client.json` (your OAuth client). |
 | `src-tauri/src/gmail/oauth.rs` | PKCE, auth URL, loopback server, token exchange/refresh/revoke. |
 | `src-tauri/src/gmail/secrets.rs` | Keystore read/write of the refresh token. |
@@ -1325,6 +1326,7 @@ impl Error {
         match self {
             Error::NeedsLogin => "needs_login", Error::NotFound => "not_found",
             Error::Offline => "offline", Error::Busy => "busy",
+            Error::NeedsScope => "needs_scope",
             Error::WrongAccount { .. } => "wrong_account",
             Error::BadRequest | Error::InvalidPageToken | Error::Other(_) => "other",
         }
@@ -1506,7 +1508,7 @@ pub fn clear(account_id: i64) -> Result<(), Error> {
 Random values and PKCE:
 
 ```rust
-const SCOPE: &str = "https://www.googleapis.com/auth/gmail.readonly";   // <- read-only access
+const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";   // <- read and change labels (ADR-038)
 
 fn random_b64(bytes: usize) -> Result<String, Error> {
     let mut buf = vec![0u8; bytes];
@@ -2142,7 +2144,8 @@ The frontend has unit tests only for pure helpers (`src/lib/*.test.ts`); compone
 
 - Done after this walkthrough was written (Phase 3): opening a message, body download, HTML sanitizing, the reading pane, the CSP. They are described in [low-level-design.md](low-level-design.md) sections 13b to 13e and 16, [data-flow.md](data-flow.md) section 10b and ADR-035 in [decisions.md](decisions.md), not line by line here. The sections above predate them.
 - Done after this walkthrough was written (Phase 4): search (the index, query parser, excerpts, the search box). See [low-level-design.md](low-level-design.md) sections 13f to 13h and 16, [data-flow.md](data-flow.md) section 10c and ADR-036.
-- Actions (archive, delete, star, mark read), compose and send.
+- Done after this walkthrough was written (Phase 5): mail actions with an offline outbox (`gmail/action.rs`, `gmail/outbox.rs`, `pending_actions`, the Starred section, `lib/actions.ts`, `lib/outbox.ts`). See [low-level-design.md](low-level-design.md) section 4b, [data-flow.md](data-flow.md) section 10d, [plans/phase-5-actions.md](plans/phase-5-actions.md) and ADR-038 to ADR-040.
+- Permanent delete, selecting many messages, keyboard shortcuts for actions, compose and send.
 - Android OAuth and keystore (`secrets::init` errors on non-Linux).
 - Fastmail JMAP and a provider trait.
 - Gmail batch endpoint for faster header fetching.

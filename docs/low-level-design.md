@@ -7,12 +7,13 @@ Rust paths are under `src-tauri/src/`. Frontend paths are under `src/`.
 ## 1. Errors (`gmail/mod.rs`)
 
 ```rust
-pub enum Error { NeedsLogin, NotFound, Offline, Busy, BadRequest, InvalidPageToken, WrongAccount { expected, got }, Other(String) }
+pub enum Error { NeedsLogin, NeedsScope, NotFound, Offline, Busy, BadRequest, InvalidPageToken, WrongAccount { expected, got }, Other(String) }
 ```
 
 | Variant | `kind()` | Raised when | Handled by |
 |---|---|---|---|
 | `NeedsLogin` | `needs_login` | No keystore entry; Google `invalid_grant`; second 401 from Gmail | `mark_needs_login` (flag + drop session); UI shows "sign in needed" |
+| `NeedsScope` | `needs_scope` | Gmail 403 whose body says the token lacks the scope (`is_insufficient_scope`); not retried | UI shows "Sign in again" (ADR-038) |
 | `NotFound` | `not_found` | Gmail HTTP 404 | `fetch_metadata` (message gone), `sync_inbox` (history expired → repair) |
 | `Offline` | `offline` | `reqwest` `is_connect()` or `is_timeout()` | UI offline banner; local data stays |
 | `Busy` | `busy` | `AccountLocks::try_lock` / `LoginLock::try_lock` fail | Reported to the UI |
@@ -61,6 +62,20 @@ Public API and semantics: see [database.md](database.md) section 5. Extra notes:
 | `SearchRow`, `Coverage`, `SearchPage` | Serializable. `SearchRow` flattens `MessageRow` next to `excerpt` |
 
 Lists and stored messages are SQLite only and work offline. Only a never-opened message uses the network, through `download`.
+
+## 4b. Actions (Phase 5): `mail.rs`, `gmail/action.rs`, `gmail/outbox.rs`
+
+| API | Behaviour |
+|---|---|
+| `Action` (`gmail/action.rs`) | Ten actions, `snake_case` on the wire. `Action::labels()` is the pure table: archive removes `INBOX`; trash adds `TRASH` and removes `INBOX`; spam adds `SPAM` and removes `INBOX`; not spam and move to Inbox add `INBOX`; star, unstar, read and unread touch `STARRED` and `UNREAD` |
+| `act_on_message(db, id, action) -> MessageRow` (`mail.rs`) | `db::enqueue_action` with the action's labels. Unknown id is `other`. No network, no account lock |
+| `message_act` (command) | `act_on_message`, then `outbox::send_in_background` |
+| `plan_sends(rows) -> Vec<Dispatch>` | Pure. Groups rows by exact change; 10 or more go in `batchModify` chunks of 500 (a leftover chunk under 10 goes single); the rest are single; rows touching `TRASH` or `SPAM` are never batched (UNVERIFIED, `NOT_BATCHED`) |
+| `send_pending(db, api, account) -> SendReport` | Claims rows, runs the plan, gives back what it did not finish, repeats while it makes progress. A row that failed is not tried again in the same call (unless its `seq` changed). Single send: `send_one` (trash or untrash call, then one `modify` for the rest). Failure rules in ADR-040 |
+| `Outbox` (managed state) | One `AccountLocks` (two sends of an account never overlap) and the last run of each account (`sending`, `error`, `dropped`) |
+| `send_account(app, db, sessions, outbox, account)` | Skips when nothing waits or a send is running. Opens the session (a needs-login flag short-circuits without network), runs `send_pending`, marks the account `needs_login` on `NeedsLogin` or `NeedsScope`, emits `gmail-outbox` when the status changed |
+| `start(app)` | At app start: send for every account with waiting changes, then a round every 60 s (300 s after 5 failed rounds in a row) |
+| `outbox_status`, `outbox_send_now` (commands) | See `ipc-contract.md` |
 
 ## 5. `gmail/session.rs`
 
@@ -111,7 +126,7 @@ All calls block. Always invoke through `gmail::blocking`.
 | `Folder::{Label(String), Archive}` | `Clone, Debug, PartialEq, Eq`. |
 | `inbox()`, `defaults()`, `parse(id)` | `defaults` order is the UI order. `parse` accepts only defaults. |
 | `id()`, `name()` | Stable id and display name. |
-| `membership()`, `contains(labels)` | Local rule (ADR-009). |
+| `membership()`, `contains(labels)` | Local rule (ADR-009). Spam and Trash hold what carries their label; every other label folder leaves out messages that also carry `SPAM` or `TRASH` (`Membership::HasLabelButNone`), so a message trashed from Sent leaves the Sent list. Archive already excluded both |
 | `state_key()`, `page_token_key()` | `sync_state` key builders. |
 | Consts | `ARCHIVE_QUERY`, `NOT_ARCHIVED`. |
 
@@ -132,7 +147,10 @@ Pure logic, no I/O. API and numbers: [sync-design.md](sync-design.md) section 5.
 |---|---|
 | `Api` | Holds `base`, `reqwest::Client`, `ClientConfig`, refresh token, `Mutex<String>` access token, `Mutex<Pacing>`, `concurrency`. One per account, shared as `Arc<Api>` through `Sessions`. |
 | `Api::connect` | Exchanges the refresh token for an access token. `Api::new` takes both tokens (used by login). |
-| `get<T>(path, query)` | Central request loop (see sync-design 5.3). Paces before every attempt. 400 → `BadRequest`. |
+| `send(method, path, query, body)` | Central request loop (see sync-design 5.3), for GET and POST. Paces before every attempt. 401 refreshes once, 403 for a missing scope → `NeedsScope`, 400 → `BadRequest`, rate limits retried. `get<T>` and `post<T>` decode the JSON answer. |
+| `modify_labels(id, add, remove) -> labels` | `POST messages/{id}/modify` (5 units) with `{addLabelIds, removeLabelIds}`; returns the labels the message has now (empty when Gmail leaves the field out). Not used yet: the outbox sender (step 4) calls it. |
+| `batch_modify_labels(ids, add, remove)` | `POST messages/batchModify` (50 units), at most `BATCH_MODIFY_MAX_IDS` (1,000) ids, one change for all; empty body answer. An empty list sends nothing, an oversized one is refused. UNVERIFIED how one bad id fails. |
+| `trash(id)`, `untrash(id)` | `POST messages/{id}/trash` and `/untrash` without a body, but with `Content-Length: 0` (reqwest leaves it out and Google answers 411; found in the first real run, KI-28); return the labels afterwards. UNVERIFIED where `untrash` leaves a message. |
 | `profile`, `label_total`, `labels` | Small typed wrappers. |
 | `list_message_ids(folder, token)` | Builds the query per `Folder`; page size 500. A 400 with a token → `InvalidPageToken`. |
 | `history(start, token)` | Flattens `messagesAdded`, `labelsAdded`, `labelsRemoved` into `changed`; `messagesDeleted` into `deleted`. |
@@ -278,6 +296,9 @@ Pure. `make(&RowText, &[Term]) -> Option<String>` builds the text shown under a 
 | `LoginLock` | `tokio::sync::Mutex<()>`, `try_lock` | Yes, on purpose |
 | `Api.access_token` | `std::sync::Mutex<String>`, cloned on read | No |
 | `Api.pacing` | `std::sync::Mutex<Pacing>`, `reserve()` returns an `Instant`, guard dropped, then sleep | No |
+| Outbox send lock | `AccountLocks` inside `Outbox`, `try_lock` (a second send of the account is skipped) | Yes, on purpose: it spans the send |
+| `Outbox.runs` | `std::sync::Mutex<HashMap>` | No |
+| `pending_actions.sending` | Set by `claim_pending`, so two senders never pick one row | n/a |
 | Keystore | Blocking thread (`gmail::blocking`) | n/a |
 | Loopback listener | Single task in `gmail_login` | n/a |
 
@@ -292,10 +313,17 @@ Pure. `make(&RowText, &[Term]) -> Option<String>` builds the text shown under a 
 | `lib/api.ts` | Types (`AppError`, `Account`, `Folder`, `SyncReport`, `Cursor`, `MessageRow`, `MessagePage`, `MessageHeader`, `StoredBody`, `StoredAttachment`, `MessageView`), `getMessage`, `openLink`, `toAppError`, one wrapper per command, `onAuthUrl`, `onSyncProgress`. |
 | `lib/app.svelte.ts` | `class App` with `$state` fields and `$derived` values (`inScope`, `folders`, `folderName`, `summary`, `showOffline`). Singleton `app`. Actions: `start`, `sync`, `addAccount`, `signInAgain`, `removeAccount`, `refreshAll`, `setScope`, `setFolder`, `reloadList`, `loadMore`, `fail`. `#listSeq` drops stale list responses. |
 | `lib/AccountBar.svelte` | Scope tabs, add account, sign-in-needed notes, two-step sign out (local `confirming` state). |
+| `lib/outbox.ts` (Phase 5) | Pure. `summarizeOutbox(statuses)`: changes waiting (offline accounts count as waiting), a running send, accounts that need a new sign-in with their waiting changes (`needs_login`, `needs_scope`), the dropped reasons. `waitingText`, `signInText`, `droppedText` |
+| `lib/app.svelte.ts` (outbox) | `outbox` per account, derived `outboxSummary` for the accounts in scope. `loadOutbox` at start, `gmail-outbox` events update it (`#outboxChanged`: an offline error sets the offline banner, a sign-in error reloads the accounts, the end of a send reloads the stored counts and, after a drop, the list). `sendNow(all?)` calls `outbox_send_now`; the browser `online` event calls it for every account with waiting changes. Opening an unread message marks it read (`marksReadOnOpen`: not in Trash or Spam) |
+| `lib/SyncBar.svelte` (outbox) | A `role="status"` line: "Sending…", or "N changes waiting to send." with **Send now**; "Sign in again to send N changes." with a button for each account that needs it; a red "N changes could not be saved." with the reason |
 | `lib/SyncBar.svelte` | Folder select (disabled while a search is shown, with the text "Searching all mail except Spam and Trash"), Sync button, summary line, per-account progress and failures. |
 | `lib/app.svelte.ts` (search) | `query` (the applied text; empty means the folder list), `searchOrder` (remembered in `localStorage` key `patra.searchOrder`), `searchNext`, `searchInfo` (coverage and ignored terms), derived `searchActive` and `hasMore`. `setQuery(text)` trims, skips when unchanged, reloads. `setSearchOrder(order)` saves and reloads when searching. `reloadList` and `loadMore` use `messages_search` when `query` is set (same stale-answer guard; best-match pages skip rows already shown), else `messages_list`. Scope changes re-run the search because they reload the list |
 | `lib/MessageList.svelte` | Rows are `<button>`s (open on click or Enter; unread bold, star, account label in unified view, selected row has `aria-current`). Roving tab stop: Tab reaches one row, arrow keys, Home and End move between rows. "Load more" (`app.hasMore`), empty states ("No matches.", "Type at least 3 characters to search." in search mode). In search mode the line under the subject is the excerpt with matches in `<mark>` (up to two lines), and a line "Only some of the words match" separates the full matches from the partial ones (`row.partial`). |
+| `lib/actions.ts` (Phase 5) | Pure. `buttonsFor(folders, {is_starred, is_read})`: the toolbar buttons of the plan per folder (Inbox: Archive, Trash, Mark as spam, Star, Mark unread; Archive: Move to Inbox first; Sent and Drafts: no spam; Spam: Not spam first; Trash: Restore first), the union in folder order for a message in several folders, Star becomes Unstar and Mark unread becomes Mark read. `leavesList(action, searching)`: every move leaves a folder list, only Trash and Spam leave search results. `insertByDate`, `isNewer`, `idAfter` keep list order |
+| `lib/app.svelte.ts` (actions) | `starred`, `starredTotal`, `starredCollapsed`, derived `starredApplies` (not in search, Trash or Spam) and `navRows` (section, unless folded, then list). `reloadList` loads the section with the first page and asks for the list without starred messages. `act(id, action)`: `message_act`, then the row leaves (and the pane shows the next row below, or closes) or is updated in place; starring moves a row into the section at once (no reload) and unstarring puts it back at its date position; the open message is read again from SQLite so its buttons follow. A failed action shows the error and reloads the list |
 | `lib/Mailbox.svelte` | Layout. A container query on its own width: at 56rem and up the list (left, 18 to 24rem, scrolls on its own) and the reading pane sit side by side; narrower, one column that shows the list or, when a message is open, the pane with a Back button. In the narrow layout focus moves to the pane when a message opens and back to its row on Back |
+| `lib/MessagePane.svelte` (actions) | A toolbar (`role="toolbar"`) between the header and the attachments with the buttons from `buttonsFor(view.folders, view.header)` |
+| `lib/MessageList.svelte` (Phase 5) | Each row has a star button before the row button (click toggles, `aria-pressed`; only the tab-stop row's button is tabbable). The **Starred (N)** section above the list folds with a button (`aria-expanded`), shows "Showing 100 of N starred. Search to find others." past the cap, and is left out when nothing is starred |
 | `lib/MessagePane.svelte` | The reading pane: header (subject, from, to, cc, date, account in the unified view), attachment names and sizes, "Remote images are blocked" bar with **Load images** (disabled offline; says the sender will see the message was opened), the body, the "very large" note when truncated. HTML goes in a sandboxed iframe; plain text in `PlainText` (with links); neither: the snippet. Errors say what to do (offline: open it once while online; sign-in: sign in again) with Try again. Receives link reports from the iframe |
 | `lib/messageDocument.ts` | Pure functions: `buildDocument(html, loadImages)` makes the iframe page (own CSP before the mail, one hash-pinned script, base styles); `restoreRemoteImages` turns `data-patra-src` into `src` for http(s) only; `documentCsp`; `parseLinkMessage`. `LINK_SCRIPT` and its hash `LINK_SCRIPT_HASH` must stay equal (test) |
 | `lib/linkify.ts` | `linkify(text)` splits plain text into pieces and `http`/`https` links (joined back gives the input exactly). Trims sentence punctuation and unbalanced closing brackets, refuses addresses with a name or password, over 4096 bytes, or beyond 1000 links per message |

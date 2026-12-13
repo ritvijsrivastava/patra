@@ -331,7 +331,7 @@ async fn folder_state(db: &Db, account_id: i64, folder: &Folder) -> Result<Optio
 /// Started counts, not only finished, on purpose. If a half-synced folder dropped a message it
 /// had already stored (say after a label change), the resumed sync would continue from its saved
 /// page and never list that message again, so the folder would end up `done` without it.
-async fn folder_requested(db: &Db, account_id: i64, label: &str) -> Result<bool, Error> {
+pub(super) async fn folder_requested(db: &Db, account_id: i64, label: &str) -> Result<bool, Error> {
     let folder = Folder::Label(label.into());
     Ok(folder_state(db, account_id, &folder).await?.is_some())
 }
@@ -340,7 +340,9 @@ async fn folder_requested(db: &Db, account_id: i64, label: &str) -> Result<bool,
 fn sweep_orphans(conn: &Connection) -> rusqlite::Result<()> {
     let orphans = db::sweep_orphans(conn)?;
     if orphans > 0 {
-        warn!("removed {orphans} orphaned message_labels rows: a delete path skipped its cleanup");
+        warn!(
+            "removed {orphans} orphaned rows (links, bodies, index, outbox): a delete path skipped its cleanup"
+        );
     }
     Ok(())
 }

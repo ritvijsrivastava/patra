@@ -10,6 +10,10 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-21 | Low | `cid:` inline images in mail are not shown (the sanitizer drops them) |
 | KI-22 | Low | Search ignores terms under 3 characters (2-character Chinese or Japanese words, short names) |
 | KI-23 | Medium | Full-text search only covers messages that were opened |
+| KI-24 | Medium | Phase 5 has not been run against real Gmail: several behaviours are UNVERIFIED |
+| KI-25 | Low | A send that needs a new sign-in pauses sync for that account until it signs in again |
+| KI-26 | Low | A send trigger that finds a send already running is skipped; the timer catches the change within 60 seconds |
+| KI-27 | Low | A message that goes to Trash or Spam and is not kept locally is deleted right after Gmail confirms, even if the user acts on it in that instant |
 
 ## KI-10
 **Android and non-Linux sign-in not implemented.** `secrets::init` returns an error off Linux; `open_browser` does nothing off Linux, and `open_link` (links in messages) returns an error off Linux; Android OAuth approach is open (ADR-027).
@@ -58,3 +62,19 @@ Not fixed and not tracked as open (decision: 2026-12-13). Reintroduce an entry i
 
 ### KI-17
 **One early "Sign in again" right after revoking ended with a token Google rejected (not reproduced).** During the first manual test of KI-14 the keystore entry was rewritten (08:52:27 UTC) but there was no "signed in account" log line, and Google then answered `invalid_grant: Token has been expired or revoked.` for the stored token. Checked and ruled out: keystore reads and overwrites (also across processes), the DB flag logic, network. A second attempt a few minutes later worked, and so did every later attempt. Suspected: Google's revoke had not fully taken effect when the new consent was granted (UNVERIFIED). Logging added (`1531788`) so a repeat leaves a trace. If it happens again: look in `patra.log` for `sign-in failed`, `new sign-in saved`, and Google's `invalid_grant` reason.
+
+## KI-24
+**Phase 5 has not been run against real Gmail.** Everything is tested with a fake Gmail server and the UI in Chromium with a mocked `invoke`. UNVERIFIED against the real service: (1) that `messages.batchModify` accepts `TRASH` and `SPAM` as added labels (until checked, Trash and Spam changes are never batched: `NOT_BATCHED` in `gmail/outbox.rs`); (2) how `batchModify` fails when one id is bad (the sender assumes the whole call is rejected and retries one by one); (3) whether `messages.trash` removes `INBOX` and which labels `untrash` leaves (the sender takes the labels Gmail reports, so the local copy corrects itself after a send); (4) the exact 403 body for a missing scope (both known spellings are matched); (5) that `modify` answers with `labelIds` every time; (6) the cost of `batchModify` (documented as 50 units); (7) that an unverified app may request `gmail.modify` for the account in use. Settle them with the manual test in `docs/plans/phase-5-actions.md` section 7 and `patra.log`.
+
+## KI-25
+**A send that needs a new sign-in pauses sync for that account.** `NeedsLogin` and `NeedsScope` from the outbox mark the account `needs_login` (ADR-040), which is what the existing "Sign in again" renews. Until then unified sync skips the account, although reading would still work with the old read-only token. Waiting changes stay in the outbox and go out after the sign-in.
+
+## KI-26
+**A trigger can be skipped.** A send for an account takes a lock without waiting. A trigger (an action, a finished sync) that finds a send running does nothing: the running send loops while it makes progress, and the 60-second timer sends anything it missed. The window is small (a change enqueued just after the running send's last check).
+
+## KI-27
+**A trashed message is forgotten right after Gmail confirms.** When Trash or Spam was never synced, the local copy of a message that now carries that label is deleted after the send is confirmed (ADR-033), unless a newer change is waiting. An action on it in the instant between the confirmation and the delete is lost with it (the sync would have removed the message anyway).
+
+## KI-28 (fixed)
+**`messages.trash` and `untrash` failed with 411 Length Required against real Gmail.** A POST without a body was sent without `Content-Length`, and Google refuses that. The fake server did not check it, so the tests passed. Fixed in `Api::send` (`Content-Length: 0` for a bodiless POST); the fake server now records the header and a test requires it. Changes that failed five times before the fix were dropped and their messages refetched, so they showed their Gmail labels again: do those actions again. The log also printed the whole HTML error page; `error_message` now cuts a non-JSON body to 200 characters.
+

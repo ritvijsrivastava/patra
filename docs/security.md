@@ -31,7 +31,7 @@ How secrets and mail data are handled today, and what is planned. Reasons: [deci
 
 ## 3. Scope
 
-`gmail.readonly` only. The app cannot send, delete, or modify mail. Adding `gmail.modify` or `gmail.send` needs re-consent (planned for actions and compose).
+`gmail.modify` (ADR-038, supersedes ADR-018's `gmail.readonly`). The app can read mail and change labels (archive, trash and untrash, star, read state, spam). It cannot send mail or delete it permanently. An account signed in with the old read-only scope gets 403 on its first change, which becomes the error `needs_scope`; "Sign in again" renews it. `gmail.send` needs re-consent when compose is built.
 
 ## 4. Secret handling in code
 
@@ -40,6 +40,12 @@ How secrets and mail data are handled today, and what is planned. Reasons: [deci
 - Gmail error bodies are logged at warn/debug level for diagnosis and are not returned to the UI.
 - Refresh token is serialized as JSON into the keystore only.
 - Tests cannot reach Google: base and revoke URLs are unresolvable hosts in test builds (ADR-024).
+
+## 4b. Mail actions (Phase 5)
+
+- `pending_actions` holds a Gmail message id and label ids only: no subject, sender or body. It is local, in the same SQLite file as the mail.
+- The outbox logs counts and error kinds (`outbox sent N, gone N, failed N, dropped N`), never message ids, subjects, tokens or request URLs. A failed change keeps its error text in `last_error` (Gmail's status and path, as in the existing API errors).
+- The app can change labels and trash mail, which can hide mail from the user, but it cannot delete mail permanently or send it (scope `gmail.modify`, ADR-038). Trash is undone with Restore within Gmail's 30 days.
 
 ## 5. Known gaps
 
@@ -76,7 +82,7 @@ Checked in a real browser (Chromium 158, throwaway harness, not in the repo): ho
 
 ## 7. Data deletion
 
-Sign out removes: keystore entry, Google grant (revoke), and every row for that account (`delete_account`). To start over completely, delete `~/.local/share/dev.patra.app/patra.db`; Patra recreates it.
+Sign out removes: keystore entry, Google grant (revoke), and every row for that account (`delete_account`, including its waiting changes in `pending_actions`). To start over completely, delete `~/.local/share/dev.patra.app/patra.db`; Patra recreates it.
 
 ## 8. Reporting and review checklist
 

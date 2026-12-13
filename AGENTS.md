@@ -35,7 +35,8 @@ Rules for the docs:
 - Frontend: call Rust only through `src/lib/api.ts`. Use relative imports (`$lib` does not resolve here). Run `npm run check`.
 
 - All SQL lives in `src-tauri/src/db.rs`. No SQL elsewhere.
-- No foreign keys. Never run `DELETE` outside `delete_account`, `delete_messages`, `delete_labels` (and `sweep_orphans` for dangling links).
+- No foreign keys. Never run `DELETE` outside `delete_account`, `delete_messages`, `delete_labels` (and `sweep_orphans` for dangling links). The outbox (`pending_actions`) adds `finish_pending` and `drop_pending`, and `enqueue_action` deletes a row when a change cancels out. `upsert_messages`, `enqueue_action` and `finish_pending` also replace or remove the label links of one message.
+- Mail actions (archive, trash, star, read, spam) are local first: `mail::message_act` calls `db::enqueue_action`, and only `gmail/outbox.rs` sends them to Gmail. A command never calls Gmail for an action.
 - Never edit `SCHEMA_V1`. Add a new `M::up(...)` migration.
 - Gmail JSON stays in `gmail/api.rs`. Sync code uses `db` types.
 - `gmail/sync.rs` must not import Tauri. Report progress through the `on_progress` closure.

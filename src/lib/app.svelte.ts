@@ -1,6 +1,8 @@
 // The app's state and actions, shared by all components. Svelte 5 runes: the `.svelte.ts`
 // extension is what allows `$state` and `$derived` outside a component.
+import { idAfter, insertByDate, isNewer, leavesList, marksReadOnOpen } from "./actions";
 import * as api from "./api";
+import { summarizeOutbox } from "./outbox";
 
 /** What the list shows and what Sync does: every account, or one account by id. */
 export type Scope = "all" | number;
@@ -8,6 +10,8 @@ export type Scope = "all" | number;
 const SCOPE_KEY = "patra.scope";
 const SEARCH_ORDER_KEY = "patra.searchOrder";
 const PAGE_SIZE = 50;
+/** Rows the Starred section shows. Rust sends at most this many; `starredTotal` counts them all. */
+export const STARRED_SHOWN = 100;
 
 type Busy = "" | "login" | "sync" | "logout";
 
@@ -61,6 +65,16 @@ class App {
   next = $state<api.Cursor | null>(null);
   listLoading = $state(false);
 
+  /** The Starred section above the list. Empty when it does not apply (search, Trash, Spam). */
+  starred = $state<api.MessageRow[]>([]);
+  /** Starred messages in the folder and scope, also those past the rows shown. */
+  starredTotal = $state(0);
+  /** The section is folded. Remembered for this session only. */
+  starredCollapsed = $state(false);
+
+  /** Per account: changes that Gmail has not confirmed yet, and what the last send did. */
+  outbox = $state<Record<number, api.OutboxStatus>>({});
+
   busy = $state<Busy>("");
   error = $state<api.AppError | null>(null);
   /** The last network action could not reach Google. */
@@ -91,15 +105,29 @@ class App {
 
   #listSeq = 0;
   #messageSeq = 0;
+  /** The list below the Starred section leaves starred messages out. */
+  #excludingStarred = false;
 
   /** The accounts the current scope covers. */
   inScope = $derived(
     this.scope === "all" ? this.accounts : this.accounts.filter((a) => a.id === this.scope),
   );
+  /** The outbox of the accounts on screen, for the line in the sync bar. */
+  outboxSummary = $derived(
+    summarizeOutbox(
+      this.inScope.map((a) => this.outbox[a.id]).filter((s): s is api.OutboxStatus => !!s),
+    ),
+  );
   showOffline = $derived(this.offline || this.browserOffline);
   searchActive = $derived(this.query !== "");
   /** There is another page of the list or of the search results. */
   hasMore = $derived(this.searchActive ? this.searchNext !== null : this.next !== null);
+  /** The Starred section is part of this view: not in search results, Trash or Spam. */
+  starredApplies = $derived(
+    !this.searchActive && this.folderId !== "TRASH" && this.folderId !== "SPAM",
+  );
+  /** The rows on screen in order, for moving through them: the section (unless folded), then the list. */
+  navRows = $derived(this.starredCollapsed ? this.rows : [...this.starred, ...this.rows]);
   folders = $derived(this.accounts[0]?.folders ?? []);
   folderName = $derived(this.folders.find((f) => f.id === this.folderId)?.name ?? this.folderId);
 
@@ -135,6 +163,7 @@ class App {
     const onOnline = () => {
       this.browserOffline = false;
       void this.refreshAll();
+      void this.sendNow(true); // a hint only: changes that waited for the network can go
     };
     const onOffline = () => {
       this.browserOffline = true;
@@ -144,10 +173,12 @@ class App {
     const unlisten = await Promise.all([
       api.onAuthUrl((url) => (this.authUrl = url)),
       api.onSyncProgress((p) => (this.progress = { ...this.progress, [p.account_id]: p.stored })),
+      api.onOutbox((s) => this.#outboxChanged(s)),
     ]);
 
     try {
       await this.loadAccounts();
+      await this.loadOutbox();
       await this.reloadList();
     } catch (e) {
       this.fail(e);
@@ -186,6 +217,43 @@ class App {
     }
   }
 
+  /** Reads how many changes wait in each account's outbox (local, works offline). */
+  async loadOutbox() {
+    const all = await api.outboxStatus();
+    this.outbox = Object.fromEntries(all.map((s) => [s.account_id, s]));
+  }
+
+  /** The outbox of one account changed: a send started or ended, or the count changed. */
+  #outboxChanged(status: api.OutboxStatus) {
+    const before = this.outbox[status.account_id];
+    this.outbox = { ...this.outbox, [status.account_id]: status };
+    const kind = status.error?.kind;
+    if (kind === "offline") this.offline = true;
+    if (kind === "needs_login" || kind === "needs_scope") {
+      void this.loadAccounts(); // the account now says "sign in needed"
+    }
+    if (before?.sending && !status.sending) {
+      if (!status.error) this.offline = false; // the send reached Gmail
+      void this.loadAccounts(); // stored counts: a trashed message may have left the device
+      if (status.dropped.length > 0) void this.reloadList(); // the dropped message shows Gmail's labels
+    }
+  }
+
+  /**
+   * Sends the changes that wait for Gmail now. Resolves when the sends have finished. Nothing
+   * is lost when it fails: the changes stay and the status says why.
+   */
+  async sendNow(allAccounts = false) {
+    const accounts = allAccounts ? this.accounts : this.inScope;
+    const ids = accounts.filter((a) => (this.outbox[a.id]?.pending ?? 0) > 0).map((a) => a.id);
+    if (ids.length === 0) return;
+    try {
+      for (const status of await api.outboxSendNow(ids)) this.#outboxChanged(status);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
   /** Reads the accounts from SQLite. Falls back to "all" if the chosen account is gone. */
   async loadAccounts() {
     this.accounts = await api.accountsList();
@@ -220,13 +288,23 @@ class App {
         if (seq !== this.#listSeq) return; // a newer request replaced this one
         this.rows = page.rows;
         this.next = null;
+        this.starred = [];
+        this.starredTotal = 0;
+        this.#excludingStarred = false;
         this.searchNext = page.next;
         this.searchInfo = { coverage: page.coverage, ignored: page.ignored };
       } else {
-        const page = await api.listMessages(this.#accountFilter(), this.folderId, null, PAGE_SIZE);
+        const applies = this.starredApplies;
+        const [page, section] = await Promise.all([
+          api.listMessages(this.#accountFilter(), this.folderId, null, PAGE_SIZE, applies),
+          applies ? api.listStarred(this.#accountFilter(), this.folderId) : null,
+        ]);
         if (seq !== this.#listSeq) return;
         this.rows = page.rows;
         this.next = page.next;
+        this.starred = section?.rows ?? [];
+        this.starredTotal = section?.total ?? 0;
+        this.#excludingStarred = applies;
         this.searchNext = null;
         this.searchInfo = null;
       }
@@ -271,7 +349,13 @@ class App {
     const seq = ++this.#listSeq;
     this.listLoading = true;
     try {
-      const page = await api.listMessages(this.#accountFilter(), this.folderId, cursor, PAGE_SIZE);
+      const page = await api.listMessages(
+        this.#accountFilter(),
+        this.folderId,
+        cursor,
+        PAGE_SIZE,
+        this.#excludingStarred,
+      );
       if (seq !== this.#listSeq) return;
       this.rows = [...this.rows, ...page.rows];
       this.next = page.next;
@@ -336,6 +420,8 @@ class App {
       this.current = view;
       const row = this.rows.find((r) => r.id === id);
       if (row) row.has_body = true; // it can be read offline from now on
+      // Opening a message reads it. Works offline like any action: Gmail hears of it later.
+      if (marksReadOnOpen(view)) void this.act(id, "mark_read");
     } catch (e) {
       if (seq !== this.#messageSeq) return;
       const error = api.toAppError(e);
@@ -344,6 +430,85 @@ class App {
       this.messageError = error;
     } finally {
       if (seq === this.#messageSeq) this.messageLoading = false;
+    }
+  }
+
+  /**
+   * Archives, trashes, stars, ... one message. The change is applied to SQLite at once and sent
+   * to Gmail later, so this works offline and never waits for the network. The list shows the
+   * result straight away: a message that moved leaves it and the pane shows the next one below.
+   */
+  async act(messageId: number, action: api.Action) {
+    const order = this.navRows; // before the change: the next message is chosen from it
+    try {
+      const row = await api.actOnMessage(messageId, action);
+      const next = idAfter(order, messageId);
+      if (leavesList(action, this.searchActive)) {
+        this.#remove(row.id);
+        if (this.selectedId === row.id) {
+          if (next !== null) void this.openMessage(next);
+          else this.closeMessage();
+        }
+      } else {
+        this.#update(row);
+        void this.#refreshOpen(row.id);
+      }
+    } catch (e) {
+      this.fail(e);
+      await this.reloadList(); // show what is really stored
+    }
+  }
+
+  /** Takes a row out of the section and the list. */
+  #remove(id: number) {
+    if (this.starred.some((r) => r.id === id)) {
+      this.starred = this.starred.filter((r) => r.id !== id);
+      this.starredTotal = Math.max(0, this.starredTotal - 1);
+    }
+    this.rows = this.rows.filter((r) => r.id !== id);
+  }
+
+  /**
+   * Shows a row whose star or read state changed. With the Starred section, a starred message
+   * moves into it and an unstarred one returns to its date position in the list.
+   */
+  #update(row: api.MessageRow) {
+    const inStarred = this.starred.some((r) => r.id === row.id);
+    if (!this.#excludingStarred) {
+      const shown = this.rows.find((r) => r.id === row.id);
+      if (shown) Object.assign(shown, { is_read: row.is_read, is_starred: row.is_starred });
+      return;
+    }
+    if (row.is_starred) {
+      const before = this.rows.find((r) => r.id === row.id) ?? row;
+      this.rows = this.rows.filter((r) => r.id !== row.id);
+      if (!inStarred) this.starredTotal += 1;
+      this.starred = insertByDate(this.starred, { ...before, ...row }).slice(0, STARRED_SHOWN);
+      return;
+    }
+    if (inStarred) {
+      this.starred = this.starred.filter((r) => r.id !== row.id);
+      this.starredTotal = Math.max(0, this.starredTotal - 1);
+    }
+    // Back in the list at its date position, if that part of the list is loaded. Otherwise it
+    // comes with a later page.
+    const last = this.rows[this.rows.length - 1];
+    if (this.next === null || !last || isNewer(row, last)) {
+      this.rows = insertByDate(this.rows, row);
+    } else {
+      const shown = this.rows.find((r) => r.id === row.id);
+      if (shown) Object.assign(shown, { is_read: row.is_read, is_starred: row.is_starred });
+    }
+  }
+
+  /** Reads the open message again from SQLite (no network): its buttons follow its new state. */
+  async #refreshOpen(id: number) {
+    if (this.selectedId !== id || !this.current) return;
+    try {
+      const view = await api.getMessage(id);
+      if (this.selectedId === id) this.current = view;
+    } catch {
+      // The pane keeps what it shows. The next open reads it again.
     }
   }
 
@@ -423,6 +588,8 @@ class App {
       await api.logout(id);
       if (this.current?.header.account_id === id) this.closeMessage();
       this.#clearReport(id);
+      const { [id]: _removed, ...others } = this.outbox;
+      this.outbox = others;
       if (this.scope === id) {
         this.scope = "all";
         saveScope("all");

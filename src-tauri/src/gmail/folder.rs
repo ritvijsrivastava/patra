@@ -11,6 +11,10 @@ const ARCHIVE_ID: &str = "ARCHIVE";
 pub const ARCHIVE_QUERY: &str = "-in:inbox -in:sent -in:drafts";
 /// A message with any of these labels is not archived.
 const NOT_ARCHIVED: [&str; 5] = ["INBOX", "SENT", "DRAFT", "SPAM", "TRASH"];
+/// A message with either of these labels is in no mailbox folder (Inbox, Sent, Drafts) but its
+/// own. Gmail's listing leaves such messages out, and a message that was just moved to Trash
+/// keeps its `SENT` label until Gmail says otherwise.
+const NOT_IN_A_MAILBOX: [&str; 2] = ["SPAM", "TRASH"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Folder {
@@ -65,10 +69,14 @@ impl Folder {
         }
     }
 
-    /// Which stored messages are in this folder.
+    /// Which stored messages are in this folder. Spam and Trash hold what carries their label; the
+    /// other label folders leave out messages that carry `SPAM` or `TRASH`.
     pub fn membership(&self) -> Membership<'_> {
         match self {
-            Folder::Label(id) => Membership::HasLabel(id),
+            Folder::Label(id) if NOT_IN_A_MAILBOX.contains(&id.as_str()) => {
+                Membership::HasLabel(id)
+            }
+            Folder::Label(id) => Membership::HasLabelButNone(id, &NOT_IN_A_MAILBOX),
             Folder::Archive => Membership::HasNoneOf(&NOT_ARCHIVED),
         }
     }
@@ -101,6 +109,19 @@ mod tests {
     fn a_label_folder_holds_messages_with_that_label() {
         assert!(Folder::inbox().contains(&labels(&["INBOX", "UNREAD"])));
         assert!(!Folder::inbox().contains(&labels(&["SENT"])));
+    }
+
+    #[test]
+    fn a_mailbox_folder_leaves_out_trashed_and_spam_messages_but_those_folders_hold_them() {
+        let sent = Folder::Label("SENT".into());
+        assert!(sent.contains(&labels(&["SENT", "UNREAD"])));
+        assert!(
+            !sent.contains(&labels(&["SENT", "TRASH"])),
+            "trashed from Sent"
+        );
+        assert!(!Folder::inbox().contains(&labels(&["INBOX", "SPAM"])));
+        assert!(Folder::Label("TRASH".into()).contains(&labels(&["SENT", "TRASH"])));
+        assert!(Folder::Label("SPAM".into()).contains(&labels(&["SPAM"])));
     }
 
     #[test]

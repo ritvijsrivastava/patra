@@ -261,6 +261,7 @@ Internal control flow also uses errors: `NotFound` from `history` triggers `repa
 | `gmail_refresh` (automatic at start, "Try again") | Rejects with `offline`; banner stays. |
 | Sync | Each account's report has `error.kind = "offline"`; banner shown; no red error. A network that drops packets is detected after the 10 s connect timeout. |
 | Search | Works (SQLite only). Covers header text of every synced message and the body of messages opened before |
+| Archive, trash, star, mark read, spam (`message_act`) | Work: the list changes at once and the change waits in `pending_actions`. `outbox_send_now` and the timer send it when the connection is back. |
 | Open a message | Works if it was opened before (body stored). Otherwise `offline`; the list marks which messages are stored (`has_body`). |
 | Add account | Rejects with `offline` (the token exchange needs Google). |
 | Sign out | Works locally; the Google revoke fails silently. |
@@ -294,6 +295,8 @@ sequenceDiagram
 - No account lock is taken: reading works while that account syncs.
 - Errors: `offline` and `needs_login` (which also sets the needs-login flag) go to the UI as they are. A message deleted while downloading is `not_found`.
 - A stored body is never refetched, and stays until the message is deleted.
+- `MessageView` also carries `folders`, the ids of the folders the message is in, so the UI offers the right actions (Phase 5).
+- After the message shows, the UI marks an unread one read with `message_act("mark_read")` (see 10d), except in Trash and Spam. It works offline like any action.
 
 ## 10c. Search (Phase 4)
 
@@ -323,11 +326,39 @@ sequenceDiagram
 - Order: `newest` and `oldest` page with a `(tier, date, id)` cursor; `best` orders by tier, then `bm25` (the whole typed text and runs of neighbouring words are in the query as phrases, so a message with the words in a row scores above one with them apart), pages with an offset and stops at 500 results, partial matches included.
 - Searching waits while a sync batch is being written (one SQLite connection).
 
+## 10d. An action and the outbox (Phase 5)
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant M as mail::message_act
+    participant DB as SQLite
+    participant O as outbox::send_account
+    participant G as Gmail
+    UI->>M: message_act(messageId, action)
+    M->>DB: enqueue_action: change labels and flags, merge into pending_actions (one transaction)
+    M-->>UI: the updated MessageRow (no network wait)
+    M->>O: send_in_background(account)
+    O->>DB: claim_pending (rows marked sending)
+    O->>G: modify / trash / untrash per message, or batchModify for 10+ identical changes
+    alt Gmail accepts
+        O->>DB: finish_pending: delete the row if seq is unchanged, store the labels Gmail reports
+    else offline, sign-in or scope rejected
+        O->>DB: release_pending: rows stay, no failure counted
+    else another error
+        O->>DB: fail_pending (attempts + 1); a batch is retried one by one; 5 failures drop the row and refetch the message
+    end
+    O-->>UI: event gmail-outbox (status)
+```
+
+A send also starts at app start, after every sync, from `outbox_send_now` (Send now, browser `online`), and from a timer every 60 seconds (every 5 minutes after 5 failed rounds) while a change waits. Rules: `docs/plans/phase-5-actions.md` sections 3 and 4, ADR-039 and ADR-040.
+
 ## 11. Events (Rust to UI)
 
 | Event | Emitted by | When | UI effect |
 |---|---|---|---|
 | `gmail-auth-url` | `gmail_login` | Before opening the browser | Shows a copy-paste link |
 | `gmail-sync-progress` `{account_id, stored}` | `sync_account` closure, called by `store_batches` | After every stored batch | Updates that account's "N messages stored" line |
+| `gmail-outbox` `OutboxStatus` | `outbox::send_account` | A send starts or ends | Updates the "N changes waiting" line (step 6) |
 
 The UI clears both in `#run`'s `finally` block.

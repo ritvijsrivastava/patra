@@ -11,7 +11,7 @@ Goals:
 - No credentials ship in the repo. The user brings their own Google Cloud OAuth client.
 - Provider-specific code is isolated so a second provider can be added.
 
-Non-goals (for now): message bodies and the message view, search, sending mail, push notifications, secure storage outside Linux.
+Non-goals (for now): sending mail, permanent delete, selecting many messages, push notifications, secure storage outside Linux.
 
 ## 2. System context
 
@@ -113,6 +113,9 @@ flowchart TB
 | `sanitize.rs`, `sanitize_css.rs` | Turn untrusted mail HTML into safe HTML (allow-list, CSS filter, remote images blocked). Pure | `ammonia`, `cssparser` |
 | `gmail/mime.rs` | Read Gmail's part tree into bodies and attachments. Pure | `base64`, `encoding_rs` |
 | `lib/messageDocument.ts`, `lib/Mailbox.svelte`, `lib/MessagePane.svelte` | The reading pane: layout, sandboxed iframe, link and image handling | `app`, `api` |
+| `gmail/action.rs` | The ten mail actions and the label change each one is (pure) | nothing |
+| `gmail/outbox.rs` | Sends the label changes waiting in `pending_actions` to Gmail: `plan_sends` (single calls or batches), failure rules, the timer, `outbox_status`, `outbox_send_now`, event `gmail-outbox`. The sending logic is not Tauri | `Api`, `Db`, `sync::folder_requested`, `Sessions` |
+| `lib/actions.ts`, `lib/outbox.ts` | Which buttons a message gets, what an action does to the list, the outbox lines in the sync bar (pure) | `api` types |
 | `gmail/session.rs` | One `Api` per account, per-account locks, login lock | `Api`, `Error` |
 | `gmail/sync.rs` | Decide what to fetch and store for one account; resume and repair | `Api`, `Db`, `Folder`. **Not Tauri.** |
 | `gmail/api.rs` | The only code that knows Gmail's wire format and HTTP behaviour | `reqwest`, `rate_limit`, `oauth` (token refresh), `db` types |

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { buttonsFor } from "./actions";
   import { app } from "./app.svelte";
   import { formatSize } from "./format";
   import { buildDocument, parseLinkMessage } from "./messageDocument";
@@ -7,6 +8,8 @@
   let frame = $state<HTMLIFrameElement>();
 
   const view = $derived(app.current);
+  /** The actions that fit the folders the open message is in. */
+  const buttons = $derived(view ? buttonsFor(view.folders, view.header) : []);
   /** The page inside the iframe. Rebuilt when the message or the images choice changes. */
   const srcdoc = $derived(view?.body.html ? buildDocument(view.body.html, app.loadImages) : "");
 
@@ -76,6 +79,16 @@
           {/if}
         </dl>
       </header>
+
+      {#if buttons.length > 0}
+        <div class="actions" role="toolbar" aria-label="Message actions">
+          {#each buttons as button (button.action)}
+            <button type="button" onclick={() => app.act(view.header.id, button.action)}>
+              {button.label}
+            </button>
+          {/each}
+        </div>
+      {/if}
 
       {#if view.body.attachments.length > 0}
         <h3 class="attachments-title">Attachments</h3>
@@ -175,6 +188,14 @@
   .meta dd {
     margin: 0;
     overflow-wrap: anywhere;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .actions button {
+    min-block-size: 2rem;
   }
   .attachments-title {
     margin: 0;

@@ -29,11 +29,17 @@ pub fn run() {
             let db = db::Db::open(&dir.join("patra.db"))?;
             log::info!("database ready in {}", dir.display());
 
+            // A sender that died (app closed mid-send) left its changes marked as being sent.
+            tauri::async_runtime::block_on(db.run(|c| db::release_all_pending(c)))?;
+
             app.manage(db);
             // Shared by all commands: one Gmail session and one lock per account.
             app.manage(gmail::session::Sessions::default());
             app.manage(gmail::session::AccountLocks::default());
             app.manage(gmail::session::LoginLock::default());
+            app.manage(gmail::outbox::Outbox::default());
+            // Sends what an earlier run left, then retries on a timer while changes wait.
+            gmail::outbox::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -45,6 +51,10 @@ pub fn run() {
             mail::messages_list,
             mail::message_get,
             mail::messages_search,
+            mail::message_act,
+            mail::messages_starred,
+            gmail::outbox::outbox_status,
+            gmail::outbox::outbox_send_now,
             links::open_link
         ])
         .run(tauri::generate_context!())
