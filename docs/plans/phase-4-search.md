@@ -1,6 +1,6 @@
 # Plan: Phase 4, search
 
-Status: **IMPLEMENTED (all 7 steps). Waiting for your manual test of the built app (section 6).**
+Status: **IMPLEMENTED and tested by the user in the built app (section 6), including the revision in section 8b.**
 
 | Step | State | Commit |
 |---|---|---|
