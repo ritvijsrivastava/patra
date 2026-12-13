@@ -45,7 +45,8 @@ Only the Rust side talks to the network. The WebView never calls Google.
 flowchart TB
     subgraph webview[WebView: src/]
         page[routes/+page.svelte<br/>composes the parts]
-        comps[lib/ AccountBar, SyncBar,<br/>MessageList, OfflineBanner]
+        comps[lib/ AccountBar, SyncBar, Mailbox,<br/>MessageList, MessagePane, OfflineBanner]
+        doc[lib/messageDocument.ts<br/>iframe page, link messages]
         state[lib/app.svelte.ts<br/>shared state and actions]
         apits[lib/api.ts<br/>typed invoke and listen]
     end
@@ -53,7 +54,10 @@ flowchart TB
     subgraph rust[Rust process: src-tauri/src/]
         lib[lib.rs<br/>run, setup, handler table]
         cmds[gmail/mod.rs<br/>accounts_list, gmail_refresh,<br/>gmail_login, gmail_sync, gmail_logout<br/>Error, AccountView]
-        mail[mail.rs<br/>messages_list]
+        mail[mail.rs<br/>messages_list, message_get]
+        links[links.rs<br/>open_link]
+        san[sanitize.rs, sanitize_css.rs<br/>mail HTML to safe HTML]
+        mime[gmail/mime.rs<br/>MIME parts to bodies]
         sess[gmail/session.rs<br/>Sessions, AccountLocks, LoginLock]
         sync[gmail/sync.rs<br/>sync algorithms]
         api[gmail/api.rs<br/>HTTP client, retry, wire format]
@@ -66,9 +70,11 @@ flowchart TB
     end
 
     page --> comps --> state --> apits
+    comps --> doc
     apits -- "invoke(name,args)" --> lib
     lib --> cmds
     lib --> mail
+    lib --> links
     cmds -- "emit(event)" --> apits
     cmds --> sess
     cmds --> sync
@@ -78,6 +84,9 @@ flowchart TB
     cmds --> db
     mail --> db
     mail --> folder
+    mail -- "first open only" --> cmds
+    cmds --> san
+    api --> mime
     sync --> api
     sync --> db
     sync --> folder
@@ -94,7 +103,11 @@ flowchart TB
 | `lib/*.svelte`, `routes/+page.svelte` | Render and call actions on `app` | `app` only |
 | `lib.rs` | Build the app, open the DB, manage shared state, register commands | Everything at wiring level |
 | `gmail/mod.rs` | Commands the UI calls for accounts and sync; session setup; error and view types | Tauri, `Db`, `Api`, `sync`, `session` |
-| `mail.rs` | Read side: message lists from SQLite, no network | `Db`, `Folder` |
+| `mail.rs` | Read side: message lists and opened messages from SQLite; asks `gmail::download_body` only for a message never opened | `Db`, `Folder`, `gmail` |
+| `links.rs` | Opens `http`, `https`, `mailto` links in the system browser | `url` |
+| `sanitize.rs`, `sanitize_css.rs` | Turn untrusted mail HTML into safe HTML (allow-list, CSS filter, remote images blocked). Pure | `ammonia`, `cssparser` |
+| `gmail/mime.rs` | Read Gmail's part tree into bodies and attachments. Pure | `base64`, `encoding_rs` |
+| `lib/messageDocument.ts`, `lib/Mailbox.svelte`, `lib/MessagePane.svelte` | The reading pane: layout, sandboxed iframe, link and image handling | `app`, `api` |
 | `gmail/session.rs` | One `Api` per account, per-account locks, login lock | `Api`, `Error` |
 | `gmail/sync.rs` | Decide what to fetch and store for one account; resume and repair | `Api`, `Db`, `Folder`. **Not Tauri.** |
 | `gmail/api.rs` | The only code that knows Gmail's wire format and HTTP behaviour | `reqwest`, `rate_limit`, `oauth` (token refresh), `db` types |
@@ -113,7 +126,8 @@ These keep the provider swappable and the code testable.
 3. `gmail/sync.rs` does not import Tauri. Progress leaves through a closure (`on_progress: &impl Fn(i64)`).
 4. All SQL lives in `db.rs`. No SQL in sync, command, or mail code.
 5. All deletes go through `delete_account`, `delete_messages`, `delete_labels` (see [database.md](database.md#integrity-rules)).
-6. Provider code (`gmail/`) writes to SQLite. The UI reads mail through `mail.rs` (SQLite only). Network commands never return message lists.
+6. Provider code (`gmail/`) writes to SQLite. The UI reads mail through `mail.rs` (SQLite). Network commands never return message lists. The one exception to "no network in `mail.rs`": opening a message never opened before downloads its body through `gmail::download_body`, which stores it; later opens read SQLite only.
+8. Mail HTML is shown only after `sanitize.rs`, and only inside the sandboxed iframe (ADR-035). Never put mail HTML into the app page itself.
 7. The frontend calls Rust only through `lib/api.ts`.
 
 ## 5. Runtime and threading
@@ -151,6 +165,8 @@ flowchart LR
 | Secrets | `keyring-core` + Secret Service (Linux) | Tokens never touch disk (ADR-017) |
 | Parallel fetch | `futures-util` (`buffer_unordered`, `join_all`) | Bounded concurrency, parallel accounts (ADR-011, ADR-028) |
 | Logging | `log` + `tauri-plugin-log` | Terminal and file |
+| Mail HTML | `ammonia` (allow-list sanitizer), `cssparser` (inline CSS), `encoding_rs` (charsets) | Sanitize in Rust once, store only the safe result (ADR-035) |
+| Frontend tooling | Prettier (`prettier-plugin-svelte`), Node's built-in test runner, `svelte-check` | `npm run format`, `npm test`, `npm run check` |
 
 ## 7. Build and run
 
@@ -164,6 +180,7 @@ flowchart LR
     bld --> rwin["window loads frontendDist"]
 ```
 
+- The Content Security Policy in `tauri.conf.json` applies to the built app only (Tauri adds it to assets it serves); `tauri dev` loads from Vite without it. Test security changes with `npm run tauri build -- --no-bundle`.
 - Crate layout: library `patra_lib` (`lib.rs`) plus a one-line binary (`main.rs`). Android has no `main()`; `#[tauri::mobile_entry_point]` exports `run`.
 - `crate-type = ["staticlib", "cdylib", "rlib"]`: `rlib` for desktop, the others for mobile.
 - Frontend imports use relative paths (`../lib/...`). The `$lib` alias does not resolve with this SvelteKit/tsconfig setup.

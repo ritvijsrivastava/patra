@@ -175,7 +175,7 @@ Constraints worth knowing:
 | `http()`, `client(connect_timeout)` | `reqwest::Client` with a 10 s connect timeout and a 30 s request timeout (`CONNECT_TIMEOUT`, `REQUEST_TIMEOUT`). `client` takes the connect timeout so a test can use a short one. |
 | `blocking(f)`, `open_browser(url)`, `config_dir(app)` | As before. |
 
-## 13b. `sanitize.rs` and `sanitize_css.rs` (Phase 3, steps 1 and 1b; not wired into a command yet)
+## 13b. `sanitize.rs` and `sanitize_css.rs` (used by `fetch_and_store_body`)
 
 | Item | Detail |
 |---|---|
@@ -188,7 +188,7 @@ Constraints worth knowing:
 | Plan deviation | The plan allowed "calc limited or dropped": dropped. `cssparser` 0.38 has no `new_custom_error`, so rejections use `ParseErrorKind::Custom(())` |
 | Deviation from the plan | Also drops `noscript`, `template`, `title` with content (same policy, text would otherwise show in the page) |
 
-## 13c. `gmail/mime.rs` (Phase 3, step 2; not wired into a command yet)
+## 13c. `gmail/mime.rs` (used by `Api::fetch_full`)
 
 Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`, `filename`, `headers`, `body{attachmentId,size,data}`, `parts`). Output is `ParsedBody { html, text, attachments, truncated }` from `parse_body`. HTML is not sanitized here.
 

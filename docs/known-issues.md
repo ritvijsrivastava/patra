@@ -13,6 +13,8 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-17 | Low | One early "Sign in again" right after revoking ended with a token Google rejected (not reproduced) |
 | KI-18 | Low | `<style>` blocks in HTML mail are dropped, so some newsletters look plain (planned for after Phase 3) |
 | KI-19 | Low | Links in plain-text mail are not clickable (planned for after Phase 3) |
+| KI-20 | Medium | The reading pane and CSP are not yet verified in the built app (WebKitGTK); the CSP is not enforced by `tauri dev` |
+| KI-21 | Low | `cid:` inline images in mail are not shown (the sanitizer drops them) |
 
 ## KI-10
 **Android and non-Linux sign-in not implemented.** `secrets::init` returns an error off Linux; `open_browser` does nothing off Linux, and `open_link` (links in messages) returns an error off Linux; Android OAuth approach is open (ADR-027).
@@ -36,6 +38,12 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 **Links in plain-text mail are not clickable.** Plain text is shown in a `<pre>`. Planned follow-up: turn `http`/`https` URLs into links opened in the system browser. Decided to do this after Phase 3.
 
 ---
+
+## KI-20
+**The reading pane and CSP are not yet verified in the built app.** Everything was verified with automated tests and, for the iframe and CSP, in Chromium 158 with a throwaway harness. Tauri on Linux uses WebKitGTK, and `tauri dev` does not enforce the CSP (Tauri adds it to assets it serves itself; UNVERIFIED, from reading its source). Manual test: `npm run tauri build -- --no-bundle`, run `src-tauri/target/release/patra`, then the checklist in docs/plans/phase-3-message-view.md section 11. If a message shows no colours, see ADR-035 (style nonce).
+
+## KI-21
+**`cid:` inline images are not shown.** Mail that embeds images from its own attachments (`<img src="cid:...">`) shows a blank spot, because the sanitizer drops any image source that is not a `data:` raster or a remote URL. The attachment list records `content_id` and `is_inline`, so a later change can resolve them after attachment download exists.
 
 ## Fixed
 

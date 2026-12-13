@@ -2132,15 +2132,15 @@ Row relations (kept by code, not by SQLite):
 
 ## 11. Tests
 
-Run: `cd src-tauri && cargo test` (87 tests). Frontend: `npm run check` and `npm run build`.
+Run: `cd src-tauri && cargo test` (191 tests at the end of Phase 3). Frontend: `npm run check`, `npm test` (25), `npm run format:check` and `npm run build`.
 No test calls Google. The API base URL and revoke URL point to unresolvable hosts in test builds, and tests use the local fake server in `test_support.rs`.
-The frontend has no tests.
+The frontend has unit tests only for pure helpers (`src/lib/*.test.ts`); components are checked by hand.
 
 ---
 
 ## 12. Not built yet (from ../PLAN.md)
 
-- Opening a message, body download, HTML sanitizing (Phase 3). The read-only list exists; rows are not clickable.
+- Done after this walkthrough was written (Phase 3): opening a message, body download, HTML sanitizing, the reading pane, the CSP. They are described in [low-level-design.md](low-level-design.md) sections 13b to 13e and 16, [data-flow.md](data-flow.md) section 10b and ADR-035 in [decisions.md](decisions.md), not line by line here. The sections above predate them.
 - Search with FTS5 (Phase 4).
 - Actions (archive, delete, star, mark read), compose and send.
 - Android OAuth and keystore (`secrets::init` errors on non-Linux).

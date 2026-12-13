@@ -1,6 +1,6 @@
 # Plan: Phase 3, open a message
 
-Status: **IN PROGRESS. Backend done (steps 1 to 4). Frontend (5), CSP (6) and final docs (7) not started.**
+Status: **IMPLEMENTED (all 7 steps). Waiting for your manual test of the built app (section 11), KI-20.**
 
 | Step | State | Commit |
 |---|---|---|
@@ -11,7 +11,7 @@ Status: **IN PROGRESS. Backend done (steps 1 to 4). Frontend (5), CSP (6) and fi
 | 4 `fetch_full`, `message_get` | Done | `787ef66` |
 | 5 frontend | Done (this commit). Deviation: see below | see git log |
 | 6 CSP | Done (this commit); needs your manual test of the built app | see git log |
-| 7 final docs | Not started | |
+| 7 final docs | Done (this commit) | see git log |
 
 Decisions taken at step 5:
 1. **Links inside the message: option A.** `sandbox="allow-scripts"` with a hash-pinned script that reports clicks; Rust opens only `http`, `https` and `mailto`.
@@ -220,7 +220,10 @@ Deferred until after Phase 3 (your decision; tracked as KI-18 and KI-19 in known
 
 Total: about 17 hours of agent work (2 to 2.5 days). Step 5 is the largest; if you want smaller commits it splits into layout first, then iframe and images.
 
-## 11. Manual test (you, after step 6, about 15 minutes)
+## 11. Manual test (you, about 15 minutes)
+
+Use the **built** app, not `tauri dev`: the CSP is not enforced in dev. `npm run tauri build -- --no-bundle`, then run `src-tauri/target/release/patra` (about 5 minutes to build the first time). The extra checks below the numbered list were added after the build.
+
 
 1. Open a plain-text mail, a newsletter, and a mail with an attachment. Names and sizes show; no download button.
 2. Turn off Wi-Fi: reopen the same mails (works); open a never-opened one (offline message, no crash).
@@ -228,6 +231,9 @@ Total: about 17 hours of agent work (2 to 2.5 days). Step 5 is the largest; if y
 3b. A mail with inline colors and a `style="background:url(http://...)"`: colors show, the background URL is never requested.
 4. Click a link: it opens in the system browser, not inside Patra.
 5. Unified view: header shows the right account.
+6. Narrow the window below about 900 px: one column, opening a message shows it with a **Back to list** button; widen it: two panes.
+7. Keyboard: Tab to the list, arrow keys move between rows, Enter opens, Tab reaches the message.
+8. Colours and layout in a newsletter look right (if everything is plain black on white, see ADR-035, style nonce).
 
 ## 12. Risks
 

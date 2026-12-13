@@ -76,7 +76,7 @@ sync_state(
 - `to_addrs`, `cc_addrs`, `bcc_addrs` store the raw header string. Parse into structured form later. `bcc` is mostly present only on sent mail.
 - Remote deletions are hard-deleted locally during reconcile.
 - Indexes are declared by hand. Without foreign keys nothing creates them implicitly.
-- Not in Phase 2, added by a new migration when needed: `accounts.sync_window_days` (sync window setting), `messages.body_state` (`none|text_only|full`, Phase 3), `message_bodies` (Phase 3), `message_search` FTS5 (Phase 4), `attachments` (metadata only, later).
+- Not in Phase 2, added by a new migration when needed: `accounts.sync_window_days` (sync window setting), `message_search` FTS5 (Phase 4). Done in Phase 3 (schema V3): `message_bodies` and `attachments` (metadata); `messages.body_state` was not needed, a body row is the state.
 - FTS5 tokenizer (Phase 4): `unicode61`, diacritics removed, prefix indexes. No trigram for now.
 - Attachments are never stored locally. Fetch on demand.
 
@@ -198,7 +198,7 @@ Header fetching:
    4. Gmail client: authenticated requests, token refresh, backoff. (half a day)
    5. Labels sync and initial header sync with resume. (half a day to 1 day)
    6. Incremental sync via `history.list`, reconcile on 404. (half a day)
-3. Reading: message view, bodies, sanitized HTML, images blocked. (3 to 4 days) The read-only message list (flat, unified or per account, paged) was pulled forward and exists already; rows are not clickable.
+3. DONE (needs a manual test of the built app). Reading: message view, bodies, sanitized HTML, images blocked, strict CSP. See docs/plans/phase-3-message-view.md and ADR-035. Originally: message view, bodies, sanitized HTML, images blocked. (3 to 4 days) The read-only message list (flat, unified or per account, paged) was pulled forward earlier; rows were not clickable.
 4. Search: bodies in window, FTS5 index, search box. (2 days)
 
 Estimates assume one developer working full days.
