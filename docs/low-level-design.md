@@ -148,7 +148,7 @@ Constraints worth knowing:
 | `incremental` | Apply `history.list` changes; all or nothing. |
 | `repair` | Full refresh after lost history. |
 | `store_batches` | Fetch + store in chunks of 100, store partial results before returning an error; emits progress. |
-| `folder_state`, `sweep_orphans` | Small helpers. |
+| `folder_state`, `folder_requested`, `sweep_orphans` | Small helpers. `folder_requested(db, account, label)` is true once a folder's sync was started (`in_progress` or `done`); used for the Spam/Trash rule (ADR-033). |
 
 `on_progress: &impl Fn(i64)` keeps the module free of Tauri.
 

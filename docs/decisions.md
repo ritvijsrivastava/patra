@@ -40,6 +40,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-030 | Shared session per account, per-account locks | Accepted |
 | ADR-031 | Local-first account list, last-known totals in `sync_state` | Accepted |
 | ADR-032 | Minimal read-only message list pulled forward from Phase 3 | Accepted |
+| ADR-033 | Spam and Trash are kept once the user started syncing them | Accepted |
 
 ---
 
@@ -232,3 +233,11 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 - **Decision:** Add `messages_list` (new `mail.rs`, SQLite only) and a read-only list in the UI: sender, subject, date, snippet, read/star state, account label in the unified view, "Load more". Rows are not clickable. No bodies, no search.
 - **Why:** Smallest thing that makes the scope switch and offline reading real. `mail.rs` is the provider-neutral read side (ADR-002); `gmail/` stays write-only.
 - **Consequences:** Phase 3 now starts from "open a message" rather than "build a list". PLAN.md is updated.
+
+## ADR-033: Spam and Trash are kept once the user started syncing them
+- **Context:** The Inbox sync (`incremental`) keeps Spam and Trash mail out unless the user asked for that folder (ADR-008). The check was `folder state exists`, which is true for `in_progress` as well as `done`. KI-06 asked whether it should require `done`.
+- **Decision:** Keep the rule: **started counts**. It is now an explicit helper, `sync::folder_requested(db, account_id, label)`, with a doc comment, and Spam and Trash are decided independently.
+- **Why:** Requiring `done` loses data. Scenario: Spam is half synced (`in_progress`, saved page token at page 2), message X from page 1 is stored, then a label change on X reaches the Inbox sync. With a `done`-only rule X is dropped. The resumed Spam sync continues at page 2, never lists X again, and finishes `done` without it, until the user syncs Spam again (a refresh lists from page one).
+- **Rejected:** (B) require `done` plus a repair step that re-lists folders left `in_progress`: more code and state for no user benefit. (C) a separate "started" marker: `folder:<ID>:state` already says it.
+- **Tests:** `incremental_sync_keeps_spam_while_the_spam_folder_is_in_progress`, `..._keeps_trash_once_the_trash_folder_was_synced`, `..._keeps_trash_out_until_the_trash_folder_is_requested` (asking for Spam does not open Trash), plus the existing spam tests. Checked by temporarily making the rule strict: the in-progress test fails.
+- **Where:** `gmail/sync.rs`.

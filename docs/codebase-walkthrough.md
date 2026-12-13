@@ -1970,6 +1970,7 @@ Changes since the single-account version (code in section 7):
 - `sync_folder`: recovers from a rejected saved page token (`InvalidPageToken`): delete the token, restart from page one, once (KI-07).
 - `store_batches`: stores the messages `fetch_metadata` returned even when it also returned an error, then returns the error (KI-08).
 - `incremental`: returns the fetch error before writing anything, so `history_id` does not move.
+- `incremental`: the spam/trash gate is the helper `folder_requested(db, account_id, label)`: true once the folder's sync was *started* (`in_progress` or `done`), because dropping a half-synced folder's stored message would lose it for good (ADR-033).
 - Tests added: rejected token restarts the listing; a failed fetch keeps earlier messages; two accounts sync in parallel into one DB.
 
 ### 9.12 `gmail/test_support.rs` (tests only)
@@ -2118,7 +2119,7 @@ Row relations (kept by code, not by SQLite):
 
 ## 11. Tests
 
-Run: `cd src-tauri && cargo test` (81 tests). Frontend: `npm run check` and `npm run build`.
+Run: `cd src-tauri && cargo test` (84 tests). Frontend: `npm run check` and `npm run build`.
 No test calls Google. The API base URL and revoke URL point to unresolvable hosts in test builds, and tests use the local fake server in `test_support.rs`.
 The frontend has no tests.
 

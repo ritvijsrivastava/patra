@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: KI-06 resolved as by design: spam/trash retention helper renamed to `folder_requested`, documented, 3 tests added (84 total). New ADR-033.
 - 2026-12-13: Fixed KI-04: page title and window title are now `Patra`. `productName` and `identifier` unchanged.
 - 2026-12-13: Added plan `docs/plans/small-fixes-ki04-ki06-ki14.md` (page title, spam/trash retention rule, sign-in-again account check). Not implemented.
 - 2026-12-13: Multi-account change verified manually in the real app with real Gmail accounts (user-reported: all checks passed). KI-13 resolved. KI-14, KI-15, KI-16 stay open: the user did not report specific results for them.

@@ -50,7 +50,7 @@ Chunks of `BATCH_SIZE = 100`. For each chunk: `fetch_metadata`, then upsert foun
 2. Drop changes for messages that were also deleted.
 3. A change is fetched when: the message is already stored (refresh it), or its labels are unknown (must fetch to find out), or its labels include `INBOX`.
 4. 404s on fetch count as deleted. Any other fetch error aborts `incremental` before anything is written, so `history_id` stays and the same changes replay next time (all or nothing).
-5. Spam and trash rule: a fetched message with `SPAM` is dropped unless the Spam folder state exists (any state); likewise `TRASH`. A kept message must be already stored or in the Inbox.
+5. Spam and trash rule: a fetched message with `SPAM` is dropped unless the user has **requested** the Spam folder, meaning its `folder:SPAM:state` exists (`in_progress` or `done`, see `folder_requested`); likewise `TRASH`, independently. A kept message must be already stored or in the Inbox. `in_progress` counts on purpose (ADR-033): if a half-synced folder dropped a message it had stored, the resumed sync would continue from its saved page, never list that message again, and finish `done` without it.
 6. Write: upsert kept, delete gone, **then** save the new `history_id`.
 
 Effect: a new message in Sent or Archive is **not** fetched until that folder is synced; a message already stored in any folder is always refreshed.

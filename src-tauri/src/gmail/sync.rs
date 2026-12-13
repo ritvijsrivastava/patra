@@ -229,17 +229,14 @@ async fn incremental(api: &Api, db: &Db, account_id: i64, start: String) -> Resu
     let mut gone: Vec<String> = deleted.into_iter().collect();
     gone.extend(fetched.missing);
 
-    // Spam and trash are kept only if that folder was synced on request. Otherwise a message
-    // that moved there is dropped from the local copy, and one that arrived there is not stored.
-    let spam_synced = folder_state(db, account_id, &Folder::Label("SPAM".into()))
-        .await?
-        .is_some();
-    let trash_synced = folder_state(db, account_id, &Folder::Label("TRASH".into()))
-        .await?
-        .is_some();
+    // Spam and trash are kept only if the user asked for that folder (see `folder_requested`).
+    // Otherwise a message that moved there is dropped from the local copy, and one that arrived
+    // there is not stored.
+    let spam_requested = folder_requested(db, account_id, "SPAM").await?;
+    let trash_requested = folder_requested(db, account_id, "TRASH").await?;
     let has = |m: &db::NewMessage, label: &str| m.label_ids.iter().any(|l| l == label);
     let (found, dropped): (Vec<_>, Vec<_>) = fetched.found.into_iter().partition(|m| {
-        let hidden = (has(m, "SPAM") && !spam_synced) || (has(m, "TRASH") && !trash_synced);
+        let hidden = (has(m, "SPAM") && !spam_requested) || (has(m, "TRASH") && !trash_requested);
         !hidden && (stored.contains(&m.remote_id) || inbox.contains(&m.label_ids))
     });
     gone.extend(dropped.into_iter().map(|m| m.remote_id));
@@ -328,6 +325,17 @@ async fn folder_state(db: &Db, account_id: i64, folder: &Folder) -> Result<Optio
     Ok(db.run(move |c| db::get_state(c, account_id, &key)).await?)
 }
 
+/// Whether the user has asked for the folder: its sync was started (`in_progress`) or finished
+/// (`done`). The Inbox sync uses this for Spam and Trash, which it otherwise keeps out.
+///
+/// Started counts, not only finished, on purpose. If a half-synced folder dropped a message it
+/// had already stored (say after a label change), the resumed sync would continue from its saved
+/// page and never list that message again, so the folder would end up `done` without it.
+async fn folder_requested(db: &Db, account_id: i64, label: &str) -> Result<bool, Error> {
+    let folder = Folder::Label(label.into());
+    Ok(folder_state(db, account_id, &folder).await?.is_some())
+}
+
 /// Deletes dangling label links. Any found means a delete path skipped its cleanup: a bug.
 fn sweep_orphans(conn: &Connection) -> rusqlite::Result<()> {
     let orphans = db::sweep_orphans(conn)?;
@@ -346,6 +354,8 @@ mod tests {
     fn message_json(id: &str) -> String {
         let label = if id.starts_with("spam") {
             "SPAM"
+        } else if id.starts_with("trash") {
+            "TRASH"
         } else {
             "INBOX"
         };
@@ -665,6 +675,60 @@ mod tests {
             .unwrap();
 
         assert_eq!(ids(&db, account).await, ["spam-moved"]);
+    }
+
+    /// An Inbox sync whose history says `labels_added_to` got a label change. The message is
+    /// stored beforehand, so the test shows whether it survives.
+    async fn sync_with_a_label_change_on(
+        stored_id: &'static str,
+        states: &[(&'static str, &'static str)],
+    ) -> Vec<String> {
+        let history = format!(
+            r#"{{"history":[{{"labelsAdded":[{{"message":{{"id":"{stored_id}"}}}}]}}],"historyId":"120"}}"#
+        );
+        let (_server, api, db, account) = setup(move |t| {
+            if t.starts_with("/history?startHistoryId=100") {
+                return (200, history.clone());
+            }
+            common(t).unwrap_or((500, String::new()))
+        })
+        .await;
+        inbox_done(&db, account, "100").await;
+        store(&db, account, stored_id).await;
+        for (label, value) in states {
+            let folder = Folder::Label((*label).into());
+            let value = *value;
+            db.run(move |c| db::set_state(c, account, &folder.state_key(), value))
+                .await
+                .unwrap();
+        }
+
+        sync(&api, &db, account, &Folder::inbox(), &|_| {})
+            .await
+            .unwrap();
+        ids(&db, account).await
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_keeps_spam_while_the_spam_folder_is_in_progress() {
+        // A half-synced Spam folder still counts: dropping the message would lose it for good,
+        // because the resumed sync continues from its saved page (see `folder_requested`).
+        let kept = sync_with_a_label_change_on("spam-moved", &[("SPAM", STATE_IN_PROGRESS)]).await;
+        assert_eq!(kept, ["spam-moved"]);
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_keeps_trash_once_the_trash_folder_was_synced() {
+        let kept = sync_with_a_label_change_on("trash-moved", &[("TRASH", STATE_DONE)]).await;
+        assert_eq!(kept, ["trash-moved"]);
+    }
+
+    #[tokio::test]
+    async fn incremental_sync_keeps_trash_out_until_the_trash_folder_is_requested() {
+        // No Trash state: the stored message that moved to trash is dropped. Asking for Spam
+        // does not open the gate for Trash.
+        let kept = sync_with_a_label_change_on("trash-moved", &[("SPAM", STATE_DONE)]).await;
+        assert!(kept.is_empty(), "{kept:?}");
     }
 
     #[tokio::test]
