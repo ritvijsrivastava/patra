@@ -55,13 +55,13 @@ How secrets and mail data are handled today, and what is planned. Reasons: [deci
 
 Layers, outermost first. Each one alone would stop most attacks; all of them are in place:
 
-1. **Sanitizer** (Rust, when the body is downloaded). `ammonia` allow-list: no `script`, `style`, `iframe`, `object`, `embed`, `form`, `noscript`, `template`, `title`; links only `http`, `https`, `mailto`; images only `data:` rasters or remote ones that are blocked; inline `style` attributes through `sanitize_css` (no `url()`, no functions but colours, a short property list). Only the sanitized HTML is stored.
+1. **Sanitizer** (Rust, when the body is downloaded). `ammonia` allow-list: no `script`, `style`, `iframe`, `object`, `embed`, `form`, `noscript`, `template`, `title`; links only `http`, `https`, `mailto`; images only `data:` rasters or remote ones that are blocked; inline `style` attributes and `<style>` blocks through `sanitize_css` (no `url()`, no `@import`, no functions but colours, a short property list, rules rebuilt from tokens with no `<` in the output). Only the sanitized HTML is stored. The `<style>` filter runs on a repeat-until-stable loop as a precaution against mutation XSS.
 2. **Iframe sandbox.** `sandbox="allow-scripts"` without `allow-same-origin`: the page has an opaque origin and cannot reach the app. No popups, no top navigation, no forms. `referrerpolicy="no-referrer"`.
 3. **Page CSP** (meta tag in the iframe document): `default-src 'none'`, images from `data:` only until the user presses **Load images**, inline styles, one script pinned by hash, `base-uri` and `form-action` `'none'`.
 4. **App CSP** (`tauri.conf.json`): `default-src 'self'`, `script-src 'self'` plus the one hash, no `unsafe-eval`, `object-src 'none'`, `frame-src about:`, IPC only. `img-src` allows `http:` and `https:` because the iframe inherits it (needed for **Load images**).
 5. **Links.** In plain text, `linkify` makes links from `http`/`https` addresses only and the click is cancelled and sent to `open_link`. In HTML, the pinned script posts `{type, url}` to the parent; the app checks `event.source` and the message shape; Rust `open_link` re-checks the scheme and length. Nothing in the iframe can navigate.
 6. **Remote images** are blocked by default (tracking pixels). **Load images** is per message, in memory, and tells the user the sender can see the message was opened. Disabled offline.
-7. Not done: `cid:` images (shown as blocked/missing), `<style>` blocks (KI-18), a per-sender allow list, showing the real URL when it differs from the link text.
+7. Not done: `cid:` images (shown as blocked/missing), a per-sender allow list, showing the real URL when it differs from the link text.
 
 Checked in a real browser (Chromium 158, throwaway harness, not in the repo): hostile markup that bypasses the sanitizer (script, `onerror`, `@import`, CSS `url()`) did not run or load anything while images were blocked; a link click reached the app as a message from the iframe; inline colours applied under the inherited CSP. Not checked: WebKitGTK, the engine Tauri uses on Linux.
 

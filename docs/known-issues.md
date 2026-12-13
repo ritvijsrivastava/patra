@@ -7,14 +7,10 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | ID | Severity | Title |
 |---|---|---|
 | KI-10 | Low | Android and non-Linux sign-in not implemented |
-| KI-18 | Low | `<style>` blocks in HTML mail are dropped, so some newsletters look plain (planned for after Phase 3) |
 | KI-21 | Low | `cid:` inline images in mail are not shown (the sanitizer drops them) |
 
 ## KI-10
 **Android and non-Linux sign-in not implemented.** `secrets::init` returns an error off Linux; `open_browser` does nothing off Linux, and `open_link` (links in messages) returns an error off Linux; Android OAuth approach is open (ADR-027).
-
-## KI-18
-**`<style>` blocks in HTML mail are dropped.** Only `style=` attributes are kept, filtered by an allow-list (plan section 5a). Mail that relies on `<style>` looks plainer. Not built yet: Phase 3 is not started. Planned follow-up: parse the blocks and inline the safe rules into elements. Decided to do this after Phase 3.
 
 ## KI-21
 **`cid:` inline images are not shown.** Mail that embeds images from its own attachments (`<img src="cid:...">`) shows a blank spot, because the sanitizer drops any image source that is not a `data:` raster or a remote URL. The attachment list records `content_id` and `is_inline`, so a later change can resolve them after attachment download exists.
@@ -33,6 +29,7 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-14 | "Sign in again" could add a different account instead of renewing the flagged one | `login_hint` plus an email check; a different account is rejected with `wrong_account` before anything is saved (ADR-034). Verified manually with two real Google accounts (renew, wrong account, stale error cleared) |
 | KI-06 | Spam/trash "synced" rule counted `in_progress` | By design, made explicit: renamed to `folder_requested`, documented, tested (ADR-033). Requiring `done` would lose data |
 | KI-20 | The reading pane and CSP were not verified in the built app | Tested by the user in the built app (WebKitGTK) and reported as working. The CSP still applies only to the built app, not `tauri dev` |
+| KI-18 | `<style>` blocks in HTML mail were dropped, so newsletters looked plain | `sanitize_css::filter_stylesheet` rebuilds each `<style>` from tokens: same property allow-list as inline styles, selectors limited to types, classes, ids, attribute tests, combinators and a few pseudo-classes, `@media` kept, every other at-rule dropped, no `url()`, never a `<`. `class` and `id` attributes are now kept so the selectors match. Differs from the KI's idea (inline the rules into elements): the iframe already isolates the message, so the filtered block is kept as is, which also keeps `@media` and `:hover` |
 | KI-19 | Links in plain-text mail were not clickable | `lib/linkify.ts` finds `http`/`https` addresses; `PlainText.svelte` shows them as links that open in the system browser through `open_link`. Not linked: `www.` names, bare emails, addresses with a name and password (`https://trusted@evil`) |
 | KI-12 | `csp` was null | Strict CSP in `tauri.conf.json` (ADR-035), guarded by `src/lib/csp.test.ts`. Only applies to the built app, not `tauri dev` (see security.md). Verified in Chromium and, by the user, in the built app |
 | KI-04 | Page title was the template text | `src/app.html` title is `Patra`; window title in `tauri.conf.json` is `Patra` (`productName` and `identifier` unchanged so data paths stay) |

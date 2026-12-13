@@ -200,10 +200,7 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 | 4 | Prefetch | On click only; once fetched it is stored and readable offline (no list marker, changed after the first build) |
 | 5 | New crates | OK: `ammonia`, `encoding_rs`, `cssparser`. One online `cargo fetch` at the start of step 1 |
 
-Deferred until after Phase 3 (your decision; tracked as KI-18 and KI-19 in known-issues.md):
-- `<style>` blocks in HTML mail. Out of v1, so some newsletters look plainer.
-- Clickable links in plain-text mail. Out of v1.
-- Phase 3 does not design for either; the sanitizer and the pane render what is stored.
+Deferred until after Phase 3, then done (2026-12-13): `<style>` blocks (KI-18, via `filter_stylesheet` rather than inlining) and clickable links in plain-text mail (KI-19, `linkify`). Phase 3 itself did not design for either.
 
 ## 10. Steps, each its own commit, each leaves tests green
 

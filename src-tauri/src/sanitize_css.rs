@@ -1,4 +1,5 @@
-//! Filtering the `style` attribute of mail HTML.
+//! Filtering the CSS of mail HTML: `style` attributes ([`filter_style`]) and `<style>` blocks
+//! ([`filter_stylesheet`]).
 //!
 //! Only a small allow-list of properties with simple values survives (plan section 5a). The
 //! input is tokenized by `cssparser`, never split by hand, so `url(a;b)`, comments, escapes
@@ -324,6 +325,372 @@ fn number(value: f32) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
+// ---- <style> blocks ---------------------------------------------------------------------------
+
+/// A `<style>` block longer than this is dropped whole.
+const MAX_STYLESHEET_LENGTH: usize = 64 * 1024;
+/// Most rules kept from one block, counting rules inside `@media`.
+const MAX_RULES: usize = 500;
+/// Longest selector list kept.
+const MAX_SELECTOR_LENGTH: usize = 500;
+/// How deep `:not(...)` may nest.
+const MAX_SELECTOR_DEPTH: usize = 3;
+
+const PSEUDO_CLASSES: [&str; 11] = [
+    "hover",
+    "active",
+    "focus",
+    "link",
+    "first-child",
+    "last-child",
+    "only-child",
+    "first-of-type",
+    "last-of-type",
+    "empty",
+    "root",
+];
+const PSEUDO_FUNCTIONS: [&str; 5] = [
+    "not",
+    "nth-child",
+    "nth-last-child",
+    "nth-of-type",
+    "nth-last-of-type",
+];
+/// Units accepted in a media query besides the length units.
+const MEDIA_UNITS: [&str; 2] = ["dpi", "dppx"];
+
+/// Filters the text of one `<style>` block. Returns the safe rules, or `None` when none are left
+/// (the whole element is then removed).
+///
+/// Kept: rules whose selector uses only types, classes, ids, attribute tests, the combinators
+/// ` `, `>`, `+`, `~`, and a short list of pseudo-classes; declarations through the same
+/// allow-list as [`filter_style`]; and `@media` blocks of such rules. Dropped: every other
+/// at-rule (`@import`, `@font-face`, `@keyframes`, `@charset`, `@supports`, ...), pseudo-elements,
+/// and any rule that would put a `<` in the output.
+///
+/// The output is rebuilt from tokens. It never contains `<`, so it cannot end the `<style>`
+/// element it is placed in.
+pub fn filter_stylesheet(css: &str) -> Option<String> {
+    if css.len() > MAX_STYLESHEET_LENGTH {
+        return None;
+    }
+    let mut parser = Parser::new(css);
+    let mut rules = Vec::new();
+    parse_rules(&mut parser, false, &mut rules);
+    (!rules.is_empty()).then(|| rules.join("\n"))
+}
+
+/// Reads rules until the end of the input (or block) and appends the safe ones to `out`.
+fn parse_rules(parser: &mut Parser<'_>, in_media: bool, out: &mut Vec<String>) {
+    while out.len() < MAX_RULES {
+        let before = parser.state();
+        let token = match parser.next() {
+            Ok(token) => token.clone(),
+            Err(_) => return,
+        };
+        match token {
+            Token::CDO | Token::CDC | Token::Semicolon => {}
+            Token::AtKeyword(name) if name.eq_ignore_ascii_case("media") && !in_media => {
+                if let Some(rule) = parse_media_rule(parser) {
+                    out.push(rule);
+                }
+            }
+            Token::AtKeyword(_) => skip_at_rule(parser),
+            _ => {
+                parser.reset(&before);
+                if let Some(rule) = parse_qualified_rule(parser) {
+                    out.push(rule);
+                }
+            }
+        }
+    }
+}
+
+/// Skips an at-rule: up to its `;`, or through its `{...}` block.
+fn skip_at_rule(parser: &mut Parser<'_>) {
+    let _ = parser.parse_until_after(Delimiter::Semicolon | Delimiter::CurlyBracketBlock, |_| {
+        Ok::<(), Failure>(())
+    });
+}
+
+/// Reads `@media <query> { rules }` (the `@media` is already consumed).
+fn parse_media_rule(parser: &mut Parser<'_>) -> Option<String> {
+    let query = parser
+        .parse_until_before(Delimiter::CurlyBracketBlock, parse_media_query)
+        .ok();
+    parser.expect_curly_bracket_block().ok()?;
+    let mut inner = Vec::new();
+    let nested = parser.parse_nested_block(|block| {
+        if query.is_some() {
+            parse_rules(block, true, &mut inner);
+        }
+        // `parse_nested_block` fails when input is left over (the rule limit was reached).
+        while block.next_including_whitespace().is_ok() {}
+        Ok::<(), Failure>(())
+    });
+    if nested.is_err() || inner.is_empty() {
+        return None;
+    }
+    Some(format!("@media {}{{{}}}", query?, inner.join("\n")))
+}
+
+/// Reads `selectors { declarations }`. The block is always consumed, so a bad rule is skipped
+/// and reading continues after it.
+fn parse_qualified_rule(parser: &mut Parser<'_>) -> Option<String> {
+    let selectors = parser
+        .parse_until_before(Delimiter::CurlyBracketBlock, |p| parse_selectors(p, 0))
+        .ok();
+    parser.expect_curly_bracket_block().ok()?;
+    let declarations = parser
+        .parse_nested_block(parse_declaration_block)
+        .ok()
+        .filter(|d| !d.is_empty());
+    let rule = format!("{}{{{}}}", selectors?, declarations?);
+    // A `<` could end the `<style>` element. Real CSS has none outside strings.
+    (!rule.contains('<')).then_some(rule)
+}
+
+fn parse_declaration_block<'i>(parser: &mut Parser<'i>) -> Result<String, Failure> {
+    let mut kept = Vec::new();
+    while !parser.is_exhausted() {
+        // Always moves past the next `;`, so a bad declaration is skipped and this terminates.
+        if let Ok(Some(declaration)) =
+            parser.parse_until_after(Delimiter::Semicolon, parse_declaration)
+        {
+            kept.push(declaration);
+        }
+    }
+    Ok(kept.join(";"))
+}
+
+/// A comma-separated selector list made only of allowed tokens.
+fn parse_selectors<'i>(parser: &mut Parser<'i>, depth: usize) -> Result<String, Failure> {
+    let mut out = String::new();
+    loop {
+        let token = match parser.next_including_whitespace() {
+            Ok(token) => token.clone(),
+            Err(e) if e.kind == BasicParseErrorKind::EndOfInput => break,
+            Err(e) => return Err(e.into()),
+        };
+        match token {
+            Token::WhiteSpace(_) => push_space(&mut out),
+            Token::Ident(word) if is_name(&word) => {
+                serialize_identifier(&word, &mut out).map_err(|_| rejected())?;
+            }
+            Token::Hash(_) | Token::IDHash(_) => out.push_str(&token_text(&token)),
+            Token::Delim(c @ ('.' | '*' | '>' | '+' | '~')) => out.push(c),
+            Token::Comma => push_comma(&mut out),
+            Token::Colon => out.push_str(&parse_pseudo_class(parser, depth)?),
+            Token::SquareBracketBlock => {
+                let test = parser.parse_nested_block(parse_attribute_test)?;
+                out.push_str(&format!("[{test}]"));
+            }
+            _ => return Err(rejected()),
+        }
+        if out.len() > MAX_SELECTOR_LENGTH {
+            return Err(rejected());
+        }
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() || out.ends_with(',') || out.starts_with(',') {
+        return Err(rejected());
+    }
+    Ok(out)
+}
+
+/// What follows a `:` in a selector. Only the listed pseudo-classes; never `::pseudo-elements`.
+fn parse_pseudo_class<'i>(parser: &mut Parser<'i>, depth: usize) -> Result<String, Failure> {
+    let token = parser.next_including_whitespace()?.clone();
+    match token {
+        Token::Ident(name) if PSEUDO_CLASSES.iter().any(|p| name.eq_ignore_ascii_case(p)) => {
+            Ok(format!(":{}", name.to_ascii_lowercase()))
+        }
+        Token::Function(name)
+            if PSEUDO_FUNCTIONS
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f)) =>
+        {
+            let name = name.to_ascii_lowercase();
+            let inner = if name == "not" {
+                if depth >= MAX_SELECTOR_DEPTH {
+                    return Err(rejected());
+                }
+                parser.parse_nested_block(|p| parse_selectors(p, depth + 1))?
+            } else {
+                parser.parse_nested_block(parse_nth)?
+            };
+            Ok(format!(":{name}({inner})"))
+        }
+        _ => Err(rejected()),
+    }
+}
+
+/// The argument of `:nth-child(...)` and friends: `odd`, `even`, `2n+1`, `3`, `-n+2`.
+fn parse_nth<'i>(parser: &mut Parser<'i>) -> Result<String, Failure> {
+    let mut parts: Vec<String> = Vec::new();
+    loop {
+        let token = match parser.next() {
+            Ok(token) => token.clone(),
+            Err(e) if e.kind == BasicParseErrorKind::EndOfInput => break,
+            Err(e) => return Err(e.into()),
+        };
+        match token {
+            Token::Number { .. } | Token::Dimension { .. } | Token::Delim('+' | '-') => {}
+            Token::Ident(ref word) if is_name(word) => {}
+            _ => return Err(rejected()),
+        }
+        parts.push(token_text(&token));
+        if parts.len() > 6 {
+            return Err(rejected());
+        }
+    }
+    if parts.is_empty() {
+        return Err(rejected());
+    }
+    Ok(parts.join(" "))
+}
+
+/// The inside of `[...]`: `attr`, `attr=value`, `attr^="value"`, and so on.
+fn parse_attribute_test<'i>(parser: &mut Parser<'i>) -> Result<String, Failure> {
+    let mut out = String::new();
+    let mut count = 0;
+    loop {
+        let token = match parser.next() {
+            Ok(token) => token.clone(),
+            Err(e) if e.kind == BasicParseErrorKind::EndOfInput => break,
+            Err(e) => return Err(e.into()),
+        };
+        count += 1;
+        match token {
+            Token::Ident(ref word) if is_name(word) => {}
+            Token::QuotedString(ref text) if text.len() <= MAX_WORD_LENGTH => {}
+            Token::Delim('=')
+            | Token::IncludeMatch
+            | Token::DashMatch
+            | Token::PrefixMatch
+            | Token::SuffixMatch
+            | Token::SubstringMatch => {}
+            _ => return Err(rejected()),
+        }
+        out.push_str(&token_text(&token));
+        if count > 3 {
+            return Err(rejected());
+        }
+    }
+    if out.is_empty() {
+        return Err(rejected());
+    }
+    Ok(out)
+}
+
+/// A media query list: `screen`, `(max-width: 600px)`, `screen and (min-width: 480px), print`.
+fn parse_media_query<'i>(parser: &mut Parser<'i>) -> Result<String, Failure> {
+    let mut out = String::new();
+    loop {
+        let token = match parser.next_including_whitespace() {
+            Ok(token) => token.clone(),
+            Err(e) if e.kind == BasicParseErrorKind::EndOfInput => break,
+            Err(e) => return Err(e.into()),
+        };
+        match token {
+            Token::WhiteSpace(_) => push_space(&mut out),
+            Token::Ident(word) if is_name(&word) => out.push_str(&word.to_ascii_lowercase()),
+            Token::Comma => push_comma(&mut out),
+            Token::ParenthesisBlock => {
+                let feature = parser.parse_nested_block(parse_media_feature)?;
+                out.push_str(&format!("({feature})"));
+            }
+            _ => return Err(rejected()),
+        }
+        if out.len() > MAX_SELECTOR_LENGTH {
+            return Err(rejected());
+        }
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() || out.ends_with(',') || out.starts_with(',') {
+        return Err(rejected());
+    }
+    Ok(out)
+}
+
+/// The inside of a media feature: `min-width: 480px`, `orientation: portrait`, `color`.
+fn parse_media_feature<'i>(parser: &mut Parser<'i>) -> Result<String, Failure> {
+    let mut out = String::new();
+    let mut count = 0;
+    loop {
+        let token = match parser.next() {
+            Ok(token) => token.clone(),
+            Err(e) if e.kind == BasicParseErrorKind::EndOfInput => break,
+            Err(e) => return Err(e.into()),
+        };
+        count += 1;
+        if count > 6 {
+            return Err(rejected());
+        }
+        match token {
+            Token::Colon => out.push(':'),
+            Token::Delim('/') => out.push('/'),
+            Token::Ident(ref word) if is_name(word) => {
+                push_spaced(&mut out, &word.to_ascii_lowercase());
+            }
+            Token::Number { value, .. } if value.abs() <= MAX_NUMBER => {
+                push_spaced(&mut out, &number(value));
+            }
+            Token::Dimension {
+                value, ref unit, ..
+            } if value.abs() <= MAX_NUMBER
+                && (LENGTH_UNITS.iter().chain(&MEDIA_UNITS))
+                    .any(|u| unit.eq_ignore_ascii_case(u)) =>
+            {
+                push_spaced(
+                    &mut out,
+                    &format!("{}{}", number(value), unit.to_ascii_lowercase()),
+                );
+            }
+            _ => return Err(rejected()),
+        }
+    }
+    if out.is_empty() {
+        return Err(rejected());
+    }
+    Ok(out)
+}
+
+/// One space between parts: none at the start, none doubled, none after a comma.
+fn push_space(out: &mut String) {
+    if !out.is_empty() && !out.ends_with([' ', ',']) {
+        out.push(' ');
+    }
+}
+
+/// A comma with no space before it (a space after it is not kept either).
+fn push_comma(out: &mut String) {
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out.push(',');
+}
+
+/// An identifier of reasonable length. Unlike [`is_plain_word`] this allows `_` and non-ASCII
+/// letters, which class names use; `serialize_identifier` escapes it on output.
+fn is_name(word: &str) -> bool {
+    !word.is_empty() && word.len() <= MAX_WORD_LENGTH
+}
+
+/// Appends `word`, separated from the previous word by a space unless a `:` or `/` precedes it.
+fn push_spaced(out: &mut String, word: &str) {
+    if !out.is_empty() && !out.ends_with([':', '/']) {
+        out.push(' ');
+    }
+    out.push_str(word);
+}
+
+/// The CSS text of one token, with identifiers and strings escaped by `cssparser`.
+fn token_text(token: &Token<'_>) -> String {
+    use cssparser::ToCss;
+    token.to_css_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,5 +930,311 @@ mod tests {
         let out = kept(r#"font-family:"a\"b;c", x;color:red"#);
         assert_eq!(out, r#"font-family:"a\"b;c", x;color:red"#);
         assert!(!out.contains('<') && !out.contains('>'), "{out}");
+    }
+
+    // ---- <style> blocks ---------------------------------------------------------------------
+
+    fn sheet(css: &str) -> String {
+        filter_stylesheet(css).unwrap_or_default()
+    }
+
+    #[test]
+    fn simple_rules_are_kept_and_normalized() {
+        assert_eq!(sheet("p { color : red ; }"), "p{color:red}");
+        assert_eq!(
+            sheet("p{color:red}\n\nh1,h2{font-size:20px;margin:0}"),
+            "p{color:red}\nh1,h2{font-size:20px;margin:0}"
+        );
+        assert_eq!(
+            sheet("/* c */ p /* d */ { color: red /* e */ }"),
+            "p{color:red}"
+        );
+        assert_eq!(sheet("P{COLOR:RED}"), "P{color:red}");
+    }
+
+    #[test]
+    fn selectors_with_classes_ids_and_combinators_are_kept() {
+        assert_eq!(sheet(".a{color:red}"), ".a{color:red}");
+        assert_eq!(
+            sheet("#main .a > li + li ~ p{color:red}"),
+            "#main .a > li + li ~ p{color:red}"
+        );
+        assert_eq!(sheet("*{margin:0}"), "*{margin:0}");
+        assert_eq!(sheet("a.b#c{color:red}"), "a.b#c{color:red}");
+        assert_eq!(sheet("td,th{padding:0}"), "td,th{padding:0}");
+        assert_eq!(
+            sheet("body{background-color:#fff}"),
+            "body{background-color:#fff}"
+        );
+    }
+
+    #[test]
+    fn allowed_pseudo_classes_and_functions_are_kept() {
+        assert_eq!(sheet("a:hover{color:red}"), "a:hover{color:red}");
+        assert_eq!(
+            sheet("li:first-child{margin:0}"),
+            "li:first-child{margin:0}"
+        );
+        assert_eq!(sheet("li:not(.x){margin:0}"), "li:not(.x){margin:0}");
+        assert_eq!(
+            sheet("tr:nth-child(odd){margin:0}"),
+            "tr:nth-child(odd){margin:0}"
+        );
+        assert!(sheet("tr:nth-child(2n+1){margin:0}").starts_with("tr:nth-child(2n"));
+        assert_eq!(
+            sheet("a:not(:hover){color:red}"),
+            "a:not(:hover){color:red}"
+        );
+    }
+
+    #[test]
+    fn attribute_tests_are_kept() {
+        assert_eq!(sheet("a[href]{color:red}"), "a[href]{color:red}");
+        assert_eq!(
+            sheet("a[target=_blank]{color:red}"),
+            "a[target=_blank]{color:red}"
+        );
+        assert_eq!(
+            sheet(r#"a[href^="https://x.example"]{color:red}"#),
+            r#"a[href^="https://x.example"]{color:red}"#
+        );
+        assert_eq!(
+            sheet("td[align=center]{color:red}"),
+            "td[align=center]{color:red}"
+        );
+    }
+
+    #[test]
+    fn class_and_attribute_names_may_contain_underscores_and_unicode() {
+        assert_eq!(sheet(".btn_primary{color:red}"), ".btn_primary{color:red}");
+        assert_eq!(
+            sheet(".caf\u{e9}-\u{4e2d}{color:red}"),
+            ".caf\u{e9}-\u{4e2d}{color:red}"
+        );
+        assert_eq!(sheet("#_x .a__b{color:red}"), "#_x .a__b{color:red}");
+        assert_eq!(sheet("h1 , h2 ,h3{color:red}"), "h1,h2,h3{color:red}");
+    }
+
+    #[test]
+    fn rejected_selectors_drop_only_their_own_rule() {
+        for selector in [
+            "p::before",
+            "p::first-line",
+            "a:visited",
+            "p:has(img)",
+            "p:is(a)",
+            "p:lang(en)",
+            "p:unknown",
+            "p:",
+            "@x",
+            "p;q",
+            "p!q",
+            "p|q",
+            ",p",
+            "p,",
+            "p[a=b c]",
+            "p[a b c d e]",
+        ] {
+            let out = sheet(&format!("{selector}{{color:red}} b{{color:blue}}"));
+            assert_eq!(out, "b{color:blue}", "{selector}");
+        }
+    }
+
+    #[test]
+    fn nesting_depth_and_length_of_selectors_are_limited() {
+        assert_eq!(sheet("a:not(b:not(c:not(d:not(e)))){color:red}"), "");
+        assert!(!sheet("a:not(b:not(c:not(d))){color:red}").is_empty());
+        let long = format!("{}{{color:red}}", "a,".repeat(400) + "a");
+        assert_eq!(sheet(&long), "");
+    }
+
+    #[test]
+    fn media_blocks_keep_safe_rules_and_normalize_the_query() {
+        assert_eq!(
+            sheet("@media (max-width: 600px){p{color:red}}"),
+            "@media (max-width:600px){p{color:red}}"
+        );
+        assert_eq!(
+            sheet("@media screen and (min-width:480px) , print{.a{display:block}}"),
+            "@media screen and (min-width:480px),print{.a{display:block}}"
+        );
+        assert_eq!(
+            sheet("@MEDIA (min-width: 20em) and (max-width: 40em){a{color:red}b{position:fixed}}"),
+            "@media (min-width:20em) and (max-width:40em){a{color:red}}"
+        );
+        assert_eq!(
+            sheet("@media (orientation: portrait){p{color:red}}"),
+            "@media (orientation:portrait){p{color:red}}"
+        );
+        assert_eq!(
+            sheet("@media (-webkit-min-device-pixel-ratio: 2){p{color:red}}"),
+            "@media (-webkit-min-device-pixel-ratio:2){p{color:red}}"
+        );
+        assert_eq!(
+            sheet("@media (min-resolution: 192dpi){p{color:red}}"),
+            "@media (min-resolution:192dpi){p{color:red}}"
+        );
+    }
+
+    #[test]
+    fn bad_media_blocks_and_nested_media_are_dropped() {
+        for css in [
+            "@media url(x){p{color:red}}",
+            "@media (max-width: calc(1px + 2px)){p{color:red}}",
+            "@media {p{color:red}}",
+            "@media (max-width: 600px){}",
+            "@media (max-width: 600px){p{position:fixed}}",
+            "@media (max-width: 600px){@media print{p{color:red}}}",
+            "@media (max-width: 600px)",
+            "@media",
+            "@media (a:b:c:d:e:f:g:h){p{color:red}}",
+        ] {
+            assert_eq!(sheet(css), "", "{css}");
+        }
+    }
+
+    #[test]
+    fn every_other_at_rule_is_dropped_with_its_block_and_reading_continues() {
+        for at in [
+            "@import url(https://x.example/a.css);",
+            "@import 'a.css';",
+            "@charset \"utf-8\";",
+            "@namespace url(http://www.w3.org/1999/xhtml);",
+            "@font-face{font-family:x;src:url(https://x.example/f.woff)}",
+            "@keyframes k{from{color:red}to{color:blue}}",
+            "@-webkit-keyframes k{from{color:red}}",
+            "@supports (display:grid){p{color:red}}",
+            "@page{margin:0}",
+            "@viewport{width:device-width}",
+            "@document url(x){p{color:red}}",
+            "@unknown foo bar;",
+        ] {
+            let out = sheet(&format!("{at} p{{color:red}}"));
+            assert_eq!(out, "p{color:red}", "{at}");
+        }
+    }
+
+    #[test]
+    fn nothing_that_loads_a_resource_survives() {
+        for css in [
+            "p{background:url(https://x.example/a.png)}",
+            "p{background-image:url(https://x.example/a.png)}",
+            "p{color:red;list-style:url(a.png)}",
+            "p{cursor:url(a.cur),auto}",
+            "p{border-image:url(a.png) 1}",
+            "p{content:url(a.png)}",
+            "p{color:u\\72l(https://x.example)}",
+            "p{background:image-set('a.png' 1x)}",
+            "p{behavior:url(x.htc)}",
+            "p{-moz-binding:url(x.xml#a)}",
+            "p{width:expression(alert(1))}",
+        ] {
+            let out = sheet(css);
+            assert!(
+                !out.contains("url") && !out.contains("x.example"),
+                "{css} -> {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_output_never_contains_a_less_than_sign() {
+        for css in [
+            r#"p{font-family:"</style><script>alert(1)</script>"}"#,
+            r#"p{font-family:"a<b"}"#,
+            r#"a[title="</style>"]{color:red}"#,
+            "<!-- p{color:red} -->",
+            "p{color:red}</style><b>",
+        ] {
+            let out = sheet(css);
+            assert!(!out.contains('<'), "{css} -> {out}");
+        }
+    }
+
+    #[test]
+    fn html_comment_markers_around_rules_are_ignored() {
+        assert_eq!(sheet("<!-- p{color:red} -->"), "p{color:red}");
+        assert_eq!(sheet("<!--\np{color:red}\n-->"), "p{color:red}");
+    }
+
+    #[test]
+    fn malformed_stylesheets_are_skipped_without_panicking() {
+        assert_eq!(sheet(""), "");
+        assert_eq!(sheet("{"), "");
+        assert_eq!(sheet("}"), "");
+        assert_eq!(sheet("{}"), "");
+        assert_eq!(sheet("p"), "");
+        assert_eq!(sheet("p{"), "");
+        assert_eq!(sheet("p{color:red"), "p{color:red}");
+        // A stray `}` becomes part of the next rule's selector, which then is invalid (as in browsers).
+        assert_eq!(sheet("p{color:red}}}} q{color:blue}"), "p{color:red}");
+        assert_eq!(
+            sheet("p{color:red} } q{color:blue} r{color:green}"),
+            "p{color:red}\nr{color:green}"
+        );
+        // An unclosed function swallows the rest of the sheet.
+        assert_eq!(sheet("p:nth-child({color:red} b{color:blue}"), "");
+        assert_eq!(sheet("p{{color:red}} q{color:blue}"), "q{color:blue}");
+        assert_eq!(sheet(";;; p{color:red}"), "p{color:red}");
+        assert_eq!(
+            sheet("p{color:red;;;;font-size:12px}"),
+            "p{color:red;font-size:12px}"
+        );
+        assert_eq!(sheet("p{color}"), "");
+        assert_eq!(sheet("p{}"), "");
+        assert_eq!(sheet("p{color:'unterminated"), "");
+        assert_eq!(sheet("p{color:red} /* unterminated"), "p{color:red}");
+    }
+
+    #[test]
+    fn one_bad_declaration_does_not_remove_its_neighbours_in_a_rule() {
+        assert_eq!(
+            sheet("p{color:red;background:url(x);font-size:12px;position:fixed}"),
+            "p{color:red;font-size:12px}"
+        );
+    }
+
+    #[test]
+    fn limits_on_size_and_rule_count_apply() {
+        assert_eq!(
+            filter_stylesheet(&"p{color:red}".repeat(6000)),
+            None,
+            "over 64 KB"
+        );
+        let many = "p{color:red}".repeat(900); // 10 KB, more than MAX_RULES
+        let out = sheet(&many);
+        assert_eq!(out.lines().count(), MAX_RULES);
+        let nested: String = format!("@media print{{{}}}", "p{color:red}".repeat(700));
+        assert_eq!(sheet(&nested).matches("p{color:red}").count(), MAX_RULES);
+    }
+
+    #[test]
+    fn a_stylesheet_of_only_garbage_is_none() {
+        assert_eq!(
+            filter_stylesheet("@import 'x'; @font-face{} p{position:fixed}"),
+            None
+        );
+        assert_eq!(filter_stylesheet(""), None);
+    }
+
+    #[test]
+    fn the_stylesheet_filter_survives_adversarial_input() {
+        for css in [
+            "((((((((((((((((((((((((((((((((",
+            "))))))))))))))",
+            "{{{{{{{{{{{{{{{{",
+            "p{color:rgb(((((((((}",
+            "@media (((((((((({",
+            "p:not(p:not(p:not(p:not(p:not(",
+            "\u{0}\u{1}\u{2}p{color:red}",
+            "p{color:red}\u{feff}q{color:blue}",
+            "\\",
+            "p{color:\\",
+            "a[\\",
+        ] {
+            let _ = sheet(css);
+        }
+        let deep = "(".repeat(100_000);
+        let _ = sheet(&format!("p{{color:rgb{deep}}}"));
     }
 }

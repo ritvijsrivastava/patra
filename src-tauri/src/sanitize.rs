@@ -3,14 +3,19 @@
 //! Mail HTML is hostile input. This module turns it into markup that is safe to put in a
 //! sandboxed iframe: no scripts, no frames, no forms, no network requests on its own.
 //!
-//! Two stages:
-//! 1. `ammonia` (an allow-list sanitizer built on html5ever) removes everything not allowed.
-//! 2. `mark_remote_images` renames the `src` of remote images to `data-patra-src`, so the page
-//!    can show them only when the user asks (see `docs/plans/phase-3-message-view.md`, 5b).
+//! Stages, in order:
+//! - `ammonia` (an allow-list sanitizer built on html5ever) removes everything not allowed.
+//!   `<style>` elements are allowed through it, but ammonia does not look inside them.
+//! - `filter_style_blocks` rebuilds the content of every `<style>` element with
+//!   `sanitize_css::filter_stylesheet`. The pair is repeated until the output no longer changes
+//!   (`sanitize_stable`).
+//! - `mark_remote_images` renames the `src` of remote images to `data-patra-src`, so the page
+//!   can show them only when the user asks (see `docs/plans/phase-3-message-view.md`, 5b).
 //!
-//! Stage 2 scans ammonia's output instead of parsing again. That is sound because ammonia's
+//! The last two scan ammonia's output instead of parsing again. That is sound because ammonia's
 //! serializer always writes attributes as `name="value"` with `"` escaped, and escapes `<` and
-//! `>` in text, so a raw `<` in the output always starts a tag.
+//! `>` in text, so a raw `<` in the output starts a tag. The one place a raw `<` can appear is
+//! the content of a `<style>`; the filter runs first and removes every `<` from it.
 
 use std::collections::HashSet;
 
@@ -22,9 +27,12 @@ use crate::sanitize_css;
 pub const REMOTE_SRC_ATTRIBUTE: &str = "data-patra-src";
 
 /// Elements removed together with everything inside them.
-const DROP_WITH_CONTENT: [&str; 9] = [
-    "script", "style", "iframe", "object", "embed", "form", "noscript", "template", "title",
+const DROP_WITH_CONTENT: [&str; 8] = [
+    "script", "iframe", "object", "embed", "form", "noscript", "template", "title",
 ];
+
+/// How many times the sanitizer may re-run on its own output before it gives up on `<style>`.
+const MAX_STABILITY_PASSES: usize = 3;
 
 /// Raster image types accepted as inline `data:` images. SVG is left out on purpose.
 const INLINE_IMAGE_TYPES: [&str; 4] = ["png", "jpeg", "gif", "webp"];
@@ -40,7 +48,7 @@ pub struct Sanitized {
 
 /// Sanitizes untrusted mail HTML.
 pub fn sanitize_html(untrusted: &str) -> Sanitized {
-    let clean = builder().clean(untrusted).to_string();
+    let clean = sanitize_stable(untrusted);
     let (html, had_remote_content) = mark_remote_images(&clean);
     Sanitized {
         html,
@@ -48,15 +56,104 @@ pub fn sanitize_html(untrusted: &str) -> Sanitized {
     }
 }
 
-fn builder() -> Builder<'static> {
+/// Runs ammonia and the `<style>` filter, and returns markup that survives another round of
+/// parsing unchanged.
+///
+/// Why: a `<style>` element holds raw text, and a browser ends it at the first `</style`. If text
+/// in a `<style>` (for instance one inside `<svg>` or `<math>`, where parsing differs) came out of
+/// one parse as text but is read back as markup, it would skip ammonia (mutation XSS). The
+/// filter rewrites the style content, which could leave such markup in the output. So the pair
+/// is repeated: when `filter(ammonia(x)) == x`, parsing the output again changes nothing, which
+/// rules this out. If the output does not settle, the message is sanitized with every `<style>`
+/// removed. Precaution: none of the known payloads in the tests needed the repeat.
+fn sanitize_stable(untrusted: &str) -> String {
+    let raw = builder(true).clean(untrusted).to_string();
+    if !contains_style_tag(&raw) {
+        return raw;
+    }
+    let mut current = filter_style_blocks(&raw);
+    for _ in 0..MAX_STABILITY_PASSES {
+        let next = filter_style_blocks(&builder(true).clean(&current).to_string());
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+    builder(false).clean(untrusted).to_string()
+}
+
+/// Whether `html` has a `<style` anywhere, in any letter case.
+fn contains_style_tag(html: &str) -> bool {
+    find_ignore_case(html, "<style").is_some()
+}
+
+/// The byte index of the first `needle` (lower-case ASCII) in `haystack`, ignoring ASCII case.
+fn find_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+/// Rebuilds the content of every `<style>` element with the CSS filter, and removes the element
+/// when nothing is left. Works on ammonia's output: attributes are quoted, text `<` is escaped,
+/// and a `<style>` ends at the first `</style`.
+fn filter_style_blocks(sanitized: &str) -> String {
+    let mut out = String::with_capacity(sanitized.len());
+    let mut rest = sanitized;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let tag_and_after = &rest[start..];
+        let end = tag_end(tag_and_after);
+        let tag = &tag_and_after[..end];
+        rest = &tag_and_after[end..];
+        if !is_style_start_tag(tag) {
+            out.push_str(tag);
+            continue;
+        }
+        let Some(content_end) = find_ignore_case(rest, "</style") else {
+            // Never closed: nothing after it can be trusted as markup.
+            return out;
+        };
+        let content = &rest[..content_end];
+        let after_close = &rest[content_end..];
+        rest = &after_close[tag_end(after_close)..];
+        if let Some(css) = sanitize_css::filter_stylesheet(content) {
+            out.push_str("<style>");
+            out.push_str(&css);
+            out.push_str("</style>");
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `tag` (text from `<` to `>`) opens a `<style>` element.
+fn is_style_start_tag(tag: &str) -> bool {
+    let Some(body) = tag.strip_prefix('<') else {
+        return false;
+    };
+    let name_len = body
+        .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+        .unwrap_or(body.len());
+    body[..name_len].eq_ignore_ascii_case("style")
+}
+
+fn builder(with_styles: bool) -> Builder<'static> {
     let mut builder = Builder::default();
+    let mut dropped = HashSet::from(DROP_WITH_CONTENT);
+    if with_styles {
+        builder.add_tags(["style"]);
+    } else {
+        dropped.insert("style");
+    }
     builder
-        .clean_content_tags(HashSet::from(DROP_WITH_CONTENT))
+        .clean_content_tags(dropped)
         .url_schemes(HashSet::from(["http", "https", "mailto", "data"]))
         .url_relative(UrlRelative::Deny)
         .link_rel(Some("noopener noreferrer"))
         .strip_comments(true)
-        .add_generic_attributes(["style"])
+        .add_generic_attributes(["style", "class", "id"])
         .attribute_filter(|element, attribute, value| match (element, attribute) {
             ("a", "href") => allowed_link(value).then(|| value.into()),
             ("img", "src") => allowed_image_source(value).then(|| value.into()),
@@ -210,7 +307,6 @@ mod tests {
             "<meta",
             "<link",
             "<base",
-            "<style",
             "onerror",
             "onclick",
             "onload",
@@ -304,9 +400,11 @@ mod tests {
     }
 
     #[test]
-    fn style_blocks_and_titles_are_removed_with_their_content() {
-        let out = html("<title>Secret title</title><style>p{color:red}</style><p>body</p>");
-        assert_eq!(out, "<p>body</p>");
+    fn titles_are_removed_with_their_content() {
+        assert_eq!(
+            html("<title>Secret title</title><p>body</p>"),
+            "<p>body</p>"
+        );
     }
 
     #[test]
@@ -522,6 +620,197 @@ mod tests {
         assert!(out.contains("width:600px"), "{out}");
         assert!(out.contains("text-align:center"), "{out}");
         assert!(!out.contains(r#" onmouseover="#), "{out}");
+    }
+
+    // ---- <style> blocks (KI-18) -------------------------------------------------------------
+
+    #[test]
+    fn a_style_block_is_kept_after_filtering_and_classes_and_ids_survive() {
+        let out = html(
+            r#"<style type="text/css" media="print">.big{color:#336699;font-size:20px;position:fixed}</style><p class="big" id="intro">hi</p>"#,
+        );
+        assert_eq!(
+            out,
+            r#"<style>.big{color:#336699;font-size:20px}</style><p class="big" id="intro">hi</p>"#
+        );
+    }
+
+    #[test]
+    fn style_blocks_inside_head_and_between_content_are_kept_in_place() {
+        let out = html(
+            "<html><head><style>p{color:red}</style></head><body><p>a</p><style>b{color:blue}</style><p>b</p></body></html>",
+        );
+        assert_eq!(
+            out,
+            "<style>p{color:red}</style><p>a</p><style>b{color:blue}</style><p>b</p>"
+        );
+    }
+
+    #[test]
+    fn media_queries_pseudo_classes_and_attribute_tests_work() {
+        let out = html(
+            "<style>a:hover{color:red}@media (max-width: 600px){.col{display:block;width:100%}}td:nth-child(2n+1){padding:0}a[href^=\"https://x\"]{color:blue}</style><p>x</p>",
+        );
+        assert!(out.contains("a:hover{color:red}"), "{out}");
+        assert!(
+            out.contains("@media (max-width:600px){.col{display:block;width:100%}}"),
+            "{out}"
+        );
+        assert!(
+            out.contains("td:nth-child(2n +1){padding:0}")
+                || out.contains("td:nth-child(2n+1){padding:0}"),
+            "{out}"
+        );
+        assert!(out.contains("a[href^=\"https://x\"]{color:blue}"), "{out}");
+    }
+
+    #[test]
+    fn nothing_in_a_style_block_can_load_a_resource() {
+        let out = html(
+            r#"<style>@import url(https://track.example/a.css);@font-face{font-family:x;src:url(https://track.example/f.woff)}
+            p{background-color:red;color:red}
+            .a{background:url(https://track.example/a.png)}
+            .b{color:url(https://track.example/b)}
+            @keyframes k{from{color:red}}
+            .c::before{color:red}</style><p>x</p>"#,
+        );
+        assert!(!out.contains("track.example"), "{out}");
+        assert!(
+            !out.contains("@import") && !out.contains("@font-face") && !out.contains("@keyframes"),
+            "{out}"
+        );
+        assert!(out.contains("p{background-color:red;color:red}"), "{out}");
+        assert!(!out.contains("::before"), "{out}");
+    }
+
+    #[test]
+    fn a_style_block_with_nothing_safe_left_is_removed() {
+        for css in [
+            "@import url(x.css);",
+            "p{position:fixed}",
+            "",
+            "   ",
+            "p{",
+            "}}{{",
+        ] {
+            let out = html(&format!("<style>{css}</style><p>x</p>"));
+            assert_eq!(out, "<p>x</p>", "{css:?}");
+        }
+    }
+
+    #[test]
+    fn a_style_block_cannot_end_itself_to_smuggle_markup() {
+        for css in [
+            r#"a{font-family:"</style><script>alert(1)</script>"}"#,
+            r#"a{font-family:"</style><img src=x onerror=alert(1)>"}"#,
+            "</style><script>alert(1)</script><style>",
+            r#"a[title="</style><img src=x onerror=alert(1)>"]{color:red}"#,
+        ] {
+            let out = html(&format!("<style>{css}</style><p>x</p>"));
+            assert_inert(&out);
+            // Whatever escaped the style block was sanitized as normal markup.
+            assert!(
+                !out.contains("onerror") && !out.contains(" src="),
+                "{css} -> {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_mutation_xss_payloads_come_out_inert_and_stable() {
+        for payload in [
+            r#"<svg></p><style><a id="</style><img src=1 onerror=alert(1)>">"#,
+            r#"<math><mtext><table><mglyph><style><!--</style><img title="--&gt;&lt;img src=1 onerror=alert(1)&gt;">"#,
+            r#"<form><math><mtext></form><form><mglyph><style></math><img src onerror=alert(1)>"#,
+            r#"<svg><style><img src=x onerror=alert(1)></style></svg>"#,
+            r#"<math><style><img src=x onerror=alert(1)></style></math>"#,
+            r#"<noscript><style></noscript><img src=x onerror=alert(1)>"#,
+            r#"<style><style><img src=x onerror=alert(1)></style></style>"#,
+            r#"<svg><desc><style><img src=x onerror=alert(1)></style></desc></svg>"#,
+            r#"<STYLE>@import 'x';</STYLE><img src=x onerror=alert(1)>"#,
+        ] {
+            let out = html(payload);
+            assert_inert(&out);
+            assert!(
+                !out.to_ascii_lowercase().contains("onerror"),
+                "{payload} -> {out}"
+            );
+            // Sanitizing the result again must change nothing: it cannot mutate when re-parsed.
+            assert_eq!(html(&out), out, "{payload} -> {out}");
+        }
+    }
+
+    #[test]
+    fn sanitizing_twice_gives_the_same_result() {
+        for input in [
+            "<p>plain</p>",
+            r#"<a href="https://x.example">l</a><img src="data:image/png;base64,AAAA">"#,
+            "<style>p{color:red}</style><p class=a>x</p>",
+            "<table><tr><td style=\"color:red\">x</td></tr></table>",
+            "<ul><li>a<li>b</ul><b>unclosed",
+        ] {
+            let once = html(input);
+            assert_eq!(html(&once), once, "{input}");
+        }
+    }
+
+    #[test]
+    fn a_style_block_does_not_hide_a_remote_image_or_confuse_the_image_scan() {
+        let result = sanitize_html(
+            r#"<style>/* <img src="https://x.example/a.png"> */ p{color:red}</style><img src="https://track.example/p.gif">"#,
+        );
+        assert!(result.had_remote_content);
+        assert!(!result.html.contains(" src=\"https"), "{}", result.html);
+        assert_eq!(
+            result.html.matches("data-patra-src=").count(),
+            1,
+            "{}",
+            result.html
+        );
+    }
+
+    #[test]
+    fn a_huge_style_block_is_dropped_and_a_normal_one_next_to_it_is_kept() {
+        let big = format!("p{{color:red}}{}", "q{color:red}".repeat(6000));
+        let out = html(&format!(
+            "<style>{big}</style><style>b{{color:blue}}</style><p>x</p>"
+        ));
+        assert_eq!(out, "<style>b{color:blue}</style><p>x</p>");
+    }
+
+    #[test]
+    fn a_large_document_with_styles_is_handled() {
+        let mut input = String::from("<style>p{color:red}.a{font-size:12px}</style>");
+        while input.len() < 2 * 1024 * 1024 {
+            input.push_str(r#"<p class="a">line <a href="https://x.example">link</a></p>"#);
+        }
+        let started = std::time::Instant::now();
+        let result = sanitize_html(&input);
+        assert!(result.html.starts_with("<style>p{color:red}"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn the_style_tag_scanner_handles_case_attributes_and_unclosed_blocks() {
+        assert_eq!(
+            filter_style_blocks("<STYLE media=\"x\">p{color:red}</STYLE>"),
+            "<style>p{color:red}</style>"
+        );
+        assert_eq!(
+            filter_style_blocks("a<style>p{color:red}</style>b"),
+            "a<style>p{color:red}</style>b"
+        );
+        assert_eq!(filter_style_blocks("a<style>p{color:red}"), "a");
+        assert_eq!(
+            filter_style_blocks("<p>x</p><styled>y</styled>"),
+            "<p>x</p><styled>y</styled>"
+        );
+        assert!(is_style_start_tag("<style>") && is_style_start_tag("<STYLE a=\"1\">"));
+        assert!(!is_style_start_tag("<styles>") && !is_style_start_tag("</style>"));
     }
 
     #[test]
