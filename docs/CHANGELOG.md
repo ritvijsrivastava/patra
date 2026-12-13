@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Added logging for sign-in and refresh failures (sign-in failure with kind, keystore save, Google's invalid_grant reason, per-account sync failure, needs-login flag). No behaviour change. Added to find why a renewed sign-in was still rejected.
 - 2026-12-13: KI-14 fixed: "Sign in again" passes the account id, asks Google to preselect it (login_hint) and rejects a different account (error kind wrong_account) before saving anything. New ADR-034. 87 tests.
 - 2026-12-13: KI-06 resolved as by design: spam/trash retention helper renamed to `folder_requested`, documented, 3 tests added (84 total). New ADR-033.
 - 2026-12-13: Fixed KI-04: page title and window title are now `Patra`. `productName` and `identifier` unchanged.

@@ -4,6 +4,7 @@
 
 use super::{Error, config::ClientConfig};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use log::warn;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -208,7 +209,15 @@ async fn post_token(
     }
     let body = resp.text().await.unwrap_or_default();
     match serde_json::from_str::<TokenError>(&body) {
-        Ok(e) if e.error == "invalid_grant" => Err(Error::NeedsLogin),
+        Ok(e) if e.error == "invalid_grant" => {
+            // Google's reason ("Token has been expired or revoked.", ...) is not a secret and
+            // is the only way to tell why a saved sign-in stopped working.
+            warn!(
+                "Google rejected the token (invalid_grant): {}",
+                e.error_description.as_deref().unwrap_or("no description")
+            );
+            Err(Error::NeedsLogin)
+        }
         Ok(e) => Err(Error::Other(format!(
             "Google token endpoint: {} {}",
             e.error,

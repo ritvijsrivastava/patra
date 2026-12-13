@@ -186,7 +186,7 @@ Constraints worth knowing:
 
 ## 15. Logging
 
-`log` macros, `tauri-plugin-log` at Info. Notable lines: sync start/resume/refresh, "N messages stored", incremental summary, rate-limit pause (warn, once per pause), pace change (warn), orphan sweep (warn), unknown label (warn), rejected page token (warn), skipped message (warn), needs-login flag write failure (warn). Never logged: tokens, client secret, full URLs from reqwest errors. Gmail error bodies are logged (they may name the cause) but not returned to the UI.
+`log` macros, `tauri-plugin-log` at Info. Notable lines: sync start/resume/refresh, "N messages stored", incremental summary, rate-limit pause (warn, once per pause), pace change (warn), orphan sweep (warn), unknown label (warn), rejected page token (warn), skipped message (warn), needs-login flag write failure (warn), sign-in rejected and flagged (warn), Google's `invalid_grant` reason text (warn, from `oauth::post_token`), sign-in failure with its error kind (warn), new sign-in saved to the keystore (info), refresh failure (info), sync failure per account (warn). Never logged: tokens, client secret, full URLs from reqwest errors. Gmail error bodies are logged (they may name the cause) but not returned to the UI.
 
 ## 16. Frontend
 

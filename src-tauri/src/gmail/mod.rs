@@ -258,6 +258,7 @@ async fn open_session(
 
 /// Remembers that Google rejected the sign-in (so the UI can say so offline) and drops the session.
 async fn mark_needs_login(db: &Db, sessions: &Sessions, account_id: i64) {
+    warn!("account {account_id}: sign-in rejected, marked as needing sign-in");
     sessions.remove(account_id);
     let marked = db
         .run(move |c| db::set_state(c, account_id, key::NEEDS_LOGIN, "1"))
@@ -345,7 +346,10 @@ pub async fn gmail_refresh(
     match checked {
         Ok(()) => {}
         Err(Error::NeedsLogin) => mark_needs_login(&db, &sessions, account_id).await,
-        Err(e) => return Err(e),
+        Err(e) => {
+            info!("account {account_id}: refresh failed ({}): {e}", e.kind());
+            return Err(e);
+        }
     }
     account_view(&db, account).await
 }
@@ -376,6 +380,21 @@ pub async fn gmail_login(
     db: State<'_, Db>,
     sessions: State<'_, Sessions>,
     login: State<'_, LoginLock>,
+    account_id: Option<i64>,
+) -> Result<AccountView, Error> {
+    let result = sign_in(&app, &db, &sessions, &login, account_id).await;
+    // The UI shows the error, but a sign-in that stops halfway would otherwise leave no trace.
+    if let Err(e) = &result {
+        warn!("sign-in failed ({}): {e}", e.kind());
+    }
+    result
+}
+
+async fn sign_in(
+    app: &tauri::AppHandle,
+    db: &Db,
+    sessions: &Sessions,
+    login: &LoginLock,
     account_id: Option<i64>,
 ) -> Result<AccountView, Error> {
     let _only_one_login = login.try_lock()?;
@@ -434,6 +453,7 @@ pub async fn gmail_login(
         refresh_token,
     };
     blocking(move || secrets::save(id, &stored)).await?;
+    info!("account {id}: new sign-in saved to the keystore");
     // A fresh sign-in replaces any old session and clears a rejected-sign-in flag.
     sessions.replace(id, Arc::clone(&api));
     db.run(move |c| db::delete_state(c, id, key::NEEDS_LOGIN))
@@ -490,6 +510,9 @@ async fn sync_one(
 ) -> SyncReport {
     let result = sync_account(app, db, sessions, locks, account_id, folder).await;
     let folders = folder_infos(db, account_id).await.unwrap_or_default();
+    if let Err(e) = &result {
+        warn!("account {account_id}: sync failed ({}): {e}", e.kind());
+    }
     match result {
         Ok(()) => SyncReport {
             account_id,
