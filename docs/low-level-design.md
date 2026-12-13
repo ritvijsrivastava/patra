@@ -1,0 +1,201 @@
+# Low-level design
+
+Per module: what it owns, its public API, invariants, error handling, and concurrency. For snippets of the code itself see [codebase-walkthrough.md](codebase-walkthrough.md). For the big picture see [architecture.md](architecture.md).
+
+Rust paths are under `src-tauri/src/`. Frontend paths are under `src/`.
+
+## 1. Errors (`gmail/mod.rs`)
+
+```rust
+pub enum Error { NeedsLogin, NotFound, Offline, Busy, BadRequest, InvalidPageToken, Other(String) }
+```
+
+| Variant | `kind()` | Raised when | Handled by |
+|---|---|---|---|
+| `NeedsLogin` | `needs_login` | No keystore entry; Google `invalid_grant`; second 401 from Gmail | `mark_needs_login` (flag + drop session); UI shows "sign in needed" |
+| `NotFound` | `not_found` | Gmail HTTP 404 | `fetch_metadata` (message gone), `sync_inbox` (history expired → repair) |
+| `Offline` | `offline` | `reqwest` `is_connect()` or `is_timeout()` | UI offline banner; local data stays |
+| `Busy` | `busy` | `AccountLocks::try_lock` / `LoginLock::try_lock` fail | Reported to the UI |
+| `BadRequest` | `other` | Gmail HTTP 400 (internal) | `list_message_ids` turns it into `InvalidPageToken` when a token was sent |
+| `InvalidPageToken` | `other` | 400 on a request carrying a page token (internal) | `sync_folder` restarts from page one |
+| `Other(String)` | `other` | Everything else | Shown as text |
+
+Automatic conversions (`From`): `tauri::Error`, `reqwest::Error` (connect/timeout → `Offline`, else URL stripped), `std::io::Error`, `rusqlite::Error`. `Serialize` writes `{ kind, message }` (`message` = `Display`).
+
+## 2. `lib.rs`
+
+| Item | Detail |
+|---|---|
+| `run()` | Builds the Tauri app: log plugin (Info), `setup`, handler table, `generate_context!`. `#[cfg_attr(mobile, tauri::mobile_entry_point)]`. |
+| `setup` | `secrets::init()` (warn on failure), create app data dir, `Db::open(patra.db)`, `manage(db)`, `manage(Sessions)`, `manage(AccountLocks)`, `manage(LoginLock)`. A failure of `create_dir_all` or `Db::open` aborts startup (`?`). |
+| Handlers | `accounts_list`, `gmail_refresh`, `gmail_login`, `gmail_sync`, `gmail_logout` (in `gmail`), `messages_list` (in `mail`) |
+
+## 3. `db.rs`
+
+Public API and semantics: see [database.md](database.md) section 5. Extra notes:
+
+| Item | Detail |
+|---|---|
+| `Db` | `Clone`, wraps `Arc<Mutex<Connection>>`. |
+| `Db::run` | Generic over the closure's return type. Panics in the closure poison the mutex; poisoning is ignored on next lock (`PoisonError::into_inner`) since SQLite rolled back. `spawn_blocking` join failure panics (`expect`). |
+| Closure type | `FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static`. Hence owned values (`move`) and cloned ids at call sites. |
+| `Membership<'a>` | Borrowed label ids. `filter(Option<i64>)` builds numbered placeholders from `?1` (no account) or `?2` (account). |
+| `Cursor`, `MessageRow` | Serializable list types (`serde`). `Cursor {date, id}` is the last row of the previous page. |
+| Key constants | `key::HISTORY_ID`, `key::INBOX_TOTAL`, `key::INBOX_TOTAL_AT`, `key::NEEDS_LOGIN`. Per-folder keys are built in `folder.rs`. |
+| `upsert_account` | Lower-cases the email. |
+| Test hook | `Db::open_in_memory` (`#[cfg(test)]`). |
+
+## 4. `mail.rs`
+
+| API | Behaviour |
+|---|---|
+| `list_page(db, account_id?, &Folder, cursor?, limit)` | Clamps `limit` to 1..200, asks `db::list_messages` for `limit + 1` rows, trims to `limit`, and returns `next` (the last kept row's `(date, id)`) only if the extra row existed. |
+| `messages_list` (command) | `Folder::parse` then `list_page`. Default limit 50. `account_id: null` merges all accounts. |
+
+SQLite only; no network; works offline.
+
+## 5. `gmail/session.rs`
+
+| Type | API | Behaviour |
+|---|---|---|
+| `Sessions` | `get(id)`, `insert_if_absent(id, Arc<Api>)`, `replace(id, api)`, `remove(id)` | `Mutex<HashMap<i64, Arc<Api>>>`; never held across `.await`. `insert_if_absent` keeps the existing session when two callers connect at once. |
+| `AccountLocks` | `try_lock(id) -> Result<OwnedMutexGuard<()>, Error>` | One `tokio::sync::Mutex<()>` per account (created on demand). Fails fast with `Error::Busy`. The guard is held for the whole sync or sign-out. |
+| `LoginLock` | `try_lock() -> Result<MutexGuard<()>, Error>` | One browser sign-in at a time. |
+
+## 6. `gmail/config.rs`
+
+| API | Behaviour |
+|---|---|
+| `load(dir) -> ClientConfig` | Reads `dir/google_client.json`; error text names the path. |
+| `parse(json)` | Requires an `installed` section (Desktop client); a `web` client is rejected with guidance. |
+
+`ClientConfig` has no `Debug` on purpose (holds the secret).
+
+## 7. `gmail/secrets.rs`
+
+| API | Behaviour |
+|---|---|
+| `init()` | Linux: create Secret Service store, set as default store. Other OS: error. Called once at startup. |
+| `load(id) -> Option<Stored>` | `None` when no entry (not an error). Corrupt JSON is an error. |
+| `save(id, &Stored)` | Writes JSON `{email, refresh_token}`. |
+| `clear(id)` | Deletes; missing entry is success. |
+
+All calls block. Always invoke through `gmail::blocking`.
+
+## 8. `gmail/oauth.rs`
+
+| API | Behaviour |
+|---|---|
+| `new_state()` | 16 random bytes, base64url. |
+| `Pkce::new()` | 32 random bytes verifier (43 chars); challenge = base64url(SHA-256). Verified with the RFC 7636 appendix B vector. |
+| `auth_url(cfg, redirect, state, challenge)` | Builds the Google URL with S256, `access_type=offline`, `prompt=consent`. |
+| `wait_for_code(listener, state)` | Accept loop. Per connection: read the first request line (8 KB cap, 5 s timeout), parse, reply with a small HTML page. Returns the code on a matching state. Errors on state mismatch or `?error=`. Ignores other paths (404). |
+| `exchange_code(...)` | POST `authorization_code` grant. |
+| `refresh_access_token(...)` | POST `refresh_token` grant. Returns only the access token. |
+| `revoke(http, refresh_token)` | Best effort; errors ignored. URL differs in tests. |
+
+`post_token` maps Google's `invalid_grant` to `NeedsLogin`; other errors include Google's `error` and `error_description`. Security details: [security.md](security.md).
+
+## 9. `gmail/folder.rs`
+
+| API | Behaviour |
+|---|---|
+| `Folder::{Label(String), Archive}` | `Clone, Debug, PartialEq, Eq`. |
+| `inbox()`, `defaults()`, `parse(id)` | `defaults` order is the UI order. `parse` accepts only defaults. |
+| `id()`, `name()` | Stable id and display name. |
+| `membership()`, `contains(labels)` | Local rule (ADR-009). |
+| `state_key()`, `page_token_key()` | `sync_state` key builders. |
+| Consts | `ARCHIVE_QUERY`, `NOT_ARCHIVED`. |
+
+## 10. `gmail/rate_limit.rs`
+
+Pure logic, no I/O. API and numbers: [sync-design.md](sync-design.md) section 5.
+
+| Item | Detail |
+|---|---|
+| `Pacing` | Fields: `next_start`, `interval`, `last_slow_down`, `paused_until`. Methods `reserve`, `hold_off`, `slow_down`, `set_interval` (tests). Uses `tokio::time::Instant`. |
+| `is_rate_limited(status, body)` | Substring check on the body for 403. |
+| `backoff_delay(retry, retry_after, jitter)` | `Retry-After` wins. `4 << min(retry,4)` seconds capped at 60, times `0.5 + jitter/2`. |
+| `jitter()` | Random in `[0,1)` from `getrandom`; zero bytes on failure (shortest wait). |
+
+## 11. `gmail/api.rs`
+
+| Item | Detail |
+|---|---|
+| `Api` | Holds `base`, `reqwest::Client`, `ClientConfig`, refresh token, `Mutex<String>` access token, `Mutex<Pacing>`, `concurrency`. One per account, shared as `Arc<Api>` through `Sessions`. |
+| `Api::connect` | Exchanges the refresh token for an access token. `Api::new` takes both tokens (used by login). |
+| `get<T>(path, query)` | Central request loop (see sync-design 5.3). Paces before every attempt. 400 → `BadRequest`. |
+| `profile`, `label_total`, `labels` | Small typed wrappers. |
+| `list_message_ids(folder, token)` | Builds the query per `Folder`; page size 500. A 400 with a token → `InvalidPageToken`. |
+| `history(start, token)` | Flattens `messagesAdded`, `labelsAdded`, `labelsRemoved` into `changed`; `messagesDeleted` into `deleted`. |
+| `fetch_metadata(ids) -> Fetched` | `buffer_unordered(concurrency)` over `fetch_one`. Never fails as a whole: stops at the first non-404 error and returns it in `Fetched.error` together with what was fetched. A message that cannot be converted is logged and skipped. Results are unordered. |
+| Wire types | `WireMessage`, `Payload`, `Header` are private; only `NewMessage`/`NewLabel` leave the module. |
+| Helpers | `parse_address`, `role_for`, `quota_limit_note`, `error_message`. |
+
+Constraints worth knowing:
+- `fetch_one` takes an owned `String` because borrowed items in the stream trip a compiler limitation with `Send` futures.
+- `MESSAGE_FIELDS` trims the response to `id,threadId,labelIds,snippet,internalDate,payload/headers`.
+- `date` comes from `internalDate`; the `Date` header is not requested.
+- Test-only helpers: `for_test(base)`, `with_concurrency(n)`, `slow_down_for_test()`.
+
+## 12. `gmail/sync.rs`
+
+| Function | Role |
+|---|---|
+| `sync` | Labels, then Inbox or folder path. The only public item. One account. |
+| `sync_inbox` | Orchestrates folder sync, incremental, repair. |
+| `sync_folder` | Paged listing, resume, refresh, page-token recovery. |
+| `incremental` | Apply `history.list` changes; all or nothing. |
+| `repair` | Full refresh after lost history. |
+| `store_batches` | Fetch + store in chunks of 100, store partial results before returning an error; emits progress. |
+| `folder_state`, `sweep_orphans` | Small helpers. |
+
+`on_progress: &impl Fn(i64)` keeps the module free of Tauri.
+
+## 13. `gmail/mod.rs` (commands and helpers)
+
+| Function | Role |
+|---|---|
+| `accounts_list` | Local only: `list_accounts` + `account_view` for each. |
+| `gmail_refresh` | `open_session`, `record_inbox_total`, clear `needs_login`; a `NeedsLogin` becomes a flag, not an error. Returns the `AccountView`. |
+| `gmail_login` | Takes `LoginLock`; browser flow; upserts the account (lower-case email); saves the token; replaces the session; clears `needs_login`; best-effort Inbox total. |
+| `gmail_sync` | Sorts and dedups ids, runs `sync_one` for each with `join_all`, returns `SyncReport[]`. |
+| `sync_one` / `sync_account` | `try_lock` the account, skip if `needs_login`, `open_session`, `sync::sync` with a progress closure; flags the account on `NeedsLogin`. `sync_one` always yields a report (also on failure). |
+| `gmail_logout` | Takes the account lock; revoke, clear keystore, `delete_account`, drop session. |
+| `open_session(app, sessions, account)` | Cached `Arc<Api>`, else keystore → `Api::connect` → `insert_if_absent`. |
+| `account_view(db, account)` | Local view: `needs_login` flag, last-known totals, keystore check, folder infos. |
+| `folder_infos(db, id)` | Per default folder: state and stored count, in one `db.run`. |
+| `mark_needs_login`, `record_inbox_total`, `require_account` | Small helpers. |
+| `http()`, `blocking(f)`, `open_browser(url)`, `config_dir(app)` | As before. |
+
+## 14. Concurrency map
+
+| Resource | Protection | Held across `.await`? |
+|---|---|---|
+| SQLite connection | `Mutex<Connection>`, via `Db::run` on a blocking thread | No (lock taken inside `spawn_blocking`) |
+| `Sessions` map | `std::sync::Mutex` | No |
+| `AccountLocks` map | `std::sync::Mutex` (guards the map only) | No |
+| Account lock | `tokio::sync::Mutex<()>` per account, `try_lock_owned` | Yes, on purpose: it spans the operation |
+| `LoginLock` | `tokio::sync::Mutex<()>`, `try_lock` | Yes, on purpose |
+| `Api.access_token` | `std::sync::Mutex<String>`, cloned on read | No |
+| `Api.pacing` | `std::sync::Mutex<Pacing>`, `reserve()` returns an `Instant`, guard dropped, then sleep | No |
+| Keystore | Blocking thread (`gmail::blocking`) | n/a |
+| Loopback listener | Single task in `gmail_login` | n/a |
+
+## 15. Logging
+
+`log` macros, `tauri-plugin-log` at Info. Notable lines: sync start/resume/refresh, "N messages stored", incremental summary, rate-limit pause (warn, once per pause), pace change (warn), orphan sweep (warn), unknown label (warn), rejected page token (warn), skipped message (warn), needs-login flag write failure (warn). Never logged: tokens, client secret, full URLs from reqwest errors. Gmail error bodies are logged (they may name the cause) but not returned to the UI.
+
+## 16. Frontend
+
+| File | Detail |
+|---|---|
+| `lib/api.ts` | Types (`AppError`, `Account`, `Folder`, `SyncReport`, `Cursor`, `MessageRow`, `MessagePage`), `toAppError`, one wrapper per command, `onAuthUrl`, `onSyncProgress`. |
+| `lib/app.svelte.ts` | `class App` with `$state` fields and `$derived` values (`inScope`, `folders`, `folderName`, `summary`, `showOffline`). Singleton `app`. Actions: `start`, `sync`, `addAccount`, `removeAccount`, `refreshAll`, `setScope`, `setFolder`, `reloadList`, `loadMore`, `fail`. `#listSeq` drops stale list responses. |
+| `lib/AccountBar.svelte` | Scope tabs, add account, sign-in-needed notes, two-step sign out (local `confirming` state). |
+| `lib/SyncBar.svelte` | Folder select, Sync button, summary line, per-account progress and failures. |
+| `lib/MessageList.svelte` | Rows (unread bold, star, account label in unified view), "Load more", empty states. |
+| `lib/OfflineBanner.svelte` | Banner with "Try again" (`refreshAll`). |
+| `routes/+page.svelte` | Composition and `onMount` (`app.start()` plus cleanup). |
+
+State machine and contract: [ipc-contract.md](ipc-contract.md) section 5.

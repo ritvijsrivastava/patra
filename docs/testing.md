@@ -1,0 +1,61 @@
+# Testing
+
+## Run
+
+```
+cd src-tauri && cargo test
+```
+
+Frontend type check: `npm run check`. There are no frontend tests.
+
+Safety: no test reaches Google. In test builds `api.rs::BASE` is `http://gmail.invalid/...` and `oauth.rs::REVOKE_URL` is `http://oauth.invalid/revoke`. A test that forgets to point at the fake server fails on DNS instead of using quota (ADR-024).
+
+## Test tools
+
+| Tool | File | Use |
+|---|---|---|
+| In-memory DB | `db.rs` (`Db::open_in_memory`, `memory()`) | Fast, isolated SQLite with migrations applied |
+| Fake Gmail | `gmail/test_support.rs` | `serve(handler)` starts a local TCP server. `handler(target) -> (status, body)` where `target` is path + query. Records every target in `server.requests`. Every reply has `Retry-After: 0`. |
+| Test `Api` | `test_support::api(&server)` | `Api::new(...).for_test(base)` points at the fake and sets pacing to zero |
+| Seed message | `test_support::stored_message(id)` | Minimal `NewMessage` |
+| Async tests | `#[tokio::test]` | Needs the `macros` and `rt` tokio features (dev-dependency) |
+
+Pattern for a sync test (`sync.rs`):
+1. `setup(handler)`: fake server, `Api`, in-memory `Db`, an account.
+2. Seed state (`inbox_done`, `store`, `set_state`).
+3. Call `sync(...)`.
+4. Assert on stored ids, `sync_state`, and `server.requests`.
+
+## Inventory
+
+| Module | What is covered |
+|---|---|
+| `db.rs` | Migrations valid (V1 + V2); foreign keys stay off; account upsert idempotent and case-insensitive; `list_accounts` order, `get_account`; V2 index exists; upsert updates in place and replaces labels; unknown label skipped; unknown account rejected; deletes leave no orphans; label removal; `delete_account` only touches its account; folder membership queries; unified vs single-account lists, Archive in the unified list, keyset paging with equal dates; orphan sweep; per-account `sync_state`; `stored_remote_ids`; `Db::run` |
+| `mail.rs` | Unified list pages through all accounts with a cursor; single-account list; empty folder; limit clamped |
+| `gmail/mod.rs` | Errors serialize as `{kind, message}`; `account_view` works with no network (flag, totals, folders) |
+| `gmail/session.rs` | Busy account refuses a second operation while others are free; one sign-in at a time; a cached session keeps its slowed pace |
+| `gmail/config.rs` | Desktop client parses; web client rejected |
+| `gmail/oauth.rs` | PKCE vector from RFC 7636; verifier length and uniqueness; callback parsing (success, denied, favicon, garbage); loopback server accepts right state and rejects wrong one |
+| `gmail/folder.rs` | Label folder membership; Archive membership for each excluded label; id round trip and unknown id rejected; sync keys |
+| `gmail/rate_limit.rs` | Rate-limit detection; backoff doubling, cap, `Retry-After`; jitter range; only the first failure of a pause is new; slow-down once per cooldown and capped |
+| `gmail/api.rs` | Address forms; quota note; roles; error message fallback; message conversion (with and without headers); 401 refresh once and retry; second 401 gives `NeedsLogin`; rate-limit retry; other 403 not retried; per-folder list queries; history parsing; label total; missing messages; partial results kept when a fetch fails; a bad date skips one message; 400 on a page token gives `InvalidPageToken`; a closed port gives `Offline`; pause affects other requests; pacing |
+| `gmail/sync.rs` | Initial Inbox sync pages then goes incremental, second run skips listing; interrupted sync resumes and skips stored; incremental adds and deletions; only Inbox additions fetched; spam kept out; spam kept once its folder was synced; expired history triggers repair; Archive listed by search and leaves Inbox alone; refresh updates members that left and removes deleted; Spam listed with spam/trash included; a rejected page token restarts from page one; a failed fetch keeps earlier messages and leaves the folder `in_progress`; two accounts sync in parallel into one DB |
+
+## Not covered
+
+| Gap | Risk |
+|---|---|
+| Tauri commands (`accounts_list`, `gmail_refresh`, `gmail_login`, `gmail_sync`, `gmail_logout`, `messages_list`) | Wiring, `State` injection, and event emission untested (no `AppHandle` in tests). Their logic is in tested functions (`account_view`, `list_page`, `sync::sync`, `AccountLocks`); the glue (`sync_account`, `sync_one`, `open_session`) is not. |
+| Keystore (`secrets.rs`) | Needs a Secret Service. Not run in tests. |
+| `config_dir`, `open_browser`, startup `setup` | Untested glue. |
+| Frontend | No unit or e2e tests; only `npm run check` (svelte-check) and `npm run build`. The manual checklist (accounts and unified view, sync, offline, failure cases) was run by the user against the real app and Gmail and reported as all working. It is not automated; rerun it after changes to accounts, sync, or offline handling. |
+| Real Gmail | Verified manually (1,003 messages once). No automated run. |
+| Concurrent commands | The lock itself is tested; an end-to-end overlapping `gmail_sync` is not. |
+| Page token expiry after hours | UNVERIFIED. |
+
+## Adding tests
+
+- DB behaviour: add to `db.rs` tests, use `seeded()` or `memory()`.
+- Gmail behaviour: use `mock::serve` with a handler that matches on path prefixes (`/messages?`, `/history?`, `/profile`, `/labels`). Use the `common` helper pattern in `sync.rs` for the shared parts.
+- A new `sync` branch needs a test asserting both state and the requests made (to prove what was and was not fetched).
+- Update the inventory table above.

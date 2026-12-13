@@ -1,0 +1,249 @@
+# Database design
+
+Engine: SQLite through `rusqlite` 0.40 (`bundled`). File: `~/.local/share/dev.patra.app/patra.db` (plus `-wal` and `-shm`). All SQL is in `src-tauri/src/db.rs`.
+
+Why these choices: [decisions.md](decisions.md) ADR-002 to ADR-007.
+
+## 1. Connection setup
+
+`Db::init` runs, in order:
+
+| Step | Setting | Reason |
+|---|---|---|
+| 1 | `PRAGMA foreign_keys = OFF` | Bundled SQLite defaults to ON. No FKs by design (ADR-005). Tested. |
+| 2 | `PRAGMA synchronous = NORMAL` | Safe with WAL, avoids an fsync per commit. |
+| 3 | `PRAGMA busy_timeout = 5000` | Wait up to 5 s on a locked DB instead of failing. |
+| 4 | `PRAGMA journal_mode = WAL` | Readers do not block the writer. |
+| 5 | `migrations().to_latest()` | Apply pending schema versions. |
+
+Access model: one `Connection` in `Arc<Mutex<_>>`. `Db::run(closure)` runs the closure on a blocking thread with the lock held. So all DB work is serialized, including syncs of several accounts running in parallel and message-list queries. (The plan says "one writer, many readers": separate reader connections are not built yet, see KI-11.)
+
+## 2. Entity relationship
+
+Relations are enforced by code, not by SQLite.
+
+```mermaid
+erDiagram
+    accounts ||--o{ labels : "labels.account_id"
+    accounts ||--o{ messages : "messages.account_id"
+    accounts ||--o{ sync_state : "sync_state.account_id"
+    messages ||--o{ message_labels : "message_labels.message_id"
+    labels   ||--o{ message_labels : "message_labels.label_id"
+
+    accounts {
+        INTEGER id PK
+        TEXT provider
+        TEXT email UK
+        INTEGER created_at
+    }
+    labels {
+        INTEGER id PK
+        INTEGER account_id
+        TEXT remote_id
+        TEXT name
+        TEXT role
+    }
+    messages {
+        INTEGER id PK
+        INTEGER account_id
+        TEXT remote_id
+        TEXT thread_id
+        TEXT subject
+        TEXT from_name
+        TEXT from_addr
+        TEXT to_addrs
+        TEXT cc_addrs
+        TEXT bcc_addrs
+        INTEGER date
+        TEXT snippet
+        INTEGER is_read
+        INTEGER is_starred
+    }
+    message_labels {
+        INTEGER message_id PK
+        INTEGER label_id PK
+    }
+    sync_state {
+        INTEGER account_id PK
+        TEXT key PK
+        TEXT value
+    }
+```
+
+## 3. Tables
+
+### `accounts`
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | INTEGER PK | Local id. Also names the keystore entry `gmail:<id>`. |
+| `provider` | TEXT NOT NULL | `'gmail'`. |
+| `email` | TEXT NOT NULL UNIQUE | Signed-in address, stored lower-case. The same email again reuses the row (`upsert_account` lower-cases it first). |
+| `created_at` | INTEGER NOT NULL | Seconds since Unix epoch (`unixepoch()`). |
+
+### `labels`
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | INTEGER PK | Local id. |
+| `account_id` | INTEGER NOT NULL | Owner. |
+| `remote_id` | TEXT NOT NULL | Gmail label id: `INBOX`, `SENT`, `Label_12`... |
+| `name` | TEXT NOT NULL | Display name from Gmail. |
+| `role` | TEXT NULL | `inbox`, `sent`, `trash`, `spam`, `drafts` or NULL. Mapped by `api.rs::role_for`. User labels and other system labels are NULL. |
+
+Unique: `(account_id, remote_id)`.
+
+### `messages`
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | INTEGER PK | Local id. |
+| `account_id` | INTEGER NOT NULL | Owner. |
+| `remote_id` | TEXT NOT NULL | Gmail message id. |
+| `thread_id` | TEXT NOT NULL | Gmail thread id (no `threads` table). |
+| `subject` | TEXT | `Subject` header, NULL if empty. |
+| `from_name`, `from_addr` | TEXT | Split from the `From` header by `parse_address`. |
+| `to_addrs`, `cc_addrs`, `bcc_addrs` | TEXT | Raw header values. `bcc` is mostly present only on sent mail. |
+| `date` | INTEGER NOT NULL | Gmail `internalDate`, ms since epoch. |
+| `snippet` | TEXT | Gmail's short preview. |
+| `is_read` | INTEGER NOT NULL | 1 unless the message has label `UNREAD`. |
+| `is_starred` | INTEGER NOT NULL | 1 if it has label `STARRED`. |
+
+Unique: `(account_id, remote_id)`.
+Indexes: `messages_by_date (account_id, date DESC)`, `messages_by_thread (account_id, thread_id)`, and (migration V2) `messages_by_date_all (date DESC, id DESC)` for lists that span accounts.
+
+### `message_labels`
+Many-to-many link. `PRIMARY KEY (message_id, label_id)`. Index `message_labels_by_label (label_id, message_id)`.
+`UNREAD` and `STARRED` are also stored here as ordinary labels.
+
+### `sync_state`
+Per-account progress, not user data. `PRIMARY KEY (account_id, key)`.
+
+| key | value | Written by | Read by |
+|---|---|---|---|
+| `history_id` | Gmail `historyId` | `sync_folder` (if absent, before listing), `incremental` (last step), `repair` | `sync_inbox` to start `incremental` |
+| `folder:<ID>:state` | absent / `in_progress` / `done` | `sync_folder` start and end | `sync_inbox`, `sync_folder`, `folder_infos`, spam/trash check in `incremental` |
+| `folder:<ID>:page_token` | `nextPageToken` of `messages.list` | `sync_folder`, after each completed page of a first run | `sync_folder` on resume. Deleted at the end, or at once if Gmail rejects it (`InvalidPageToken`). |
+| `inbox_total` | last known Gmail `messagesTotal` of the Inbox | `gmail_refresh`, `gmail_login` (`record_inbox_total`) | `accounts_list` (`account_view`) |
+| `inbox_total_at` | seconds since epoch when `inbox_total` was read | same | `accounts_list`, shown as "as of" while offline |
+| `needs_login` | `1` when Google rejected the sign-in; absent otherwise | `mark_needs_login` (on `invalid_grant`) | `accounts_list`, `sync_account` (skips the account). Cleared by a successful sign-in or refresh. |
+
+`<ID>` is a Gmail label id (`INBOX`, `SENT`, `DRAFT`, `SPAM`, `TRASH`) or `ARCHIVE`. Key builders: `Folder::state_key`, `Folder::page_token_key`.
+
+State machine for `folder:<ID>:state`:
+
+```mermaid
+stateDiagram-v2
+    [*] --> absent
+    absent --> in_progress: sync_folder starts
+    in_progress --> in_progress: crash / resume (page_token kept)
+    in_progress --> done: all pages stored, orphans swept
+    done --> done: refresh (state stays done)
+```
+
+Wiping an account's `sync_state` rows forces a full reconcile (the repair path).
+
+Two accounts example (independent rows):
+
+| account_id | key | value |
+|---|---|---|
+| 1 | `history_id` | `918273` |
+| 1 | `folder:INBOX:state` | `done` |
+| 2 | `history_id` | `55120` |
+| 2 | `folder:INBOX:state` | `in_progress` |
+| 2 | `folder:INBOX:page_token` | `CAEQ...` |
+
+## 4. Integrity rules
+
+Because there are no foreign keys:
+
+| # | Rule | Implemented in |
+|---|---|---|
+| 1 | Every delete goes through one function in `db.rs`. | `delete_account`, `delete_messages`, `delete_labels` |
+| 2 | `delete_messages` removes `message_labels` first, then `messages`, in one transaction. | `db::delete_messages` |
+| 3 | `delete_labels` removes links for those labels, then the labels, in one transaction (inside the caller's). | `db::delete_labels`, called by `sync_labels` |
+| 4 | `delete_account` removes `message_labels`, `messages`, `labels`, `sync_state`, then the account, in one transaction. The caller also clears the keystore entry. | `db::delete_account`, `gmail_logout` |
+| 5 | Inserts check the account exists in the same transaction. | `ensure_account` in `sync_labels`, `upsert_messages` |
+| 6 | Folder syncs and repair end with an orphan sweep that logs a warning if it removes anything. | `sync::sweep_orphans` → `db::sweep_orphans` |
+| 7 | Tests create data, run each delete, assert no orphans. | `db.rs` tests |
+
+Known deviation: for `message_labels` inserts the code does not re-check that message and label exist (both ids come from the same transaction). Unknown label ids are skipped with a warning.
+
+## 5. Function catalog
+
+Everything `db.rs` exposes, and who calls it.
+
+| Function | What it does | Called from |
+|---|---|---|
+| `Db::open(path)` | Open file, pragmas, migrations | `lib.rs::run` |
+| `Db::run(f)` | Run closure on connection, blocking thread, locked | every `db.run(...)` call |
+| `upsert_account(conn, provider, email) -> id` | Insert or reuse by (lower-cased) email | `gmail_login` |
+| `list_accounts(conn) -> Vec<Account>` | Every account, oldest first | `accounts_list` |
+| `get_account(conn, id) -> Option<Account>` | One account | `gmail_refresh`, `gmail_sync`, `gmail_logout` |
+| `delete_account(conn, id)` | Remove account and all its rows | `gmail_logout` |
+| `sync_labels(conn, account, labels)` | Make local labels equal remote | `sync::sync` |
+| `upsert_messages(conn, account, msgs)` | Insert/update messages, replace their links | `store_batches`, `incremental` |
+| `delete_messages(conn, account, ids)` | Remove messages and links | `store_batches`, `incremental` |
+| `stored_remote_ids(conn, account, ids)` | Which ids exist locally | `sync_folder`, `incremental` |
+| `all_remote_ids(conn, account)` | Every stored id | `repair` |
+| `folder_remote_ids(conn, account, &Membership)` | Ids in a folder | `sync_folder` (refresh step) |
+| `count_folder(conn, account, &Membership)` | Count in a folder | `folder_infos` |
+| `count_messages(conn, account)` | Count all | `store_batches` (progress) |
+| `list_messages(conn, account?, &Membership, after?, limit) -> Vec<MessageRow>` | One page of a folder, newest first, one account or all (keyset paging by `(date, id)`) | `mail::list_page` (`messages_list`) |
+| `sweep_orphans(conn)` | Delete dangling links | `sync::sweep_orphans` |
+| `get_state` / `set_state` / `delete_state` | `sync_state` access | `sync.rs`, `folder_infos` |
+
+### `Membership` and folder queries
+
+`Membership::filter(account_id)` returns a `WHERE` fragment plus parameters:
+
+```sql
+m.account_id = ?1 AND [NOT ]EXISTS (
+  SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id
+  WHERE ml.message_id = m.id AND l.remote_id IN (?2, ?3, ...))
+```
+
+`HasLabel(x)` uses `EXISTS` with one label. `HasNoneOf([...])` uses `NOT EXISTS` with the Archive exclusion list (`INBOX`, `SENT`, `DRAFT`, `SPAM`, `TRASH`). `Membership::matches` is the same rule over an in-memory label list.
+
+`filter(account: Option<i64>)`: with `Some(id)` the fragment starts with `m.account_id = ?1 AND` and label placeholders start at `?2`; with `None` (unified view) the account condition is omitted and labels start at `?1`. Callers continue numbering after `params.len()` (see `list_messages`).
+
+`list_messages` appends `AND (m.date < ?n OR (m.date = ?n AND m.id < ?m))` when a cursor is given, then `ORDER BY m.date DESC, m.id DESC LIMIT ?k`, and joins `accounts` for the email. Keyset paging (not `OFFSET`) keeps pages stable while a sync inserts rows.
+
+### Upsert patterns used
+- `INSERT ... ON CONFLICT (...) DO UPDATE SET ... RETURNING id` for accounts and messages.
+- `INSERT OR IGNORE` for `message_labels`.
+- A message's links are deleted and re-inserted on every upsert (replace wholesale), so label changes need no diffing.
+
+## 6. Transactions
+
+| Operation | Transaction scope |
+|---|---|
+| `sync_labels` | whole function |
+| `upsert_messages` | whole batch (100 from `store_batches`) |
+| `delete_messages` | whole list |
+| `delete_account` | whole function |
+| `store_batches` per batch | `upsert_messages`, `delete_messages`, `count_messages` in one `db.run` (the first two each open their own transaction, one after the other) |
+| `incremental` final write | `upsert_messages`, `delete_messages`, `set_state(history_id)` in one `db.run`, three separate transactions in order |
+
+Note: functions that take `&mut Connection` open their own transaction. Composing them inside one `db.run` gives ordered steps under the lock, not one atomic transaction. Ordering (history id last) is what makes a crash safe. See [sync-design.md](sync-design.md#crash-safety).
+
+## 7. Migrations
+
+- `migrations()` returns `Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2)])`. V2 only adds the index `messages_by_date_all`; existing data is untouched.
+- Version lives in `PRAGMA user_version`. `to_latest` runs on every start.
+- Test `migrations_are_valid` calls `validate()`.
+- Add a change: append `M::up("...")`. Never edit an earlier entry. See [how-to.md](how-to.md#add-a-migration).
+
+## 8. Planned schema (not built)
+
+| Change | Phase |
+|---|---|
+| `accounts.sync_window_days` | 3 |
+| `messages.body_state` (`none`, `text_only`, `full`) | 3 |
+| `message_bodies` | 3 |
+| `message_search` (FTS5, `unicode61`, diacritics removed, prefix indexes) | 4 |
+| `attachments` (metadata only) | later |
+| `app_settings` (global settings) | later |
+
+## 9. Performance notes
+
+- `stored_remote_ids` runs one prepared `SELECT 1` per id (up to 500 per page). Fine at this scale. A single `IN (...)` query could replace it if profiling says so.
+- Folder membership uses `EXISTS` over `message_labels` with the `(label_id, message_id)` index. Archive (`NOT EXISTS ... IN (5 labels)`) scans more; revisit when lists are built.
+- `delete_messages` and `delete_labels` loop per id inside one transaction.

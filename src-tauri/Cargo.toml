@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.40.0", features = ["bundled"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form", "query"] }
-tokio = { version = "1.54.1", features = ["net", "io-util", "time", "rt"] }
+tokio = { version = "1.54.1", features = ["net", "io-util", "time", "rt", "sync"] }
 sha2 = "0.11.1"
 base64 = "0.23.1"
 getrandom = "0.4.3"

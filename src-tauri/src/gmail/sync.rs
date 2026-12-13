@@ -115,8 +115,27 @@ async fn sync_folder(
         false => None,
     };
     let mut listed = HashSet::new();
+    // True while `page_token` is the one saved by an earlier run (not one from this run).
+    let mut resumed_token = page_token.is_some();
     loop {
-        let page = api.list_message_ids(folder, page_token.as_deref()).await?;
+        let page = match api.list_message_ids(folder, page_token.as_deref()).await {
+            // The saved token is no longer valid: forget it and list from the first page.
+            // Stored messages are skipped, so the repeat is cheap.
+            Err(Error::InvalidPageToken) if resumed_token => {
+                warn!(
+                    "account {account_id}: saved page token for {} was rejected, listing from the start",
+                    folder.name()
+                );
+                let key = token_key.clone();
+                db.run(move |c| db::delete_state(c, account_id, &key))
+                    .await?;
+                page_token = None;
+                resumed_token = false;
+                continue;
+            }
+            other => other?,
+        };
+        resumed_token = false;
         listed.extend(page.ids.iter().cloned());
         let ids = page.ids.clone();
         let stored = db
@@ -201,7 +220,12 @@ async fn incremental(api: &Api, db: &Db, account_id: i64, start: String) -> Resu
         })
         .map(|(id, _)| id)
         .collect();
-    let fetched = api.fetch_metadata(&wanted).await?;
+    let fetched = api.fetch_metadata(&wanted).await;
+    // All or nothing: on an error nothing is written and `history_id` stays, so the same
+    // changes are replayed next time (upserts are idempotent).
+    if let Some(e) = fetched.error {
+        return Err(e);
+    }
     let mut gone: Vec<String> = deleted.into_iter().collect();
     gone.extend(fetched.missing);
 
@@ -279,7 +303,9 @@ async fn store_batches(
     on_progress: &impl Fn(i64),
 ) -> Result<(), Error> {
     for batch in ids.chunks(BATCH_SIZE) {
-        let fetched = api.fetch_metadata(batch).await?;
+        let fetched = api.fetch_metadata(batch).await;
+        // Store what was fetched even if a later call failed, then report the error.
+        let error = fetched.error;
         let stored_total = db
             .run(move |c| {
                 db::upsert_messages(c, account_id, &fetched.found)?;
@@ -289,6 +315,9 @@ async fn store_batches(
             .await?;
         info!("account {account_id}: {stored_total} messages stored");
         on_progress(stored_total);
+        if let Some(e) = error {
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -779,6 +808,134 @@ mod tests {
         assert_eq!(
             state(&db, account, spam.state_key()).await.as_deref(),
             Some("done")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_page_token_restarts_the_listing_from_the_first_page() {
+        let (server, api, db, account) = setup(|t| {
+            if t.starts_with("/messages?") && t.contains("pageToken=stale") {
+                return (400, r#"{"error":{"message":"Invalid pageToken"}}"#.into());
+            }
+            if t.starts_with("/messages?") {
+                return (200, r#"{"messages":[{"id":"m1"},{"id":"m2"}]}"#.into());
+            }
+            if t.starts_with("/history?") {
+                return (200, r#"{"historyId":"105"}"#.into());
+            }
+            common(t).unwrap_or((500, String::new()))
+        })
+        .await;
+        let inbox = Folder::inbox();
+        db.run({
+            let inbox = inbox.clone();
+            move |c| {
+                db::set_state(c, account, key::HISTORY_ID, "100")?;
+                db::set_state(c, account, &inbox.state_key(), "in_progress")?;
+                db::set_state(c, account, &inbox.page_token_key(), "stale")
+            }
+        })
+        .await
+        .unwrap();
+
+        sync(&api, &db, account, &inbox, &|_| {}).await.unwrap();
+
+        assert_eq!(ids(&db, account).await, ["m1", "m2"]);
+        assert_eq!(state(&db, account, inbox.page_token_key()).await, None);
+        assert_eq!(
+            state(&db, account, inbox.state_key()).await.as_deref(),
+            Some("done")
+        );
+        let lists: Vec<String> = requests(&server)
+            .into_iter()
+            .filter(|t| t.starts_with("/messages?"))
+            .collect();
+        assert!(lists[0].contains("pageToken=stale"), "{lists:?}");
+        assert!(!lists[1].contains("pageToken"), "{lists:?}");
+    }
+
+    #[tokio::test]
+    async fn two_accounts_sync_in_parallel_into_one_database() {
+        let (server, api_a, db, a) = setup(|t| {
+            if t.starts_with("/profile") {
+                return (200, PROFILE.into());
+            }
+            if t.starts_with("/messages?") {
+                return (200, r#"{"messages":[{"id":"m1"},{"id":"m2"}]}"#.into());
+            }
+            if t.starts_with("/history?") {
+                return (200, r#"{"historyId":"105"}"#.into());
+            }
+            common(t).unwrap_or((500, String::new()))
+        })
+        .await;
+        let b = db
+            .run(|c| db::upsert_account(c, "gmail", "other@example.com"))
+            .await
+            .unwrap();
+        let api_b = mock::api(&server);
+        let inbox = Folder::inbox();
+        let progress_a = AtomicI64::new(0);
+        let report_a = |n| progress_a.store(n, Ordering::Relaxed);
+        let report_b = |_| {};
+
+        let (ra, rb) = tokio::join!(
+            sync(&api_a, &db, a, &inbox, &report_a),
+            sync(&api_b, &db, b, &inbox, &report_b)
+        );
+        ra.unwrap();
+        rb.unwrap();
+
+        for account in [a, b] {
+            assert_eq!(ids(&db, account).await, ["m1", "m2"]);
+            assert_eq!(
+                state(&db, account, inbox.state_key()).await.as_deref(),
+                Some("done"),
+                "account {account}"
+            );
+            assert_eq!(
+                state(&db, account, key::HISTORY_ID.into()).await.as_deref(),
+                Some("105")
+            );
+        }
+        assert_eq!(
+            progress_a.load(Ordering::Relaxed),
+            2,
+            "progress counts the account's own messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_keeps_the_messages_fetched_before_it() {
+        let (_server, api, db, account) = setup(|t| {
+            if t.starts_with("/profile") {
+                return (200, PROFILE.into());
+            }
+            if t.starts_with("/messages?") {
+                return (200, r#"{"messages":[{"id":"ok1"},{"id":"boom"}]}"#.into());
+            }
+            if t.starts_with("/messages/boom") {
+                return (500, r#"{"error":{"message":"backend error"}}"#.into());
+            }
+            common(t).unwrap_or((500, String::new()))
+        })
+        .await;
+        // One at a time, so `ok1` is fetched before `boom` fails.
+        let api = api.with_concurrency(1);
+        let inbox = Folder::inbox();
+
+        let result = sync(&api, &db, account, &inbox, &|_| {}).await;
+
+        assert!(result.is_err());
+        assert_eq!(
+            ids(&db, account).await,
+            ["ok1"],
+            "the fetched message is kept"
+        );
+        assert_eq!(
+            state(&db, account, inbox.state_key()).await.as_deref(),
+            Some("in_progress"),
+            "the folder is not marked done"
         );
     }
 }

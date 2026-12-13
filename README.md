@@ -1,9 +1,9 @@
 # Patra
 
 A local-first email client for Linux and Android, built with Tauri (Rust) and SvelteKit.
-Gmail first, Fastmail (JMAP) later. Design notes are in [PLAN.md](PLAN.md).
+Gmail first, Fastmail (JMAP) later. Design notes are in [PLAN.md](PLAN.md). Architecture, schema, data flow and decisions are in [docs/](docs/README.md).
 
-Status: early development. On Linux you can sign in with Gmail and sync all message headers into a local SQLite database. There is no message list yet.
+Status: early development. On Linux you can sign in with one or more Gmail accounts, sync message headers into a local SQLite database, and browse them in a read-only list (all accounts together, or one account). Everything stored stays readable offline. You cannot open a message or read bodies yet.
 
 ## Gmail setup (bring your own Google credentials)
 
@@ -30,7 +30,7 @@ open the sign-in link in a private window. A browser extension or a multi-accoun
 
 ## Sync
 
-Press **Sync Inbox** after signing in. The first sync downloads the header (sender, recipients, subject, date, labels, snippet) of every Inbox message, newest first.
+Press **Sync Inbox** after signing in. In the "All accounts" view it syncs every account at once; pick one account's tab to sync only that account. The first sync downloads the header (sender, recipients, subject, date, labels, snippet) of every Inbox message, newest first.
 If you close the app halfway, the next sync continues where it stopped. Later syncs only fetch what changed.
 If Gmail has forgotten the change history (after a long absence), Patra re-reads the stored mail and the Inbox to repair the local copy.
 
@@ -42,7 +42,9 @@ Files (Linux):
 - Sign-in: Secret Service keystore, one entry per account
 - Logs: printed to the terminal in `npm run tauri dev`, and written to the app log directory
 
-Sign out removes the account and all its local mail.
+Add more accounts with **+ Add account**. Sign out (shown in an account's tab) removes that account and all its local mail. If Google stops accepting a saved sign-in, the account shows "sign in needed" and keeps its stored mail; use **Sign in again**.
+
+Offline: the app starts and shows stored mail. Syncing and signing in show a "not connected to the internet" message.
 
 ## Develop
 

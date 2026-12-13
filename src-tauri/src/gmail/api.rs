@@ -68,11 +68,14 @@ pub struct Changed {
     pub label_ids: Option<Vec<String>>,
 }
 
-/// Result of [`Api::fetch_metadata`].
+/// Result of [`Api::fetch_metadata`]. It carries what was fetched even when a later call failed,
+/// so the caller can store the partial result before reporting the error.
 pub struct Fetched {
     pub found: Vec<NewMessage>,
     /// Ids Gmail no longer has: deleted after they were listed.
     pub missing: Vec<String>,
+    /// The first error that stopped the fetch, if any. Ids after it were not fetched.
+    pub error: Option<Error>,
 }
 
 /// A message reference in `messages.list` and `history.list` responses.
@@ -89,6 +92,8 @@ pub struct Api {
     refresh_token: String,
     access_token: Mutex<String>,
     pacing: Mutex<Pacing>,
+    /// Parallel `messages.get` calls. [`CONCURRENCY`] outside tests.
+    concurrency: usize,
 }
 
 /// Locks `m`. A poisoned lock only means another thread panicked while holding it; the data is still usable.
@@ -110,6 +115,7 @@ impl Api {
             refresh_token,
             access_token: Mutex::new(access_token),
             pacing: Mutex::new(Pacing::new()),
+            concurrency: CONCURRENCY,
         }
     }
 
@@ -184,6 +190,10 @@ impl Api {
                 }
                 401 => return Err(Error::NeedsLogin),
                 404 => return Err(Error::NotFound),
+                400 => {
+                    warn!("Gmail API 400 on {path}: {}", error_message(&body));
+                    return Err(Error::BadRequest);
+                }
                 _ if rate_limit::is_rate_limited(status.as_u16(), &body)
                     && retries < MAX_RETRIES =>
                 {
@@ -287,7 +297,13 @@ impl Api {
             Folder::Archive => query.push(("q", ARCHIVE_QUERY)),
         }
         query.extend(page_token.map(|t| ("pageToken", t)));
-        let list: List = self.get("messages", &query).await?;
+        let list: List = match self.get("messages", &query).await {
+            // A 400 on a request that carries a page token means the token is no longer valid.
+            Err(Error::BadRequest) if page_token.is_some() => {
+                return Err(Error::InvalidPageToken);
+            }
+            other => other?,
+        };
         Ok(IdPage {
             ids: list.messages.into_iter().map(|m| m.id).collect(),
             next_page_token: list.next_page_token,
@@ -370,27 +386,38 @@ impl Api {
     /// request) would cut the round trips, but needs a multipart request builder and a response
     /// parser. Switch to it only if this proves too slow; the signature can stay the same.
     /// See PLAN.md, "Header fetching".
-    pub async fn fetch_metadata(&self, ids: &[String]) -> Result<Fetched, Error> {
+    ///
+    /// Never fails as a whole: messages fetched before an error are returned together with the
+    /// error in [`Fetched::error`]. A message that cannot be converted (bad `internalDate`) is
+    /// logged and skipped.
+    pub async fn fetch_metadata(&self, ids: &[String]) -> Fetched {
         let mut query: Vec<(&str, &str)> = vec![("format", "metadata"), ("fields", MESSAGE_FIELDS)];
         query.extend(HEADERS.iter().map(|h| ("metadataHeaders", *h)));
         let query = &query;
 
         let mut results = stream::iter(ids.to_vec())
             .map(|id| self.fetch_one(id, query))
-            .buffer_unordered(CONCURRENCY);
+            .buffer_unordered(self.concurrency);
 
         let mut fetched = Fetched {
             found: Vec::with_capacity(ids.len()),
             missing: Vec::new(),
+            error: None,
         };
         while let Some((id, result)) = results.next().await {
             match result {
-                Ok(wire) => fetched.found.push(wire.into_new_message()?),
+                Ok(wire) => match wire.into_new_message() {
+                    Ok(message) => fetched.found.push(message),
+                    Err(e) => warn!("skipping message {id}: {e}"),
+                },
                 Err(Error::NotFound) => fetched.missing.push(id),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    fetched.error = Some(e);
+                    break;
+                }
             }
         }
-        Ok(fetched)
+        fetched
     }
 }
 
@@ -400,6 +427,19 @@ impl Api {
     pub fn for_test(mut self, base: String) -> Self {
         self.base = base;
         lock(&self.pacing).set_interval(Duration::ZERO);
+        self
+    }
+
+    /// Applies one slow-down step to the shared pacing, as a rate-limit response would.
+    pub fn slow_down_for_test(&self) -> Option<Duration> {
+        let mut pacing = lock(&self.pacing);
+        pacing.set_interval(Duration::from_millis(100));
+        pacing.slow_down()
+    }
+
+    /// Limits parallel `messages.get` calls, so tests can fix the order of results.
+    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
+        self.concurrency = concurrency;
         self
     }
 }
@@ -737,8 +777,8 @@ mod tests {
         .await;
         let fetched = mock::api(&server)
             .fetch_metadata(&["m1".into(), "gone".into()])
-            .await
-            .unwrap();
+            .await;
+        assert!(fetched.error.is_none());
         assert_eq!(fetched.found.len(), 1);
         assert_eq!(fetched.missing, ["gone"]);
         let request = server.requests.lock().unwrap()[0].clone();
@@ -746,6 +786,71 @@ mod tests {
             request.contains("metadataHeaders=From") && request.contains("metadataHeaders=Bcc"),
             "{request}"
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_metadata_keeps_what_it_fetched_when_a_call_fails() {
+        let server = mock::serve(|t| {
+            if t.contains("broken") {
+                (500, r#"{"error":{"message":"backend error"}}"#.into())
+            } else {
+                (
+                    200,
+                    r#"{"id":"ok","threadId":"t","internalDate":"1"}"#.into(),
+                )
+            }
+        })
+        .await;
+        // One at a time, so the order is known: `ok` is fetched before `broken` fails.
+        let ids: Vec<String> = ["ok", "broken", "never"].map(String::from).into();
+        let mut api = mock::api(&server);
+        api.concurrency = 1;
+        let fetched = api.fetch_metadata(&ids).await;
+        assert_eq!(fetched.found.len(), 1);
+        assert!(matches!(fetched.error, Some(Error::Other(_))));
+    }
+
+    #[tokio::test]
+    async fn a_message_with_a_bad_date_is_skipped_not_fatal() {
+        let server = mock::serve(|t| {
+            let date = if t.contains("bad") { "x" } else { "1" };
+            (
+                200,
+                format!(r#"{{"id":"m","threadId":"t","internalDate":"{date}"}}"#),
+            )
+        })
+        .await;
+        let ids: Vec<String> = ["bad", "good"].map(String::from).into();
+        let fetched = mock::api(&server).fetch_metadata(&ids).await;
+        assert_eq!(fetched.found.len(), 1);
+        assert!(fetched.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_400_on_a_page_token_is_reported_as_an_invalid_token() {
+        let server =
+            mock::serve(|_| (400, r#"{"error":{"message":"Invalid pageToken"}}"#.into())).await;
+        let api = mock::api(&server);
+        assert!(matches!(
+            api.list_message_ids(&Folder::inbox(), Some("old")).await,
+            Err(Error::InvalidPageToken)
+        ));
+        // Without a token a 400 is just a bad request.
+        assert!(matches!(
+            api.list_message_ids(&Folder::inbox(), None).await,
+            Err(Error::BadRequest)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_means_offline() {
+        let port = {
+            let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            l.local_addr().unwrap().port() // dropped here: nothing listens any more
+        };
+        let server = mock::serve(|_| (200, "{}".into())).await;
+        let api = mock::api(&server).for_test(format!("http://127.0.0.1:{port}"));
+        assert!(matches!(api.profile().await, Err(Error::Offline)));
     }
 
     #[tokio::test]

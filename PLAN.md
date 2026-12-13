@@ -2,7 +2,7 @@
 
 Email client. Tauri (Rust) + SvelteKit (SPA mode, `adapter-static`, SSR off).
 Targets: Linux desktop, Android. Providers: Gmail REST API first, Fastmail JMAP later.
-Status: Phase 0 and Phase 1 (Linux only) done. Phase 2 is implemented and tested against a fake Gmail server. It has run against a real mailbox (1,003 messages).
+Status: Phase 0 and Phase 1 (Linux only) done. Phase 2 is implemented and tested against a fake Gmail server. It has run against a real mailbox (1,003 messages). After Phase 2: multi-account with a unified view, offline-safe start, and a minimal read-only message list were added (see docs/decisions.md ADR-028 to ADR-032). Those passed automated tests with the fake server and a manual run in the app against real Gmail.
 
 ## Decisions
 
@@ -198,7 +198,7 @@ Header fetching:
    4. Gmail client: authenticated requests, token refresh, backoff. (half a day)
    5. Labels sync and initial header sync with resume. (half a day to 1 day)
    6. Incremental sync via `history.list`, reconcile on 404. (half a day)
-3. Reading: message list and view, sanitized HTML, images blocked. (3 to 4 days)
+3. Reading: message view, bodies, sanitized HTML, images blocked. (3 to 4 days) The read-only message list (flat, unified or per account, paged) was pulled forward and exists already; rows are not clickable.
 4. Search: bodies in window, FTS5 index, search box. (2 days)
 
 Estimates assume one developer working full days.
@@ -214,5 +214,5 @@ Estimates assume one developer working full days.
 
 ## Open questions
 - Android OAuth approach (after Phase 3).
-- Threaded list view or flat list for the first UI.
-- Multi-account in the first release, or one account first.
+- Threaded list view or flat list for the first UI. (Decided for now: flat list. Revisit with Phase 3.)
+- ~~Multi-account in the first release, or one account first.~~ Decided: multi-account, unified view by default (ADR-028).

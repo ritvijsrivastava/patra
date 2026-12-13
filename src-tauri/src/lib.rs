@@ -1,5 +1,6 @@
 mod db;
 mod gmail;
+mod mail;
 
 use tauri::Manager;
 
@@ -23,13 +24,19 @@ pub fn run() {
             log::info!("database ready in {}", dir.display());
 
             app.manage(db);
+            // Shared by all commands: one Gmail session and one lock per account.
+            app.manage(gmail::session::Sessions::default());
+            app.manage(gmail::session::AccountLocks::default());
+            app.manage(gmail::session::LoginLock::default());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            gmail::gmail_status,
+            gmail::accounts_list,
+            gmail::gmail_refresh,
             gmail::gmail_login,
             gmail::gmail_sync,
-            gmail::gmail_logout
+            gmail::gmail_logout,
+            mail::messages_list
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

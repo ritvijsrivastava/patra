@@ -1,0 +1,158 @@
+# IPC contract (UI and Rust)
+
+The complete surface between the Svelte UI and Rust. If you change a command, an event, or a payload, update this file, `src/lib/api.ts` (the TypeScript types and wrappers), and the Rust types together.
+
+Mechanism: `invoke(name, args)` for requests, `emit` / `listen` for pushes. How a name is routed to a function: [codebase-walkthrough.md](codebase-walkthrough.md) section 3.
+
+## 1. Commands
+
+Registered in `lib.rs` (`generate_handler!`). All are `async` and return a Promise. JS sends camelCase keys; Rust receives snake_case parameters.
+
+| Command | Defined in | JS args | Resolves with | Network? | Side effects |
+|---|---|---|---|---|---|
+| `accounts_list` | `gmail/mod.rs` | none | `Account[]` | **No** (SQLite + keystore) | none |
+| `messages_list` | `mail.rs` | `{ accountId: number \| null, folder: string, cursor: Cursor \| null, limit?: number }` | `MessagePage` | **No** (SQLite) | none |
+| `gmail_refresh` | `gmail/mod.rs` | `{ accountId }` | `Account` | Yes | Stores the latest Inbox size; sets or clears the needs-login flag |
+| `gmail_login` | `gmail/mod.rs` | none | `Account` | Yes | Opens the browser, listens on `127.0.0.1:<port>`, writes account row + keystore entry, caches the session. Emits `gmail-auth-url`. One at a time (`Busy` otherwise). |
+| `gmail_sync` | `gmail/mod.rs` | `{ accountIds: number[], folder: string }` | `SyncReport[]` | Yes | Syncs labels and the folder for each account **in parallel**. Emits `gmail-sync-progress`. |
+| `gmail_logout` | `gmail/mod.rs` | `{ accountId }` | `void` | Yes (revoke, best effort) | Revokes the token, clears the keystore entry, deletes the account and all its local data, drops the session. |
+
+Injected parameters (never sent by JS): `app: AppHandle`, `db: State<Db>`, `sessions: State<Sessions>`, `locks: State<AccountLocks>`, `login: State<LoginLock>`.
+
+Removed: `gmail_status` (replaced by `accounts_list` for local state and `gmail_refresh` for network state).
+
+### Argument rules
+- `folder` must be one of `INBOX`, `ARCHIVE`, `SENT`, `DRAFT`, `SPAM`, `TRASH`. Otherwise the command rejects with `unknown folder <id>`.
+- `messages_list.accountId`: `null` = unified view (all accounts); a number = one account.
+- `messages_list.limit`: default 50, clamped to 1..200.
+- `gmail_sync.accountIds`: duplicates are removed. An unknown id yields a failed `SyncReport` for it (`unknown account <id>`).
+
+## 2. Types
+
+TypeScript (`src/lib/api.ts`), mirroring Rust:
+
+```ts
+type AppError = { kind: "offline" | "needs_login" | "busy" | "not_found" | "other"; message: string };
+
+type Folder = { id: string; name: string; synced: boolean; stored: number };
+type AuthState = "ok" | "needs_login" | "keystore_unavailable";
+type Account = {
+  id: number; email: string; auth: AuthState;
+  inbox_total: number | null;      // last known, from sync_state
+  inbox_total_at: number | null;   // seconds since epoch
+  folders: Folder[];
+};
+type SyncReport = { account_id: number; ok: boolean; error?: AppError; folders: Folder[] };
+
+type Cursor = { date: number; id: number };
+type MessageRow = {
+  id: number; account_id: number; account_email: string;
+  subject: string | null; from_name: string | null; from_addr: string | null;
+  date: number;                    // ms since epoch
+  snippet: string; is_read: boolean; is_starred: boolean;
+};
+type MessagePage = { rows: MessageRow[]; next: Cursor | null };
+```
+
+Rust: `AuthState`, `AccountView` (sent as `Account`), `FolderInfo`, `SyncReport`, `Progress` in `gmail/mod.rs`; `Cursor`, `MessageRow` in `db.rs`; `MessagePage` in `mail.rs`.
+
+### Field meanings
+
+| Field | Meaning |
+|---|---|
+| `Account.auth` | Known without the network. `needs_login`: no keystore entry, or `sync_state.needs_login = 1` (Google rejected the sign-in). `keystore_unavailable`: the keystore could not be read. `ok` otherwise. It does **not** prove the token still works; only a network call does. |
+| `Account.inbox_total` / `_at` | Gmail's Inbox count as of the last successful `gmail_refresh` or sign-in. `null` until read once. Shown with "as of" when offline. |
+| `Folder.synced` | `folder:<id>:state == done` for that account. |
+| `Folder.stored` | Messages of that folder stored locally for that account. |
+| `SyncReport.ok` | That account's sync finished. When false, `error` explains. `folders` is current either way. |
+| `MessagePage.next` | Pass back as `cursor` for the next page. `null` on the last page. |
+| `Cursor` | The last row of the previous page. Lists are ordered `(date, id)` descending. |
+
+## 3. Events (Rust to JS)
+
+| Event | Payload | Emitted from | Meaning |
+|---|---|---|---|
+| `gmail-auth-url` | `string` (URL) | `gmail_login` | Sign-in link, shown as fallback if the browser did not open. |
+| `gmail-sync-progress` | `{ account_id: number, stored: number }` | closure in `sync_account`, called by `sync::store_batches` | Messages of that account stored on this device (all folders), after each batch. With parallel syncs, events of different accounts interleave. |
+
+JS: `onAuthUrl` and `onSyncProgress` in `src/lib/api.ts`. Events need no registration on the Rust side.
+
+## 4. Errors
+
+A rejection is an object `{ kind, message }` (supersedes plain strings, ADR-029). Build with `toAppError(e)` in `api.ts`.
+
+| `kind` | Meaning | Typical UI reaction |
+|---|---|---|
+| `offline` | Google could not be reached (connect failure, DNS, timeout). Message: "You're not connected to the internet. Mail stored on this device is still available." | Show the offline banner; keep local data. |
+| `needs_login` | Sign-in missing or rejected. | Show "Sign in again" for that account. |
+| `busy` | A sync or sign-out is already running for the account, or a sign-in is already open. | Show the message. |
+| `not_found` | Gmail no longer has the item. Rarely reaches the UI. | Show the message. |
+| `other` | Everything else. | Show the message. |
+
+Known messages:
+
+| Text (starts with) | Source |
+|---|---|
+| `You're not connected to the internet...` | `Error::Offline` |
+| `A sync or sign-out is already running for this account.` | `Error::Busy` |
+| `Google rejected the saved sign-in. Sign in again.` | `Error::NeedsLogin` |
+| `Gmail rejected the request (HTTP 400)` | `Error::BadRequest` (rare; page-token case is handled inside sync) |
+| `cannot read <path>: ...` / `google_client.json is not valid JSON` / `... has no "installed" section...` | `config.rs` |
+| `Timed out waiting for sign-in in the browser` | `gmail_login`, 5 minutes |
+| `Sign-in was not completed (<reason>)` / `state mismatch in OAuth redirect` | `oauth::wait_for_code` |
+| `Google did not return a refresh token` | `gmail_login` |
+| `Gmail API returned <status> for <path>. Is the Gmail API enabled...` | `Api::get` |
+| `network error: ...`, `io error: ...`, `database error: ...`, `keystore: ...` | `From` impls, `secrets.rs` |
+| `unknown folder <id>` / `unknown account <id>` | `Folder::parse`, `require_account` |
+
+`gmail_sync` itself fails only for invalid arguments. Per-account failures are inside `SyncReport.error`.
+
+## 4a. `sync_state` keys the UI depends on (written by Rust)
+
+| Key | Effect in the UI |
+|---|---|
+| `needs_login` | `Account.auth = "needs_login"`; unified sync skips the account |
+| `inbox_total`, `inbox_total_at` | `Account.inbox_total`, `inbox_total_at` |
+
+See [database.md](database.md#sync_state).
+
+## 5. UI structure and state (`src/lib/`)
+
+| File | Role |
+|---|---|
+| `api.ts` | Types, `toAppError`, one typed wrapper per command and event. |
+| `app.svelte.ts` | The shared state (`app`): `accounts`, `scope`, `folderId`, `rows`, `next`, `busy`, `error`, `offline`, `progress`, `reports`, plus actions (`start`, `sync`, `addAccount`, `removeAccount`, `refreshAll`, `setScope`, `setFolder`, `reloadList`, `loadMore`). |
+| `AccountBar.svelte` | Scope tabs ("All accounts" + each account), "+ Add account", sign-in-needed notes, two-step sign out. |
+| `SyncBar.svelte` | Folder dropdown, Sync button (label depends on scope), counts, per-account progress, per-account failures. |
+| `MessageList.svelte` | Read-only message rows, "Load more". Rows are not clickable yet. |
+| `OfflineBanner.svelte` | Shown when `offline` (a Rust error said so) or `browserOffline` (the browser's hint). |
+| `routes/+page.svelte` | Composes the above; starts the app in `onMount`. |
+
+`scope` is `"all"` or an account id. It is saved in `localStorage` key `patra.scope`. Default is `"all"`. If the saved account no longer exists, it falls back to `"all"`.
+
+Startup order (nothing waits for the network): `accounts_list` → `messages_list` → render → `gmail_refresh` for each account in the background.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Loading: onMount, app.start()
+    Loading --> NoAccounts: accounts_list is empty
+    Loading --> Ready: accounts present
+    NoAccounts --> Ready: addAccount()
+    Ready --> Ready: setScope / setFolder / sync / refreshAll
+    Ready --> NoAccounts: last account signed out
+```
+
+`busy` is one of `""`, `"login"`, `"sync"`, `"logout"`. `#run(task, action)` ignores a new action while busy, clears `error`, routes failures through `fail(e)` (an `offline` error sets the banner instead of the red error line), and clears `busy`, `authUrl`, `progress` in `finally`.
+
+## 6. Capabilities
+
+`src-tauri/capabilities/default.json` grants the `main` window `core:default`. App commands above are allowed by default (no per-command permission file). If an app manifest is added to `build.rs`, each command will need an explicit permission.
+
+## 7. Checklist when changing the contract
+
+1. Rust: command signature and types.
+2. `lib.rs`: handler table (and `app.manage(...)` for new state).
+3. `src/lib/api.ts`: types and wrapper; `src/lib/app.svelte.ts` and components that use them.
+4. This file: tables and examples.
+5. `data-flow.md` if the sequence changed.
+6. `npm run check` and `cargo test`.

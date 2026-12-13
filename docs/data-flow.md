@@ -1,0 +1,273 @@
+# Data flow
+
+What happens, in order, for each user action. Code-level detail with snippets: [codebase-walkthrough.md](codebase-walkthrough.md). Message shapes: [ipc-contract.md](ipc-contract.md).
+
+## 1. App start (local first)
+
+Nothing before the first render waits for the network.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Svelte (app.start)
+    participant L as lib.rs run()
+    participant C as Rust commands
+    participant DB as SQLite
+    participant KS as Keystore
+    participant GM as Google / Gmail
+
+    L->>KS: secrets::init() (warn only on failure)
+    L->>DB: Db::open (pragmas, migrations)
+    L->>L: manage Db, Sessions, AccountLocks, LoginLock
+    UI->>UI: scope = localStorage "patra.scope" (default "all")
+    UI->>C: accounts_list
+    C->>DB: list_accounts, sync_state, folder counts
+    C->>KS: has an entry? (per account)
+    C-->>UI: Account[] (auth, last inbox_total, folders)
+    UI->>C: messages_list(accountId or null, folder, no cursor)
+    C->>DB: list_messages
+    C-->>UI: first page, rendered
+    Note over UI: ready = true. The screen is usable offline.
+    par for each account, in the background
+        UI->>C: gmail_refresh(accountId)
+        C->>GM: token refresh, GET labels/INBOX
+        alt reachable
+            C->>DB: save inbox_total, inbox_total_at, clear needs_login
+            C-->>UI: Account (fresh)
+        else invalid_grant
+            C->>DB: needs_login = 1
+            C-->>UI: Account with auth needs_login
+        else offline
+            C-->>UI: error kind offline, banner shown
+        end
+    end
+```
+
+## 2. Add an account (sign in)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as Svelte
+    participant C as gmail_login
+    participant LS as Loopback listener 127.0.0.1:port
+    participant B as Browser
+    participant G as Google
+    participant GM as Gmail API
+    participant DB as SQLite
+    participant KS as Keystore
+
+    UI->>C: invoke("gmail_login")
+    C->>C: take LoginLock (Busy if another sign-in is open)
+    C->>C: load google_client.json, PKCE verifier+challenge, state
+    C->>LS: bind port 0 (OS picks the port)
+    C-->>UI: event gmail-auth-url (fallback link)
+    C->>B: xdg-open auth URL
+    B->>G: user signs in and consents
+    G-->>B: redirect to http://127.0.0.1:port/?code&state
+    B->>LS: GET /?code=...&state=...
+    LS->>LS: check state equals expected
+    LS-->>B: "Signed in. You can close this tab."
+    C->>G: POST token (code + verifier)
+    G-->>C: access_token + refresh_token
+    C->>GM: GET profile (email)
+    C->>DB: upsert_account(lowercase email) gives id (same email reuses the row)
+    C->>KS: save "gmail:id" = {email, refresh_token}
+    C->>C: Sessions.replace(id, Api)
+    C->>DB: clear needs_login
+    C->>GM: GET labels/INBOX (best effort) then save inbox_total
+    C-->>UI: Account
+    UI->>C: accounts_list, messages_list (reload)
+```
+
+Failure exits: 5-minute timeout, state mismatch (400 page + error), user cancels (`?error=`), no refresh token returned, another sign-in already open (`busy`), no network (`offline`).
+
+## 3. Sync (one or many accounts)
+
+The UI sends the account ids in scope. Unified view: every account except those flagged `needs_login`. Single view: just that account.
+
+```mermaid
+flowchart TD
+    A[UI: Sync clicked] --> B[invoke gmail_sync accountIds, folder]
+    B --> C[Folder::parse, sort and dedup ids]
+    C --> P[join_all: one sync_one per account, in parallel]
+    P --> L1{try_lock account}
+    L1 -- busy --> RB[report: error busy]
+    L1 -- got it --> L2{needs_login flag set?}
+    L2 -- yes --> RN[report: error needs_login, no network call]
+    L2 -- no --> S[open_session: cached Api or connect]
+    S -- offline / error --> RE[report: that error]
+    S --> Y[sync::sync]
+    Y --> D[GET labels, db::sync_labels]
+    D --> E{folder is Inbox?}
+    E -- yes --> F[sync_inbox]
+    E -- no --> G[sync_folder]
+    F --> H{Inbox state done?}
+    H -- no --> I[sync_folder Inbox]
+    H -- yes --> J
+    I --> J{history_id stored?}
+    J -- yes --> K[incremental]
+    J -- no --> R[repair]
+    K -- NotFound 404 --> R
+    K -- ok --> M[report: ok]
+    R --> M
+    G --> M
+    Y -- NeedsLogin --> MK[mark needs_login, drop session]
+    RB --> OUT[reports returned to UI]
+    RN --> OUT
+    RE --> OUT
+    M --> OUT
+    MK --> OUT
+```
+
+Each account has its own `Api` (own pacing, own token) and its own lock. They share one SQLite connection, so only the short DB writes serialize. Every `store_batches` call emits `gmail-sync-progress` `{account_id, stored}`. After the reports return, the UI re-reads `accounts_list` and `messages_list`.
+
+## 4. `sync_folder` (first run, resume, refresh)
+
+```mermaid
+flowchart TD
+    S[read folder state] --> M{state}
+    M -- absent --> A[log starting]
+    M -- in_progress --> R[log resuming]
+    M -- done --> F[log refreshing]
+    A --> H
+    R --> H
+    F --> H
+    H{history_id stored?} -- no --> P[GET profile, store history_id]
+    H -- yes --> I
+    P --> I{state absent?}
+    I -- yes --> W[state = in_progress]
+    I -- no --> T
+    W --> T{first run?}
+    T -- yes --> TK[load saved page_token]
+    T -- no --> P1[page_token = none]
+    TK --> L
+    P1 --> L[list_message_ids page 500]
+    L -- InvalidPageToken on the saved token --> DT[delete page_token, restart from page one, once]
+    DT --> L
+    L --> X[ids not stored = wanted]
+    X --> SB[store_batches: fetch 100, store what arrived, progress]
+    SB -- fetch error --> ERR[return the error after storing the partial result]
+    SB --> N{next_page_token?}
+    N -- yes --> Y{first run?}
+    Y -- yes --> SV[save page_token]
+    Y -- no --> L
+    SV --> L
+    N -- no --> Z{first run?}
+    Z -- no --> RF[refetch stored members Gmail did not list]
+    Z -- yes --> END
+    RF --> END[sweep orphans, state = done, delete page_token]
+```
+
+## 5. `incremental` (Inbox, after the first sync)
+
+```mermaid
+flowchart TD
+    A[page through history.list from stored history_id] --> B[changes: id to latest labels<br/>deleted: ids]
+    B --> C[drop changes that were also deleted]
+    C --> D{for each changed id}
+    D -- already stored --> W[wanted]
+    D -- labels unknown --> W
+    D -- labels known and include INBOX --> W
+    D -- otherwise --> X[skip: not our folder]
+    W --> E[fetch_metadata wanted]
+    E -- error --> NO[return the error: nothing written, history_id unchanged, replay next time]
+    E --> F[404s join deleted]
+    F --> G{hidden?<br/>SPAM and spam never synced<br/>or TRASH and trash never synced}
+    G -- yes --> DR[dropped: removed locally]
+    G -- no --> H{stored or in Inbox?}
+    H -- yes --> K[keep: upsert]
+    H -- no --> DR
+    K --> Z[one db.run: upsert, delete, save new history_id LAST]
+    DR --> Z
+    F --> Z
+```
+
+If `history.list` answers 404, or no `history_id` exists, the Inbox sync runs `repair`.
+
+## 6. `repair`
+
+```mermaid
+flowchart LR
+    A[GET profile: new history_id] --> B[ids = all stored ids + all Inbox ids via paged list]
+    B --> C[store_batches: refetch all, 404s deleted]
+    C --> D[sweep orphans]
+    D --> E[save new history_id]
+```
+
+Not resumable: a crash starts over. Expensive on a large mailbox, but needed only after a long absence.
+
+## 7. Sign out one account
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant C as gmail_logout
+    participant KS as Keystore
+    participant G as Google
+    participant DB as SQLite
+
+    UI->>C: invoke("gmail_logout", accountId) after a second confirming click
+    C->>C: take the account lock (Busy if a sync runs)
+    C->>DB: get_account (none: return Ok)
+    C->>KS: load refresh token
+    C->>G: POST revoke (errors ignored)
+    C->>KS: clear entry
+    C->>DB: delete_account (one transaction)
+    C->>C: Sessions.remove
+    C-->>UI: Ok
+    UI->>UI: if this was the scope, scope = "all"; accounts_list, messages_list
+```
+
+## 8. Token and session lifecycle
+
+```mermaid
+flowchart LR
+    R[refresh token<br/>keystore, long-lived] -->|first use in this run| A[access token<br/>memory, about 1 hour]
+    A --> API[Api in Sessions<br/>one per account, kept for the app run]
+    API -->|bearer on each GET| GM[Gmail API]
+    GM -- 401 first time --> RF[refresh once, retry]
+    RF --> API
+    GM -- 401 again --> NL[NeedsLogin]
+    R -- Google invalid_grant --> NL
+    NL --> FL[needs_login flag in sync_state, session dropped]
+```
+
+The access token is never stored. Later commands reuse the cached `Api`, so pacing (including a slowed pace) persists until restart or sign-out.
+
+## 9. Error propagation
+
+```mermaid
+flowchart LR
+    E1[reqwest / io / rusqlite / tauri error] -->|From impl| ERR[gmail::Error]
+    E0[connect failure or timeout] -->|From reqwest::Error| OFF[Error::Offline]
+    E2[Gmail HTTP status] -->|Api::get| ERR
+    OFF --> ERR
+    ERR -->|"? in command"| CMD[command returns Err, or SyncReport.error]
+    CMD -->|"Serialize: kind + message"| P[JS rejects / report with AppError]
+    P --> UI[fail: offline sets the banner,<br/>others set the red error line]
+```
+
+Internal control flow also uses errors: `NotFound` from `history` triggers `repair`; `InvalidPageToken` triggers a restart from page one; `NeedsLogin` flags the account.
+
+## 10. Offline behaviour
+
+| Action | Offline result |
+|---|---|
+| App start, account tabs, folder counts, message list | Work (SQLite and keystore only). |
+| Inbox total | Shown from `sync_state` with "as of <date>" while the banner is up. |
+| `gmail_refresh` (automatic at start, "Try again") | Rejects with `offline`; banner stays. |
+| Sync | Each account's report has `error.kind = "offline"`; banner shown; no red error. |
+| Add account | Rejects with `offline` (the token exchange needs Google). |
+| Sign out | Works locally; the Google revoke fails silently. |
+
+The banner clears on the next successful network action or when the browser fires `online`.
+
+## 11. Events (Rust to UI)
+
+| Event | Emitted by | When | UI effect |
+|---|---|---|---|
+| `gmail-auth-url` | `gmail_login` | Before opening the browser | Shows a copy-paste link |
+| `gmail-sync-progress` `{account_id, stored}` | `sync_account` closure, called by `store_batches` | After every stored batch | Updates that account's "N messages stored" line |
+
+The UI clears both in `#run`'s `finally` block.

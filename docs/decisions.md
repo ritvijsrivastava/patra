@@ -1,0 +1,234 @@
+# Decision log
+
+One entry per design decision: what was decided, why, what else was considered, and what it costs. Append new entries; never delete. To reverse a decision, add a new entry and mark the old one `Superseded by ADR-0xx`.
+
+Status values: **Accepted** (built), **Planned** (decided, not built yet), **Superseded**, **Open** (undecided).
+
+Source of most of these: `../PLAN.md`. Where the code differs from the plan, the entry says so.
+
+| ID | Title | Status |
+|---|---|---|
+| ADR-001 | Tauri + SvelteKit SPA | Accepted |
+| ADR-002 | Local-first; UI reads only SQLite | Accepted (UI read side not built) |
+| ADR-003 | `rusqlite` with `spawn_blocking`, not `sqlx` | Accepted |
+| ADR-004 | `rusqlite_migration`, `rusqlite` pinned to 0.40 | Accepted |
+| ADR-005 | No foreign keys | Accepted |
+| ADR-006 | Integrity by single delete paths and orphan sweep | Accepted |
+| ADR-007 | `sync_state` as per-account key/value | Accepted |
+| ADR-008 | Folders are a label or a search; only Inbox auto-syncs | Accepted |
+| ADR-009 | A message is stored once; folder membership is a query | Accepted |
+| ADR-010 | Header storage choices | Accepted |
+| ADR-011 | Header fetch: single `messages.get`, 4 in flight, paced | Accepted |
+| ADR-012 | Shared, adaptive rate limiting | Accepted (pace now persists, see ADR-030) |
+| ADR-013 | Read `historyId` before listing | Accepted |
+| ADR-014 | Save `historyId` last | Accepted |
+| ADR-015 | Hand-rolled OAuth (PKCE, loopback) | Accepted |
+| ADR-016 | Bring-your-own Google credentials | Accepted |
+| ADR-017 | Refresh token in OS keystore, keyed `gmail:<account_id>` | Accepted |
+| ADR-018 | Scope `gmail.readonly` | Accepted |
+| ADR-019 | No `Provider` trait yet | Accepted |
+| ADR-020 | Errors reach the UI as plain strings | Superseded by ADR-029 |
+| ADR-021 | Progress via closure; sync code is Tauri-free | Accepted |
+| ADR-022 | Single account in the UI (`first_account`) | Superseded by ADR-028 |
+| ADR-023 | Library crate plus stub `main.rs` | Accepted |
+| ADR-024 | Tests use a fake Gmail server and unresolvable base URLs | Accepted |
+| ADR-025 | Render mail: sanitize, sandboxed iframe, images blocked | Planned |
+| ADR-026 | Bodies: window and attachments on demand | Planned |
+| ADR-027 | Android: foreground sync first, OAuth approach open | Open |
+| ADR-028 | Multi-account with a unified scope | Accepted |
+| ADR-029 | Structured errors `{kind, message}` | Accepted |
+| ADR-030 | Shared session per account, per-account locks | Accepted |
+| ADR-031 | Local-first account list, last-known totals in `sync_state` | Accepted |
+| ADR-032 | Minimal read-only message list pulled forward from Phase 3 | Accepted |
+
+---
+
+## ADR-001: Tauri + SvelteKit SPA
+- **Context:** Needs Linux and Android from one codebase, Rust for the heavy work, a web UI for speed of iteration.
+- **Decision:** Tauri 2 with SvelteKit in SPA mode (`adapter-static`, `fallback: "index.html"`, `ssr = false`).
+- **Why:** Tauri has no Node server, so server rendering is impossible. Static output loads from disk.
+- **Consequences:** The UI is a thin client. All logic and I/O are in Rust. The CSP is currently `null` (see [security.md](security.md)).
+- **Where:** `vite.config.js`, `src/routes/+layout.ts`, `src-tauri/tauri.conf.json`.
+
+## ADR-002: Local-first; UI reads only SQLite
+- **Decision:** Provider code writes to SQLite. The UI reads from SQLite. The schema is the abstraction between them.
+- **Why:** Offline reading, fast UI, and a provider-neutral boundary.
+- **Status note (as of Phase 2, before ADR-032):** there was no message list, so the UI reads only counts and folder state (through `gmail_status` / `gmail_sync` results), plus Gmail's Inbox total, which does come from the network (`label_total`).
+
+## ADR-003: `rusqlite` with `spawn_blocking`, not `sqlx`
+- **Decision:** Synchronous `rusqlite`, bundled SQLite. DB work runs in `tokio::task::spawn_blocking` via `Db::run`.
+- **Rejected:** `sqlx`. Its main benefits (async, compile-time checked queries) need a build-time database or an offline query cache. FTS5 support in its bundled SQLite was unverified. Phase 0 proved FTS5 on bundled `rusqlite`.
+- **Consequences:** Hand-written SQL, all in `db.rs`. Revisit only if the data layer outgrows that.
+- **Where:** `db.rs::Db::run`.
+
+## ADR-004: `rusqlite_migration`, `rusqlite` pinned to 0.40
+- **Decision:** Ordered list of SQL strings applied by `rusqlite_migration`. The schema version is stored in `PRAGMA user_version`.
+- **Why:** No migration files, no async requirement.
+- **Constraint:** `rusqlite_migration` 2.6 does not support `rusqlite` 0.41, so 0.40 is pinned.
+- **Rule:** Never edit an existing `M::up`. Add a new one.
+- **Where:** `db.rs::migrations`, `SCHEMA_V1`.
+
+## ADR-005: No foreign keys
+- **Context:** The schema should move to another store easily.
+- **Decision:** No `REFERENCES`, no `ON DELETE CASCADE`. `PRAGMA foreign_keys` is never turned on. The bundled SQLite defaults to ON, so connection setup sets it OFF explicitly (tested: `foreign_keys_stay_off`).
+- **Consequences:** Relations are enforced in code, and indexes are declared by hand (nothing creates them implicitly). See ADR-006.
+
+## ADR-006: Integrity by single delete paths and orphan sweep
+- **Decision:**
+  1. Every delete goes through `delete_account`, `delete_messages`, `delete_labels` in `db.rs`.
+  2. Each removes child rows first, in the same transaction as the parent.
+  3. Inserts check that the account exists in the same transaction (`ensure_account`).
+  4. Folder syncs and repair end with `sweep_orphans`, which logs a warning if it removes anything (that means a bug).
+- **Deviation from PLAN.md:** The plan says inserts also check the message and label exist for `message_labels`. The code checks only the account. Message and label ids for links come from the same transaction, so the extra check was not needed.
+- **Also:** `sweep_orphans` is the only `DELETE` outside the three functions (it removes dangling links only).
+- **Where:** `db.rs`; tests `delete_messages_leaves_no_orphans`, `delete_account_removes_everything_of_that_account_only`, `sweep_orphans_removes_dangling_links`.
+
+## ADR-007: `sync_state` as per-account key/value
+- **Decision:** `sync_state(account_id, key, value)` with primary key `(account_id, key)`.
+- **Why:** JMAP will need different keys (state strings per object type). New keys need no migration. Wiping an account's rows forces a full reconcile, which is the repair path.
+- **Rules:** Every read and write takes an `account_id`. No global keys. Global app settings go in a separate `app_settings` table later.
+- **Keys today:** `history_id`, `folder:<id>:state`, `folder:<id>:page_token`. See [database.md](database.md#sync_state).
+
+## ADR-008: Folders are a label or a search; only Inbox auto-syncs
+- **Decision:** A folder is a Gmail label (`Folder::Label`) or Archive (`Folder::Archive`, a search: `-in:inbox -in:sent -in:drafts`). Six folders are offered. Only the Inbox is kept current by incremental sync. Other folders sync when the user picks one and presses Sync.
+- **Why:** Gmail has no Archive label. Syncing every folder automatically on a 50,000 message mailbox is too slow at the quota ceiling (see ADR-012).
+- **Consequences:** A new message that arrives outside the Inbox is not fetched until its folder is synced. Messages already stored are always refreshed by the Inbox sync, whatever folder they are in.
+- **Where:** `gmail/folder.rs`, `sync.rs::incremental`.
+
+## ADR-009: A message is stored once; folder membership is a query
+- **Decision:** One `messages` row per `(account_id, remote_id)`. Membership is computed from `message_labels` (`Membership::HasLabel` / `HasNoneOf`), not a stored column.
+- **Why:** A message can be in several folders. Archive is "none of these labels", which a stored folder column cannot express.
+- **Where:** `db.rs::Membership::filter`, `folder.rs::membership`.
+
+## ADR-010: Header storage choices
+- `messages.date` comes from Gmail `internalDate` (ms epoch). The `Date` header is not requested.
+- `to_addrs`, `cc_addrs`, `bcc_addrs` keep the raw header string. Structured parsing later. `from` is split into name and address by `parse_address`.
+- `is_read` and `is_starred` are columns derived from the `UNREAD` and `STARRED` labels. Those labels are also kept in `message_labels`.
+- No `threads` table: `thread_id` is a column.
+- Remote deletions are hard-deleted locally.
+
+## ADR-011: Header fetch: single `messages.get`, 4 in flight, paced
+- **Decision:** `Api::fetch_metadata` calls `messages.get?format=metadata` once per id, `CONCURRENCY = 4` at a time, started at the shared pace.
+- **Why:** Simple, no multipart parsing. The batch endpoint does not reduce quota cost (each call inside a batch costs its units).
+- **Measured:** Gmail returned 403 after about 340 gets in a minute (5.7 per second) on a real account, below the documented 20 per second. 1,003 messages synced at 4.4 per second without errors. A 50,000 message mailbox needs at least 2.5 hours at that ceiling.
+- **Upgrade path:** Gmail batch endpoint (`POST https://www.googleapis.com/batch/gmail/v1`, up to 100 calls, Google advises about 50) to cut round trips. `fetch_metadata` is the only function to change.
+- **Where:** `api.rs::fetch_metadata`.
+
+## ADR-012: Shared, adaptive rate limiting
+- **Decision:**
+  - One `Pacing` per `Api`: start interval 200 ms (5 per second), slowed by 50% at most once per minute down to 1 second.
+  - A rate-limit response (429, or 403 with `rateLimitExceeded` / `userRateLimitExceeded`) pauses all requests, not just the failing one, because the quota is per user.
+  - Backoff doubles from 4 s up to 60 s, randomized to 50 to 100%. A server `Retry-After` wins. At most 8 retries.
+  - Only the first failure of a pause is logged as a warning.
+- **Why:** On a real account 14 and then 7 requests per second were both rejected even though the documented quota allows 20, so the client adapts instead of trusting the number. Once a minute's budget is spent every request fails until the minute ends, hence the 4 s starting wait and once-per-minute slow-down.
+- **Pace lifetime:** the slower pace lasts until the app restarts, as PLAN.md says. (Until ADR-030 it did not: `Pacing` belongs to the `Api`, and a new `Api` was created per command call. Fixed, KI-01.) With several accounts, each account has its own `Pacing`, because the quota is per user.
+- **Where:** `rate_limit.rs`, `api.rs::get`.
+
+## ADR-013: Read `historyId` before listing
+- **Decision:** If no `history_id` is stored, `sync_folder` reads `users.getProfile` first, stores it, and only then lists messages. `repair` does the same.
+- **Why:** Changes made while a long listing runs are then replayed by the next incremental sync, not missed.
+
+## ADR-014: Save `historyId` last
+- **Decision:** `incremental` writes messages, deletions, and then the new `history_id` in one `db.run`; `repair` saves it after storing.
+- **Why:** If anything fails earlier, the same changes are replayed next time. Replays are safe because upserts are idempotent.
+
+## ADR-015: Hand-rolled OAuth (PKCE, loopback)
+- **Decision:** Authorization code flow with PKCE (RFC 7636) and a loopback redirect (RFC 8252), implemented in `oauth.rs` (about 100 lines of logic).
+- **Rejected:** the `oauth2` crate: it still pulls an older `reqwest` and `rand`.
+- **Details:** random `state` checked on return; `access_type=offline` and `prompt=consent` so Google returns a refresh token every time; loopback listener on `127.0.0.1:0` (OS-chosen port), 5-minute overall timeout.
+
+## ADR-016: Bring-your-own Google credentials
+- **Decision:** Patra ships no client id or secret. The user creates a "Desktop app" OAuth client and saves its JSON as `~/.config/dev.patra.app/google_client.json` (`config.rs`).
+- **Why:** No shared secret in the repo; no verification burden for the project.
+- **Consequence:** Users should publish their consent screen "In production" (unverified) to avoid 7-day token expiry. The README has the walkthrough.
+
+## ADR-017: Refresh token in OS keystore, keyed `gmail:<account_id>`
+- **Decision:** One keystore entry per account, service `dev.patra.app`, user `gmail:<account_id>`, value is JSON `{email, refresh_token}`.
+- **Order:** The account row is created first, because its id names the entry.
+- **Why:** Tokens never go in SQLite or on disk. Account ids make multi-account possible later.
+- **Gap:** Only Linux (Secret Service) is implemented.
+
+## ADR-018: Scope `gmail.readonly`
+- **Decision:** Request only read access. Adding `gmail.modify` and `gmail.send` later needs re-consent.
+
+## ADR-019: No `Provider` trait yet
+- **Decision:** Gmail lives in its own module `gmail/`. Extract a trait when JMAP is added.
+- **Why:** A trait designed from one implementation is guesswork.
+
+## ADR-020: Errors reach the UI as plain strings
+- **Status:** Superseded by ADR-029 (errors are now `{kind, message}`).
+- **Decision:** `gmail::Error` implements `Serialize` by writing its `Display` text. The JS Promise rejects with that string.
+- **Variants:** `NeedsLogin`, `NotFound`, `Other(String)`. `NeedsLogin` and `NotFound` are also used internally for control flow (sign-in prompt; history expired).
+- **Consequence:** The UI cannot branch on error kind from a rejection. It gets `NeedsLogin` only through `Status::NeedsLogin` from `gmail_status` / on sync via the message text.
+- **Privacy:** `From<reqwest::Error>` strips the URL (`without_url`). Gmail error bodies are logged, not returned.
+
+## ADR-021: Progress via closure; sync code is Tauri-free
+- **Decision:** `sync::sync(..., on_progress: &impl Fn(i64))`. The command passes a closure that emits `gmail-sync-progress`.
+- **Why:** `sync.rs` can be tested without Tauri.
+
+## ADR-022: Single account in the UI
+- **Status:** Superseded by ADR-028. `first_account` no longer exists.
+- **Decision:** `db::first_account` (oldest by id) is the account for every command.
+- **Why:** Multi-account is later work. The schema is already multi-account (every table has `account_id`; `sync_state` is keyed per account).
+- **Consequence:** See [known-issues.md](known-issues.md#ki-05).
+
+## ADR-023: Library crate plus stub `main.rs`
+- **Decision:** All logic in `patra_lib` (`lib.rs`); `main.rs` only calls `run()`. The library name differs from the binary name (`patra_lib`) to avoid a Windows clash (cargo issue 8519).
+- **Why:** Android needs a library entry point (`#[tauri::mobile_entry_point]`).
+
+## ADR-024: Tests use a fake Gmail server and unresolvable base URLs
+- **Decision:** `test_support::serve` runs a local TCP server with a handler closure. In test builds `BASE` is `http://gmail.invalid/...` and `REVOKE_URL` is `http://oauth.invalid/revoke`; tests must call `for_test(base)` to point at the fake.
+- **Why:** A test that forgets the fake fails instead of spending quota or touching a real account.
+
+## ADR-025: Render mail: sanitize, sandboxed iframe, images blocked (Planned)
+- Store raw HTML. Sanitize at render time with `ammonia`.
+- Render in a sandboxed iframe (`srcdoc`, `sandbox` without `allow-scripts`), CSP `default-src 'none'`, `style-src 'unsafe-inline'`.
+- Remote images blocked by default, per-sender allow list. Links open in the system browser and show the real URL if it differs from the text. `cid:` images resolved locally. Plain-text fallback.
+
+## ADR-026: Bodies: window and attachments on demand (Planned)
+- Sync window configurable per account (default about 6 months on Android, all on desktop). Headers always sync; bodies only inside the window.
+- Attachments never stored locally; fetched on demand.
+- Future tables: `message_bodies`, `message_search` (FTS5, `unicode61`, diacritics removed, prefix indexes), `attachments` (metadata). Future columns: `accounts.sync_window_days`, `messages.body_state`.
+
+## ADR-027: Android: foreground sync first, OAuth approach open (Open)
+- v1: sync on app open and in the foreground only. Later: WorkManager polling (15 minute minimum) and notifications via a custom Tauri Kotlin plugin. Gmail push is out (needs Pub/Sub); revisit with JMAP EventSource.
+- **Open:** Android OAuth flow (Android client type with custom scheme and signing SHA-1, versus loopback). Test after Phase 3. UNVERIFIED.
+
+## ADR-028: Multi-account with a unified scope
+- **Context:** The UI used `first_account`, so a second sign-in was unreachable (KI-05). The user wants a unified inbox by default, switchable to one account and back.
+- **Decision:** The UI has a **scope**: `"all"` (default) or one account id, kept in `localStorage` key `patra.scope`. The scope decides what the list shows (`messages_list.accountId` is `null` for all) and what Sync covers (`gmail_sync.accountIds`). The folder dropdown works in both. Unified sync runs the selected folder for every account that is not flagged `needs_login`, in parallel. A single account's view syncs only that account.
+- **Why:** Matches how mail is used; the schema was already multi-account (`account_id` everywhere, `sync_state` per account).
+- **Details:**
+  - Unified lists merge rows ordered by `(date, id)` descending with keyset paging. `Membership::filter(None)` drops the account condition. Label remote ids (`INBOX`, ...) are the same strings in every Gmail account.
+  - Migration V2 adds `messages_by_date_all (date DESC, id DESC)` because the existing index starts with `account_id`.
+  - Emails are lower-cased in `upsert_account`; signing in with an existing email reuses its row.
+  - One shared `google_client.json` for all accounts.
+  - Removing an account deletes only that account (`gmail_logout(accountId)`); if it was the scope, the UI falls back to "all".
+- **Consequences:** `first_account` was removed (`list_accounts`, `get_account` replace it). A failing account never stops the others: each gets a `SyncReport`.
+
+## ADR-029: Structured errors `{kind, message}`
+- **Supersedes:** ADR-020.
+- **Decision:** `gmail::Error` serializes as `{ "kind": "...", "message": "..." }`. Kinds: `offline`, `needs_login`, `busy`, `not_found`, `other`. New variants: `Offline`, `Busy`, plus internal `BadRequest` and `InvalidPageToken` (both report as `other`).
+- **Why:** The UI must tell "no internet" from other failures to show a banner and keep local data visible. Plain strings forced string matching.
+- **Offline detection:** `From<reqwest::Error>`: `is_connect() || is_timeout()` becomes `Error::Offline`. The browser's `navigator.onLine` is only a hint (unreliable in Linux WebViews). See KI-15.
+- **Privacy rules from ADR-020 stay:** URLs are stripped from network errors; Gmail error bodies are logged, not returned.
+
+## ADR-030: Shared session per account, per-account locks
+- **Context:** `open_session` built a new `Api` for every command, so rate-limit pacing reset each time (KI-01), and nothing stopped two operations running on one account (KI-03).
+- **Decision:** Tauri-managed state in `gmail/session.rs`:
+  - `Sessions`: `Mutex<HashMap<i64, Arc<Api>>>`. `open_session` returns the cached `Api` or connects and inserts (`insert_if_absent`). Dropped on sign-out or when Google rejects the sign-in. A fresh sign-in replaces it.
+  - `AccountLocks`: one `tokio::sync::Mutex<()>` per account, taken with `try_lock_owned`. Sync and sign-out hold it for their whole run. A second caller gets `Error::Busy` immediately (no queue).
+  - `LoginLock`: one browser sign-in at a time.
+- **Why:** Pacing and a slowed pace now last until restart (as PLAN.md says); Gmail's quota is per user, so each account has its own `Pacing`. Fail-fast `Busy` is simpler and clearer than queueing.
+- **Constraints:** std mutexes are never held across `.await`. Requires tokio feature `sync`.
+
+## ADR-031: Local-first account list, last-known totals in `sync_state`
+- **Decision:** `gmail_status` is replaced by `accounts_list` (SQLite + keystore only, works offline) and `gmail_refresh(accountId)` (network). Per-account `sync_state` keys: `inbox_total`, `inbox_total_at`, `needs_login`.
+- **Why:** The app must start and show stored mail with no connection (fixes KI-02, KI-09). `needs_login` is stored so the UI can show "sign in needed" offline; it is set when Google answers `invalid_grant` and cleared by a successful sign-in or refresh.
+- **Consequences:** `Account.auth` is a local guess, not proof the token works. Startup refreshes each account in the background; an offline result only raises the banner.
+
+## ADR-032: Minimal read-only message list pulled forward from Phase 3
+- **Context:** A unified inbox and "read stored mail offline" need a list. PLAN.md had the list in Phase 3 with bodies.
+- **Decision:** Add `messages_list` (new `mail.rs`, SQLite only) and a read-only list in the UI: sender, subject, date, snippet, read/star state, account label in the unified view, "Load more". Rows are not clickable. No bodies, no search.
+- **Why:** Smallest thing that makes the scope switch and offline reading real. `mail.rs` is the provider-neutral read side (ADR-002); `gmail/` stays write-only.
+- **Consequences:** Phase 3 now starts from "open a message" rather than "build a list". PLAN.md is updated.

@@ -1,0 +1,278 @@
+// The app's state and actions, shared by all components. Svelte 5 runes: the `.svelte.ts`
+// extension is what allows `$state` and `$derived` outside a component.
+import * as api from "./api";
+
+/** What the list shows and what Sync does: every account, or one account by id. */
+export type Scope = "all" | number;
+
+const SCOPE_KEY = "patra.scope";
+const PAGE_SIZE = 50;
+
+type Busy = "" | "login" | "sync" | "logout";
+
+function loadScope(): Scope {
+  try {
+    const raw = localStorage.getItem(SCOPE_KEY);
+    if (raw && raw !== "all") {
+      const id = Number(raw);
+      if (Number.isInteger(id)) return id;
+    }
+  } catch {
+    // storage unavailable: use the default
+  }
+  return "all";
+}
+
+function saveScope(scope: Scope) {
+  try {
+    localStorage.setItem(SCOPE_KEY, String(scope));
+  } catch {
+    // storage unavailable: the choice is not remembered
+  }
+}
+
+class App {
+  accounts = $state<api.Account[]>([]);
+  /** True after the first local load. Nothing before that needs the network. */
+  ready = $state(false);
+  scope = $state<Scope>("all");
+  folderId = $state("INBOX");
+
+  rows = $state<api.MessageRow[]>([]);
+  next = $state<api.Cursor | null>(null);
+  listLoading = $state(false);
+
+  busy = $state<Busy>("");
+  error = $state<api.AppError | null>(null);
+  /** The last network action could not reach Google. */
+  offline = $state(false);
+  /** The browser's own hint. Unreliable, so Rust errors set `offline` too. */
+  browserOffline = $state(false);
+  authUrl = $state("");
+  /** Messages stored per account while a sync runs. */
+  progress = $state<Record<number, number>>({});
+  /** Per-account results of the last sync. */
+  reports = $state<api.SyncReport[]>([]);
+
+  #listSeq = 0;
+
+  /** The accounts the current scope covers. */
+  inScope = $derived(
+    this.scope === "all" ? this.accounts : this.accounts.filter((a) => a.id === this.scope),
+  );
+  showOffline = $derived(this.offline || this.browserOffline);
+  folders = $derived(this.accounts[0]?.folders ?? []);
+  folderName = $derived(this.folders.find((f) => f.id === this.folderId)?.name ?? this.folderId);
+
+  /** Numbers for the selected folder across the accounts in scope. */
+  summary = $derived.by(() => {
+    let stored = 0;
+    let unsynced = 0;
+    let total = 0;
+    let totalKnown = this.folderId === "INBOX";
+    let oldest: number | null = null;
+    for (const account of this.inScope) {
+      const folder = account.folders.find((f) => f.id === this.folderId);
+      stored += folder?.stored ?? 0;
+      if (!folder?.synced) unsynced += 1;
+      if (this.folderId === "INBOX") {
+        if (account.inbox_total === null) {
+          totalKnown = false;
+        } else {
+          total += account.inbox_total;
+          const at = account.inbox_total_at;
+          if (at !== null && (oldest === null || at < oldest)) oldest = at;
+        }
+      }
+    }
+    return { stored, unsynced, total: totalKnown ? total : null, totalAt: oldest };
+  });
+
+  /** Local start: nothing here waits for the network. Returns a cleanup function. */
+  async start(): Promise<() => void> {
+    this.scope = loadScope();
+    this.browserOffline = !navigator.onLine;
+    const onOnline = () => {
+      this.browserOffline = false;
+      void this.refreshAll();
+    };
+    const onOffline = () => {
+      this.browserOffline = true;
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    const unlisten = await Promise.all([
+      api.onAuthUrl((url) => (this.authUrl = url)),
+      api.onSyncProgress((p) => (this.progress = { ...this.progress, [p.account_id]: p.stored })),
+    ]);
+
+    try {
+      await this.loadAccounts();
+      await this.reloadList();
+    } catch (e) {
+      this.fail(e);
+    }
+    this.ready = true;
+    void this.refreshAll(); // network, in the background
+
+    return () => {
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      unlisten.forEach((f) => f());
+    };
+  }
+
+  fail(e: unknown) {
+    const error = api.toAppError(e);
+    if (error.kind === "offline") {
+      this.offline = true;
+    } else {
+      this.error = error;
+    }
+  }
+
+  async #run(task: Busy, action: () => Promise<void>) {
+    if (this.busy !== "") return;
+    this.busy = task;
+    this.error = null;
+    try {
+      await action();
+    } catch (e) {
+      this.fail(e);
+    } finally {
+      this.busy = "";
+      this.authUrl = "";
+      this.progress = {};
+    }
+  }
+
+  /** Reads the accounts from SQLite. Falls back to "all" if the chosen account is gone. */
+  async loadAccounts() {
+    this.accounts = await api.accountsList();
+    if (typeof this.scope === "number" && !this.accounts.some((a) => a.id === this.scope)) {
+      this.scope = "all";
+      saveScope("all");
+    }
+  }
+
+  #accountFilter(): number | null {
+    return this.scope === "all" ? null : this.scope;
+  }
+
+  async reloadList() {
+    const seq = ++this.#listSeq;
+    this.listLoading = true;
+    try {
+      const page = await api.listMessages(this.#accountFilter(), this.folderId, null, PAGE_SIZE);
+      if (seq !== this.#listSeq) return; // a newer request replaced this one
+      this.rows = page.rows;
+      this.next = page.next;
+    } catch (e) {
+      if (seq === this.#listSeq) this.fail(e);
+    } finally {
+      if (seq === this.#listSeq) this.listLoading = false;
+    }
+  }
+
+  async loadMore() {
+    const cursor = this.next;
+    if (!cursor || this.listLoading) return;
+    const seq = ++this.#listSeq;
+    this.listLoading = true;
+    try {
+      const page = await api.listMessages(this.#accountFilter(), this.folderId, cursor, PAGE_SIZE);
+      if (seq !== this.#listSeq) return;
+      this.rows = [...this.rows, ...page.rows];
+      this.next = page.next;
+    } catch (e) {
+      if (seq === this.#listSeq) this.fail(e);
+    } finally {
+      if (seq === this.#listSeq) this.listLoading = false;
+    }
+  }
+
+  setScope(scope: Scope) {
+    this.scope = scope;
+    saveScope(scope);
+    this.reports = [];
+    void this.reloadList();
+  }
+
+  setFolder(id: string) {
+    this.folderId = id;
+    this.reports = [];
+    void this.reloadList();
+  }
+
+  /** Accounts whose sign-in must be renewed. Unified sync skips them. */
+  get needLogin(): api.Account[] {
+    return this.inScope.filter((a) => a.auth === "needs_login");
+  }
+
+  /** Syncs the selected folder: all accounts at once in the unified view, else one account. */
+  async sync() {
+    const targets = this.scope === "all" ? this.inScope.filter((a) => a.auth !== "needs_login") : this.inScope;
+    if (targets.length === 0) {
+      this.error = { kind: "other", message: "No account can sync. Sign in first." };
+      return;
+    }
+    await this.#run("sync", async () => {
+      this.reports = [];
+      this.reports = await api.syncAccounts(
+        targets.map((a) => a.id),
+        this.folderId,
+      );
+      const failed = this.reports.filter((r) => !r.ok);
+      if (failed.some((r) => r.error?.kind === "offline")) {
+        this.offline = true;
+      } else if (this.reports.some((r) => r.ok)) {
+        this.offline = false;
+      }
+      await this.loadAccounts(); // counts and sign-in state, from SQLite
+      await this.reloadList();
+    });
+  }
+
+  /** Opens the browser sign-in. Adds an account, or renews one with the same email. */
+  async addAccount() {
+    await this.#run("login", async () => {
+      await api.login();
+      this.offline = false;
+      await this.loadAccounts();
+      await this.reloadList();
+    });
+  }
+
+  async removeAccount(id: number) {
+    await this.#run("logout", async () => {
+      await api.logout(id);
+      if (this.scope === id) {
+        this.scope = "all";
+        saveScope("all");
+      }
+      await this.loadAccounts();
+      await this.reloadList();
+    });
+  }
+
+  /** Asks Gmail about every account (needs the network). Silent apart from the offline flag. */
+  async refreshAll() {
+    const results = await Promise.allSettled(this.accounts.map((a) => api.refreshAccount(a.id)));
+    let sawOffline = false;
+    let sawOk = false;
+    const fresh = new Map<number, api.Account>();
+    for (const r of results) {
+      if (r.status === "fulfilled") {
+        sawOk = true;
+        fresh.set(r.value.id, r.value);
+      } else if (api.toAppError(r.reason).kind === "offline") {
+        sawOffline = true;
+      }
+    }
+    this.accounts = this.accounts.map((a) => fresh.get(a.id) ?? a);
+    if (sawOffline) this.offline = true;
+    else if (sawOk) this.offline = false;
+  }
+}
+
+export const app = new App();

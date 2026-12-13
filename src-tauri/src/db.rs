@@ -10,6 +10,7 @@ use rusqlite::{
     Connection, OptionalExtension, Transaction, params, params_from_iter, types::Value,
 };
 use rusqlite_migration::{M, Migrations};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     error::Error,
@@ -22,6 +23,12 @@ use std::{
 pub mod key {
     /// Gmail `historyId`: the point incremental sync continues from.
     pub const HISTORY_ID: &str = "history_id";
+    /// Last known number of messages in the Inbox according to the provider.
+    pub const INBOX_TOTAL: &str = "inbox_total";
+    /// When `INBOX_TOTAL` was read, in seconds since the Unix epoch.
+    pub const INBOX_TOTAL_AT: &str = "inbox_total_at";
+    /// `1` once the provider rejected the saved sign-in. Cleared by a successful sign-in.
+    pub const NEEDS_LOGIN: &str = "needs_login";
 }
 
 /// Schema version 1. Add later changes as new `M::up` entries in [`migrations`]; never edit this one.
@@ -77,8 +84,13 @@ CREATE TABLE sync_state (
 );
 ";
 
+/// Schema version 2: an index for lists that span accounts (the unified view sorts by date only).
+const SCHEMA_V2: &str = "
+CREATE INDEX messages_by_date_all ON messages (date DESC, id DESC);
+";
+
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(SCHEMA_V1)])
+    Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2)])
 }
 
 /// Handle to the database. Cheap to clone. All access goes through one connection, which
@@ -128,6 +140,29 @@ pub struct Account {
     pub email: String,
 }
 
+/// Position in a message list: the last row of the previous page. Lists are ordered by
+/// `(date, id)` descending, so a page continues strictly after this pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub date: i64,
+    pub id: i64,
+}
+
+/// One row of a message list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MessageRow {
+    pub id: i64,
+    pub account_id: i64,
+    pub account_email: String,
+    pub subject: Option<String>,
+    pub from_name: Option<String>,
+    pub from_addr: Option<String>,
+    pub date: i64,
+    pub snippet: String,
+    pub is_read: bool,
+    pub is_starred: bool,
+}
+
 pub struct NewLabel {
     pub remote_id: String,
     pub name: String,
@@ -171,22 +206,31 @@ impl Membership<'_> {
     }
 
     /// The `WHERE` condition on `messages m` that selects the folder's messages, with its parameters.
-    fn filter(&self, account_id: i64) -> (String, Vec<Value>) {
+    /// `account` limits it to one account; `None` spans all accounts (the unified view). Label
+    /// remote ids such as `INBOX` are the same strings in every Gmail account.
+    /// Placeholders are numbered from `?1`; the caller continues after `params.len()`.
+    fn filter(&self, account: Option<i64>) -> (String, Vec<Value>) {
         let (negate, labels) = match self {
             Membership::HasLabel(label) => ("", vec![*label]),
             Membership::HasNoneOf(labels) => ("NOT ", labels.to_vec()),
         };
-        let marks: Vec<String> = (2..2 + labels.len()).map(|i| format!("?{i}")).collect();
-        let sql = format!(
-            "m.account_id = ?1 AND {negate}EXISTS (
+        let mut params: Vec<Value> = Vec::new();
+        let mut sql = String::new();
+        if let Some(id) = account {
+            params.push(Value::Integer(id));
+            sql.push_str("m.account_id = ?1 AND ");
+        }
+        let first = params.len() + 1;
+        let marks: Vec<String> = (first..first + labels.len())
+            .map(|i| format!("?{i}"))
+            .collect();
+        sql.push_str(&format!(
+            "{negate}EXISTS (
                 SELECT 1 FROM message_labels ml JOIN labels l ON l.id = ml.label_id
                 WHERE ml.message_id = m.id AND l.remote_id IN ({}))",
             marks.join(", ")
-        );
-        let params = [Value::Integer(account_id)]
-            .into_iter()
-            .chain(labels.into_iter().map(|l| Value::Text(l.to_string())))
-            .collect();
+        ));
+        params.extend(labels.into_iter().map(|l| Value::Text(l.to_string())));
         (sql, params)
     }
 }
@@ -194,7 +238,9 @@ impl Membership<'_> {
 // ---- accounts -------------------------------------------------------------------------------
 
 /// Creates the account, or returns the id of the existing one with this email.
+/// The email is stored in lower case, so `Me@x.com` and `me@x.com` are one account.
 pub fn upsert_account(conn: &Connection, provider: &str, email: &str) -> rusqlite::Result<i64> {
+    let email = email.to_lowercase();
     conn.query_row(
         "INSERT INTO accounts (provider, email, created_at) VALUES (?1, ?2, unixepoch())
          ON CONFLICT (email) DO UPDATE SET provider = excluded.provider
@@ -204,11 +250,23 @@ pub fn upsert_account(conn: &Connection, provider: &str, email: &str) -> rusqlit
     )
 }
 
-/// The oldest account. The UI is single-account for now.
-pub fn first_account(conn: &Connection) -> rusqlite::Result<Option<Account>> {
+/// Every account, oldest first.
+pub fn list_accounts(conn: &Connection) -> rusqlite::Result<Vec<Account>> {
+    let mut stmt = conn.prepare("SELECT id, email FROM accounts ORDER BY id")?;
+    stmt.query_map([], |r| {
+        Ok(Account {
+            id: r.get(0)?,
+            email: r.get(1)?,
+        })
+    })?
+    .collect()
+}
+
+/// One account by its local id.
+pub fn get_account(conn: &Connection, account_id: i64) -> rusqlite::Result<Option<Account>> {
     conn.query_row(
-        "SELECT id, email FROM accounts ORDER BY id LIMIT 1",
-        [],
+        "SELECT id, email FROM accounts WHERE id = ?1",
+        [account_id],
         |r| {
             Ok(Account {
                 id: r.get(0)?,
@@ -397,7 +455,7 @@ pub fn folder_remote_ids(
     account_id: i64,
     folder: &Membership,
 ) -> rusqlite::Result<HashSet<String>> {
-    let (filter, params) = folder.filter(account_id);
+    let (filter, params) = folder.filter(Some(account_id));
     let mut stmt = conn.prepare(&format!(
         "SELECT m.remote_id FROM messages m WHERE {filter}"
     ))?;
@@ -411,12 +469,63 @@ pub fn count_folder(
     account_id: i64,
     folder: &Membership,
 ) -> rusqlite::Result<i64> {
-    let (filter, params) = folder.filter(account_id);
+    let (filter, params) = folder.filter(Some(account_id));
     conn.query_row(
         &format!("SELECT count(*) FROM messages m WHERE {filter}"),
         params_from_iter(params),
         |r| r.get(0),
     )
+}
+
+/// One page of messages in the folder, newest first. `account` limits the list to one account;
+/// `None` merges all accounts. `after` is the last row of the previous page (keyset paging,
+/// so the pages stay stable while a sync inserts rows).
+pub fn list_messages(
+    conn: &Connection,
+    account: Option<i64>,
+    folder: &Membership,
+    after: Option<Cursor>,
+    limit: i64,
+) -> rusqlite::Result<Vec<MessageRow>> {
+    let (filter, mut params) = folder.filter(account);
+    let mut sql = format!(
+        "SELECT m.id, m.account_id, a.email, m.subject, m.from_name, m.from_addr,
+                m.date, m.snippet, m.is_read, m.is_starred
+         FROM messages m JOIN accounts a ON a.id = m.account_id
+         WHERE {filter}"
+    );
+    if let Some(c) = after {
+        let n = params.len();
+        sql.push_str(&format!(
+            " AND (m.date < ?{} OR (m.date = ?{} AND m.id < ?{}))",
+            n + 1,
+            n + 1,
+            n + 2
+        ));
+        params.push(Value::Integer(c.date));
+        params.push(Value::Integer(c.id));
+    }
+    sql.push_str(&format!(
+        " ORDER BY m.date DESC, m.id DESC LIMIT ?{}",
+        params.len() + 1
+    ));
+    params.push(Value::Integer(limit));
+    let mut stmt = conn.prepare(&sql)?;
+    stmt.query_map(params_from_iter(params), |r| {
+        Ok(MessageRow {
+            id: r.get(0)?,
+            account_id: r.get(1)?,
+            account_email: r.get(2)?,
+            subject: r.get(3)?,
+            from_name: r.get(4)?,
+            from_addr: r.get(5)?,
+            date: r.get(6)?,
+            snippet: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            is_read: r.get(8)?,
+            is_starred: r.get(9)?,
+        })
+    })?
+    .collect()
 }
 
 pub fn count_messages(conn: &Connection, account_id: i64) -> rusqlite::Result<i64> {
@@ -554,8 +663,141 @@ mod tests {
         let a = upsert_account(&conn, "gmail", "me@example.com").unwrap();
         assert_eq!(upsert_account(&conn, "gmail", "me@example.com").unwrap(), a);
         assert_eq!(
-            first_account(&conn).unwrap().unwrap().email,
+            get_account(&conn, a).unwrap().unwrap().email,
             "me@example.com"
+        );
+        assert!(get_account(&conn, a + 1).unwrap().is_none());
+    }
+
+    #[test]
+    fn emails_differing_only_in_case_are_one_account() {
+        let conn = memory();
+        let a = upsert_account(&conn, "gmail", "Me@Example.com").unwrap();
+        assert_eq!(upsert_account(&conn, "gmail", "me@example.com").unwrap(), a);
+        let accounts = list_accounts(&conn).unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].email, "me@example.com");
+    }
+
+    #[test]
+    fn accounts_are_listed_oldest_first() {
+        let conn = memory();
+        let a = upsert_account(&conn, "gmail", "a@example.com").unwrap();
+        let b = upsert_account(&conn, "gmail", "b@example.com").unwrap();
+        let ids: Vec<i64> = list_accounts(&conn).unwrap().iter().map(|x| x.id).collect();
+        assert_eq!(ids, [a, b]);
+    }
+
+    #[test]
+    fn schema_v2_adds_the_cross_account_date_index() {
+        let conn = memory();
+        let n: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'messages_by_date_all'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    fn dated(remote_id: &str, labels: &[&str], date: i64) -> NewMessage {
+        let mut m = message(remote_id, labels);
+        m.subject = Some(remote_id.into());
+        m.date = date;
+        m
+    }
+
+    /// Account a: a1 INBOX 10, a2 INBOX 30, a3 SENT 20, a4 no labels 5.
+    /// Account b: b1 INBOX 20, b2 INBOX 30, b3 no labels 15.
+    fn two_accounts() -> (Connection, i64, i64) {
+        let mut conn = memory();
+        let a = upsert_account(&conn, "gmail", "a@example.com").unwrap();
+        let b = upsert_account(&conn, "gmail", "b@example.com").unwrap();
+        for account in [a, b] {
+            sync_labels(&mut conn, account, &[label("INBOX"), label("SENT")]).unwrap();
+        }
+        let batch_a = [
+            dated("a1", &["INBOX"], 10),
+            dated("a2", &["INBOX"], 30),
+            dated("a3", &["SENT"], 20),
+            dated("a4", &[], 5),
+        ];
+        upsert_messages(&mut conn, a, &batch_a).unwrap();
+        let batch_b = [
+            dated("b1", &["INBOX"], 20),
+            dated("b2", &["INBOX"], 30),
+            dated("b3", &[], 15),
+        ];
+        upsert_messages(&mut conn, b, &batch_b).unwrap();
+        (conn, a, b)
+    }
+
+    fn subjects(rows: &[MessageRow]) -> Vec<String> {
+        rows.iter().filter_map(|r| r.subject.clone()).collect()
+    }
+
+    #[test]
+    fn the_unified_list_merges_accounts_newest_first() {
+        let (conn, _, _) = two_accounts();
+        let rows = list_messages(&conn, None, &Membership::HasLabel("INBOX"), None, 50).unwrap();
+        // b2 and a2 share a date: the higher id (b2) comes first.
+        assert_eq!(subjects(&rows), ["b2", "a2", "b1", "a1"]);
+        assert_eq!(rows[0].account_email, "b@example.com");
+        assert_eq!(rows[1].account_email, "a@example.com");
+    }
+
+    #[test]
+    fn a_single_account_list_only_has_that_account() {
+        let (conn, a, b) = two_accounts();
+        let inbox = Membership::HasLabel("INBOX");
+        let of_a = list_messages(&conn, Some(a), &inbox, None, 50).unwrap();
+        assert_eq!(subjects(&of_a), ["a2", "a1"]);
+        let of_b = list_messages(&conn, Some(b), &inbox, None, 50).unwrap();
+        assert_eq!(subjects(&of_b), ["b2", "b1"]);
+        let sent = list_messages(&conn, None, &Membership::HasLabel("SENT"), None, 50).unwrap();
+        assert_eq!(subjects(&sent), ["a3"]);
+    }
+
+    #[test]
+    fn the_unified_archive_holds_messages_without_mailbox_labels() {
+        let (conn, _, _) = two_accounts();
+        let archive = Membership::HasNoneOf(&["INBOX", "SENT", "DRAFT", "SPAM", "TRASH"]);
+        let rows = list_messages(&conn, None, &archive, None, 50).unwrap();
+        assert_eq!(subjects(&rows), ["b3", "a4"]);
+    }
+
+    #[test]
+    fn paging_continues_after_the_cursor_even_with_equal_dates() {
+        let (conn, _, _) = two_accounts();
+        let inbox = Membership::HasLabel("INBOX");
+        let first = list_messages(&conn, None, &inbox, None, 2).unwrap();
+        assert_eq!(subjects(&first), ["b2", "a2"]);
+
+        let last = first.last().unwrap();
+        let cursor = Cursor {
+            date: last.date,
+            id: last.id,
+        };
+        let second = list_messages(&conn, None, &inbox, Some(cursor), 2).unwrap();
+        assert_eq!(subjects(&second), ["b1", "a1"]);
+
+        // The cursor is exclusive and ties are broken by id: after b2, a2 (same date) follows.
+        let after_b2 = Cursor {
+            date: first[0].date,
+            id: first[0].id,
+        };
+        let rows = list_messages(&conn, None, &inbox, Some(after_b2), 1).unwrap();
+        assert_eq!(subjects(&rows), ["a2"]);
+
+        let end = Cursor {
+            date: second[1].date,
+            id: second[1].id,
+        };
+        assert!(
+            list_messages(&conn, None, &inbox, Some(end), 5)
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -710,7 +952,7 @@ mod tests {
             .run(|c| upsert_account(c, "gmail", "me@example.com"))
             .await
             .unwrap();
-        let first = db.run(|c| first_account(c)).await.unwrap().unwrap();
-        assert_eq!(first.id, id);
+        let found = db.run(move |c| get_account(c, id)).await.unwrap().unwrap();
+        assert_eq!(found.id, id);
     }
 }
