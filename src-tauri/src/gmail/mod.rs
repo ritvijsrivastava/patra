@@ -3,6 +3,9 @@
 pub mod api;
 pub mod config;
 pub mod folder;
+// Used from step 4 of the Phase 3 plan; until then only the tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod mime;
 pub mod oauth;
 mod rate_limit;
 pub mod secrets;

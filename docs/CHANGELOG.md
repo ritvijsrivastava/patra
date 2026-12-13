@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Phase 3 step 2: added src-tauri/src/gmail/mime.rs (MIME part walker: bodies, attachments, charsets, caps) with 29 tests. Not wired into the app yet.
 - 2026-12-13: Phase 3 step 1b: added src-tauri/src/sanitize_css.rs (allow-list filter for style attributes) and wired it into the sanitizer. 129 tests. Not wired into the app yet.
 - 2026-12-13: Phase 3 step 1: added src-tauri/src/sanitize.rs (ammonia allow-list, remote images renamed to data-patra-src) with 21 tests; new crates ammonia, encoding_rs, cssparser. Not wired into the app yet. Cleaned 4 clippy warnings and formatting in sign-in code.
 - 2026-12-13: Deferred two Phase 3 extras to after Phase 3: <style> blocks (KI-18) and links in plain-text mail (KI-19).

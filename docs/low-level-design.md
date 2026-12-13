@@ -184,6 +184,21 @@ Constraints worth knowing:
 | Plan deviation | The plan allowed "calc limited or dropped": dropped. `cssparser` 0.38 has no `new_custom_error`, so rejections use `ParseErrorKind::Custom(())` |
 | Deviation from the plan | Also drops `noscript`, `template`, `title` with content (same policy, text would otherwise show in the page) |
 
+## 13c. `gmail/mime.rs` (Phase 3, step 2; not wired into a command yet)
+
+Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`, `filename`, `headers`, `body{attachmentId,size,data}`, `parts`). Output is `ParsedBody { html, text, attachments, truncated }` from `parse_body`. HTML is not sanitized here.
+
+| Rule | Detail |
+|---|---|
+| Body parts | Leaf `text/html` or `text/plain` with no filename and inline `data`. All of each kind are joined in order (HTML by `\n`, text by a blank line). `multipart/alternative` therefore keeps both |
+| Attachments | Any other leaf, or any leaf with a filename. `message/rfc822` is one attachment and is not entered. Empty leaf with no name, data or id is ignored. Name falls back to `attachment` |
+| Inline | `Content-Disposition: inline` and a `Content-ID` (angle brackets removed) |
+| Body without inline data | A text part with an `attachmentId` and no filename (too large for Gmail to inline) sets `truncated`; nothing is fetched for it |
+| Charset | `charset` from the part's `Content-Type`, via `encoding_rs`; unknown or missing means UTF-8; invalid bytes become U+FFFD; BOM removed. Gmail already removed the transfer encoding |
+| Caps | Depth 20, body 5 MB decoded (shared by all body parts, only what fits is decoded), 500 attachments. Hitting any, or invalid base64, sets `truncated` |
+| Decoding | base64url, padded or not (`URL_SAFE_NO_PAD_INDIFFERENT`) |
+| Plan deviation | None in behaviour. Added: the `truncated` handling of un-inlined text parts (the plan listed such parts as attachments) |
+
 ## 14. Concurrency map
 
 | Resource | Protection | Held across `.await`? |
