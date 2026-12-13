@@ -1,6 +1,6 @@
 # Plan: Phase 5, mail actions
 
-Status: **BUILT (steps 1 to 8), see section 10 "As built".** Tested with a fake Gmail server and in Chromium; **not yet run against real Gmail** (section 7 is the manual test). Revised to add an offline outbox (sections 3, 3b, 4). The decisions in section 8 were confirmed by the user, with the changes noted there.
+Status: **BUILT (steps 1 to 8), see section 10 "As built".** Tested with a fake Gmail server, in Chromium, and by the user in the built app against real Gmail. Revised to add an offline outbox (sections 3, 3b, 4). The decisions in section 8 were confirmed by the user, with the changes noted there.
 
 Builds on: Phase 3 (reading pane, `message_get`), Phase 2 (labels in `message_labels`, `Membership`, ADR-033 for Spam and Trash). Supersedes ADR-018 (scope `gmail.readonly`) once built.
 
