@@ -45,7 +45,7 @@ Pattern for a sync test (`sync.rs`):
 
 | Gap | Risk |
 |---|---|
-| `gmail_login` renewing a specific account (Google hint, browser, mismatch end to end) | Only the pure parts are tested. Verify manually (steps in plans/small-fixes-ki04-ki06-ki14.md section 3). |
+| `gmail_login` renewing a specific account (Google hint, browser, mismatch end to end) | Only the pure parts are unit tested. Verified manually with two real accounts (revoke, sync flags the account, sign in again clears it, wrong account rejected). Rerun after changes to sign-in. |
 | Tauri commands (`accounts_list`, `gmail_refresh`, `gmail_login`, `gmail_sync`, `gmail_logout`, `messages_list`) | Wiring, `State` injection, and event emission untested (no `AppHandle` in tests). Their logic is in tested functions (`account_view`, `list_page`, `sync::sync`, `AccountLocks`); the glue (`sync_account`, `sync_one`, `open_session`) is not. |
 | Keystore (`secrets.rs`) | Needs a Secret Service. Not run in tests. |
 | `config_dir`, `open_browser`, startup `setup` | Untested glue. |

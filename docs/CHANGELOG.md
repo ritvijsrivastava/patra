@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: KI-14 verified manually with two real Google accounts. Added KI-17 (one unexplained early rejected token after revoke, not reproduced). Added to testing.md and the plan's as-built table.
 - 2026-12-13: Fixed a stale red sync error that stayed after signing in again: the account's last sync report is now cleared after sign-in or sign-out (src/lib/app.svelte.ts). Found in the manual KI-14 test.
 - 2026-12-13: Added logging for sign-in and refresh failures (sign-in failure with kind, keystore save, Google's invalid_grant reason, per-account sync failure, needs-login flag). No behaviour change. Added to find why a renewed sign-in was still rejected.
 - 2026-12-13: KI-14 fixed: "Sign in again" passes the account id, asks Google to preselect it (login_hint) and rejects a different account (error kind wrong_account) before saving anything. New ADR-034. 87 tests.
