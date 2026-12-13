@@ -171,7 +171,7 @@ Constraints worth knowing:
 | `http()`, `client(connect_timeout)` | `reqwest::Client` with a 10 s connect timeout and a 30 s request timeout (`CONNECT_TIMEOUT`, `REQUEST_TIMEOUT`). `client` takes the connect timeout so a test can use a short one. |
 | `blocking(f)`, `open_browser(url)`, `config_dir(app)` | As before. |
 
-## 13b. `sanitize.rs` (Phase 3, step 1; not wired into a command yet)
+## 13b. `sanitize.rs` and `sanitize_css.rs` (Phase 3, steps 1 and 1b; not wired into a command yet)
 
 | Item | Detail |
 |---|---|
@@ -179,6 +179,9 @@ Constraints worth knowing:
 | Attribute filter | `a href` only `http://`, `https://`, `mailto:`. `img src` only `http(s)` (blocked in stage 2) or `data:image/{png,jpeg,gif,webp}`; SVG, `cid:`, relative and everything else removed |
 | `mark_remote_images(clean)` | Scans ammonia's output. Safe because ammonia always writes `name="value"` and escapes `<` in text. Renames `src` to `data-patra-src` on `<img>` with an `http(s)` source and reports it. `srcset` and `data-*` input attributes never survive ammonia |
 | Why a scan and not a DOM walk | ammonia's DOM type is private (`ammonia_unstable` cfg only). Adding a second HTML parser only for one rename was worse |
+| `style` attributes | Allowed on every element and passed through `sanitize_css::filter_style`; removed when nothing safe is left. `<style>` blocks stay dropped (KI-18) |
+| `sanitize_css::filter_style(value) -> Option<String>` | Tokenizes with `cssparser` and checks every token against a per-property rule (`Rule`: color, lengths, border, font family, keyword list, keywords or numbers). Output is re-serialized from tokens, never copied. Allowed: `color background-color font-size font-weight font-style font-family text-align text-decoration line-height letter-spacing margin* padding* border* width max-width height min-height vertical-align white-space display(block, inline, inline-block, table*, none)`. Rejected tokens: any `url()`, `image-set()`, other functions (`calc var attr expression`), at-keywords, braces, bad strings. Limits: attribute 8 KB, 32 tokens per value, words 100 chars, numbers at most 2000 in any unit, units `px em rem pt pc cm mm in ex ch %`. `!important` accepted and dropped |
+| Plan deviation | The plan allowed "calc limited or dropped": dropped. `cssparser` 0.38 has no `new_custom_error`, so rejections use `ParseErrorKind::Custom(())` |
 | Deviation from the plan | Also drops `noscript`, `template`, `title` with content (same policy, text would otherwise show in the page) |
 
 ## 14. Concurrency map

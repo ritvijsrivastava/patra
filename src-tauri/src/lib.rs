@@ -4,6 +4,8 @@ mod mail;
 // Used from step 4 of the Phase 3 plan; until then only the tests call it.
 #[cfg_attr(not(test), allow(dead_code))]
 mod sanitize;
+#[cfg_attr(not(test), allow(dead_code))]
+mod sanitize_css;
 
 use tauri::Manager;
 

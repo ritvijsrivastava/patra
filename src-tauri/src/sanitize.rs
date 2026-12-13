@@ -16,6 +16,8 @@ use std::collections::HashSet;
 
 use ammonia::{Builder, UrlRelative};
 
+use crate::sanitize_css;
+
 /// The attribute that carries the URL of a blocked remote image.
 pub const REMOTE_SRC_ATTRIBUTE: &str = "data-patra-src";
 
@@ -54,9 +56,11 @@ fn builder() -> Builder<'static> {
         .url_relative(UrlRelative::Deny)
         .link_rel(Some("noopener noreferrer"))
         .strip_comments(true)
+        .add_generic_attributes(["style"])
         .attribute_filter(|element, attribute, value| match (element, attribute) {
             ("a", "href") => allowed_link(value).then(|| value.into()),
             ("img", "src") => allowed_image_source(value).then(|| value.into()),
+            (_, "style") => sanitize_css::filter_style(value).map(Into::into),
             _ => Some(value.into()),
         });
     builder
@@ -487,6 +491,37 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn safe_inline_styles_survive_and_unsafe_ones_do_not() {
+        let out = html(
+            r#"<p style="color:#336699;background:url(http://track.example/a.png);font-size:14px;position:fixed">x</p>"#,
+        );
+        assert!(
+            out.contains(r#"style="color:#336699;font-size:14px""#),
+            "{out}"
+        );
+        assert!(!out.contains("track.example"), "{out}");
+        assert!(!out.contains("position"), "{out}");
+    }
+
+    #[test]
+    fn a_style_with_nothing_safe_left_is_removed() {
+        let out = html(r#"<td style="background-image:url(http://track.example/a.png)">x</td>"#);
+        assert!(!out.contains("style"), "{out}");
+        assert!(!out.contains("track.example"), "{out}");
+    }
+
+    #[test]
+    fn styles_work_on_any_element_and_cannot_break_out_of_the_attribute() {
+        let out = html(
+            r#"<span style='font-family:"a&quot; onmouseover=&quot;alert(1)", x'>t</span><table style="width:600px"><tr><td style="text-align:center">c</td></tr></table>"#,
+        );
+        assert_inert(&out);
+        assert!(out.contains("width:600px"), "{out}");
+        assert!(out.contains("text-align:center"), "{out}");
+        assert!(!out.contains(r#" onmouseover="#), "{out}");
     }
 
     #[test]
