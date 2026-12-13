@@ -155,6 +155,11 @@ class App {
     }
   }
 
+  /** Forgets the last sync's result for one account: it is stale after a sign-in or sign-out. */
+  #clearReport(accountId: number) {
+    this.reports = this.reports.filter((r) => r.account_id !== accountId);
+  }
+
   #accountFilter(): number | null {
     return this.scope === "all" ? null : this.scope;
   }
@@ -236,7 +241,8 @@ class App {
   /** Opens the browser sign-in. Adds an account, or renews one with the same email. */
   async addAccount() {
     await this.#run("login", async () => {
-      await api.login();
+      const account = await api.login();
+      this.#clearReport(account.id); // a renewed account may still show its old sync error
       this.offline = false;
       await this.loadAccounts();
       await this.reloadList();
@@ -247,6 +253,7 @@ class App {
   async signInAgain(accountId: number) {
     await this.#run("login", async () => {
       await api.login(accountId);
+      this.#clearReport(accountId);
       this.offline = false;
       await this.loadAccounts();
       await this.reloadList();
@@ -256,6 +263,7 @@ class App {
   async removeAccount(id: number) {
     await this.#run("logout", async () => {
       await api.logout(id);
+      this.#clearReport(id);
       if (this.scope === id) {
         this.scope = "all";
         saveScope("all");

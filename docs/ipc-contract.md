@@ -144,7 +144,7 @@ stateDiagram-v2
     Ready --> NoAccounts: last account signed out
 ```
 
-`busy` is one of `""`, `"login"`, `"sync"`, `"logout"`. `#run(task, action)` ignores a new action while busy, clears `error`, routes failures through `fail(e)` (an `offline` error sets the banner instead of the red error line), and clears `busy`, `authUrl`, `progress` in `finally`.
+`busy` is one of `""`, `"login"`, `"sync"`, `"logout"`. `reports` (the last sync's per-account results, shown as red lines) is cleared per account after that account signs in again or out (`#clearReport`), and entirely on the next sync, scope change, or folder change. `#run(task, action)` ignores a new action while busy, clears `error`, routes failures through `fail(e)` (an `offline` error sets the banner instead of the red error line), and clears `busy`, `authUrl`, `progress` in `finally`.
 
 ## 6. Capabilities
 
