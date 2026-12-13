@@ -230,6 +230,20 @@ Pure. `parse_query(typed) -> ParsedQuery { terms, ignored }` and `build_match(&[
 | Build | Each term becomes `"term"` with `"` doubled, a filtered one `column : "term"`, all joined by ` AND `. FTS5 operators typed by the user are plain text. No terms gives `None` (no search, no error). Checked against SQLite: a column filter applies to its own term only |
 | Not here | Folding case and accents: the trigram index does that on both sides |
 
+## 13h. `excerpt.rs` (Phase 4, step 4; not wired to a command yet)
+
+Pure. `make(&RowText, &[Term]) -> Option<String>` builds the text shown under a result, with matches wrapped in `MARK_START` (U+E000) and `MARK_END` (U+E001). The page splits at the two characters and shows `<mark>` pieces, so no HTML comes from the database.
+
+| Rule | Detail |
+|---|---|
+| Columns | Tried in the order subject, sender, recipients, attachments, snippet, body. The first column that contains a term wins. A filtered term (`from:`) is only looked for in its own column; plain terms in every column |
+| Folding | Case and accents ignored, character by character (`to_lowercase`, then NFD with combining marks removed), keeping where each folded character came from, so a match maps back to the **original** text (`Résumé` is marked as written). Accents after the last matched letter are included in the mark |
+| Window | About 120 characters of the original text, starting 30 characters before the first match (of any term, in that column), `…` at a cut end. Whitespace collapsed |
+| Marks | Every occurrence of every term inside the window, overlapping or touching ones merged, a match cut by the window edge is marked up to the edge (marks are always balanced) |
+| Nothing found in the text | The Gmail snippet, unmarked (the row can be found through a difference between SQLite's accent folding and the Rust one). Empty snippet: `None` |
+| Safety | Mark characters in the data are removed first, so they can only come from here |
+| Cost | A naive scan with a first-character test; a 190,000-character body with three terms takes milliseconds (test bound 2 s) |
+
 ## 13e. `links.rs`
 
 | Item | Detail |

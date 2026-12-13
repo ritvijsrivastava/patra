@@ -1,10 +1,13 @@
 mod db;
+// `excerpt` and `search_query` are used from step 5 of the Phase 4 plan (the search command);
+// until then only the tests call them.
+#[cfg_attr(not(test), allow(dead_code))]
+mod excerpt;
 mod gmail;
 mod links;
 mod mail;
 mod sanitize;
 mod sanitize_css;
-// Used from step 5 of the Phase 4 plan (the search command); until then only the tests call it.
 #[cfg_attr(not(test), allow(dead_code))]
 mod search_query;
 mod text;

@@ -7,7 +7,7 @@ Status: **IN PROGRESS.**
 | 1 `text.rs` | Done | see git log |
 | 2 migration V4, index upkeep | Done | see git log |
 | 3 `search_query.rs` | Done | see git log |
-| 4 `excerpt.rs` | Not started | |
+| 4 `excerpt.rs` | Done | see git log |
 | 5 `db::search_messages`, command | Not started | |
 | 6 frontend | Not started | |
 | 7 docs | Not started | |
