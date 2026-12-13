@@ -1,6 +1,6 @@
 # Plan: Phase 4, search
 
-Status: **IN PROGRESS.**
+Status: **IMPLEMENTED (all 7 steps). Waiting for your manual test of the built app (section 6).**
 
 | Step | State | Commit |
 |---|---|---|
@@ -10,7 +10,7 @@ Status: **IN PROGRESS.**
 | 4 `excerpt.rs` | Done | see git log |
 | 5 `db::search_messages`, command | Done | see git log |
 | 6 frontend | Done | see git log |
-| 7 docs | Not started | |
+| 7 docs | Done | see git log |
 
 Decisions in section 9 are settled.
 

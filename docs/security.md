@@ -67,6 +67,13 @@ Checked in a real browser (Chromium 158, throwaway harness, not in the repo): ho
 
 **The CSP only applies to the built app.** Tauri adds it to assets it serves itself; `tauri dev` loads the page from Vite, so it is not enforced there (UNVERIFIED, from reading Tauri's source). Test it with `npm run tauri build -- --no-bundle` and run `src-tauri/target/release/patra`.
 
+### 6b. Search (ADR-036)
+
+- The search index holds the plain text of every opened body (and the header text of every message) in `message_search`, next to the HTML in `message_bodies`. The exposure is the same as the stored bodies: anyone with the database file can read it. The index is removed with the messages (sign-out, sync deletions, `sweep_orphans`).
+- **Typed text never reaches FTS5 as syntax.** `search_query.rs` parses it and builds the query from quoted terms (quotes doubled); control characters are dropped; at most 12 terms of 64 characters. Tested with a 4,000-input fuzz through SQLite and with SQL-injection text.
+- **Excerpts are text.** Rust marks matches with two private-use characters (removed from the data first, so only Rust can create them); the page splits at them and Svelte renders `<mark>` elements and text. No search result is ever inserted as HTML.
+- Queries are not logged. Search is local and needs no network.
+
 ## 7. Data deletion
 
 Sign out removes: keystore entry, Google grant (revoke), and every row for that account (`delete_account`). To start over completely, delete `~/.local/share/dev.patra.app/patra.db`; Patra recreates it.

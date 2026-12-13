@@ -43,6 +43,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-033 | Spam and Trash are kept once the user started syncing them | Accepted |
 | ADR-034 | "Sign in again" verifies the account that signs in | Accepted |
 | ADR-035 | Rendering mail: sanitize on write, sandboxed iframe with one pinned script, strict app CSP | Accepted |
+| ADR-036 | Search: a trigram full-text index, terms under 3 characters ignored | Accepted |
 
 ---
 
@@ -267,3 +268,17 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 - **Rejected:** keeping the raw HTML to re-sanitize later (more risk, more space); a sandbox with no scripts (cannot open links); a client-side sanitizer (Safari-class engines lack the Sanitizer API; WebKitGTK is one).
 - **Consequences:** `tauri.conf.json` and `LINK_SCRIPT_HASH` in `messageDocument.ts` must change together (`csp.test.ts` fails if they differ). If an inline `<style>` ever appears in the built `index.html`, Tauri adds a style nonce and `'unsafe-inline'` stops applying, which would also strip message colours; the fix is `dangerousDisableAssetCspModification: ["style-src"]`.
 - **Where:** `src-tauri/src/{sanitize,sanitize_css,links}.rs`, `gmail/mime.rs`, `src/lib/{messageDocument,MessagePane,Mailbox}`, `tauri.conf.json`.
+
+## ADR-036: Search: a trigram full-text index, terms under 3 characters ignored
+- **Context:** Phase 4. `PLAN.md` had planned an FTS5 index with the word tokenizer (`unicode61`, diacritics removed, prefix indexes) and said "no trigram for now". The user asked for matches **anywhere inside words** (`voic` finds `invoice`).
+- **Decision:**
+  1. **One FTS5 table, `message_search`, with the `trigram` tokenizer** (`case_sensitive 0 remove_diacritics 1`). Columns: subject, sender, recipients, attachments, snippet, body. `rowid` is `messages.id`. This supersedes the `PLAN.md` tokenizer line (now updated).
+  2. **Terms under 3 characters are ignored** and reported to the UI (`ignored`). A trigram index cannot answer them; a scan with `LIKE` was designed and rejected as not worth it for v1.
+  3. **The index is kept in step by code** (`upsert_messages`, `save_body`, `delete_messages`, `delete_account`, `sweep_orphans`), not by triggers, like every other relation here. The migration fills it, including bodies stored before it existed (`M::up_with_hook`).
+  4. **Typed text is parsed, never passed to FTS5** (`search_query.rs`): every term becomes a quoted string, quotes doubled; only `from:` `to:` `subject:` are recognized.
+  5. **Searches cover all mail except Spam and Trash**, in the chosen account scope, in three orders (best match, newest, oldest). Newest and oldest page by keyset; best match by offset and stops at 500 results.
+  6. **Excerpts and highlights are built in Rust** (`excerpt.rs`), because SQLite's `snippet()` is unreliable with a trigram tokenizer. The marks are two private-use characters; the page turns them into `<mark>` elements; no HTML comes from the database.
+  7. **Only bodies of opened messages are searchable in full**; header text and the Gmail snippet cover every synced message. The UI says how much is covered (`coverage`).
+- **Rejected:** typo tolerance (the user chose substring matching; can be added later); downloading bodies for search; searching Gmail itself; a word-based index plus a separate substring index.
+- **Consequences:** the index is about 5 times the size of the indexed text (measured about 11 KB per opened message, 0.75 KB per message for headers); ranking by `bm25` over trigrams is less sharp than word-based ranking (column weights make subject and sender matches win); Chinese and Japanese words of 1 or 2 characters cannot be searched (KI-22).
+- **Where:** `src-tauri/src/{text,search_query,excerpt}.rs`, `db.rs` (schema V4, `search_messages`, `search_coverage`), `mail.rs` (`messages_search`), `src/lib/{SearchBox.svelte,excerpt.ts,debounce.ts,shortcuts.ts,searchStatus.ts}`.

@@ -3,7 +3,7 @@
 A local-first email client for Linux and Android, built with Tauri (Rust) and SvelteKit.
 Gmail first, Fastmail (JMAP) later. Design notes are in [PLAN.md](PLAN.md). Architecture, schema, data flow and decisions are in [docs/](docs/README.md).
 
-Status: early development. On Linux you can sign in with one or more Gmail accounts, sync message headers into a local SQLite database, browse them in a list (all accounts together, or one account), and open a message in a reading pane next to the list. The first time you open a message its body is downloaded and stored; after that it opens offline. HTML mail is sanitized and shown in a sandbox with remote images blocked until you press Load images. Not yet: attachment download, `cid:` images, search, actions.
+Status: early development. On Linux you can sign in with one or more Gmail accounts, sync message headers into a local SQLite database, browse them in a list (all accounts together, or one account), and open a message in a reading pane next to the list. The first time you open a message its body is downloaded and stored; after that it opens offline. HTML mail is sanitized and shown in a sandbox with remote images blocked until you press Load images. You can search all stored mail (pieces of words, accents and case ignored, `from:` `to:` `subject:` filters, best match, newest or oldest first); full text covers the messages you opened. Not yet: attachment download, `cid:` images, actions.
 
 ## Gmail setup (bring your own Google credentials)
 

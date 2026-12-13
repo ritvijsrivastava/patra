@@ -2,7 +2,7 @@
 
 Where to look, and how to keep these files true.
 
-Status of the code these docs describe: Gmail sign-in and read-only sync of labels and headers into SQLite (Phase 2), plus multi-account with a unified view and an offline-safe start (both run by hand against real Gmail), and Phase 3: opening a message (body downloaded on first open, stored, readable offline), HTML sanitizing, a sandboxed reading pane with images blocked until asked, and a strict CSP. Phase 3 passed automated tests (Rust, frontend helpers, a real-browser check of the iframe in Chromium) and the user ran it in the built app and reported it working. No search, actions or attachment download yet.
+Status of the code these docs describe: Gmail sign-in and read-only sync of labels and headers into SQLite (Phase 2), plus multi-account with a unified view and an offline-safe start (both run by hand against real Gmail), and Phase 3: opening a message (body downloaded on first open, stored, readable offline), HTML sanitizing, a sandboxed reading pane with images blocked until asked, and a strict CSP. Phase 3 passed automated tests (Rust, frontend helpers, a real-browser check of the iframe in Chromium) and the user ran it in the built app and reported it working. Phase 4: search (a trigram full-text index over headers and opened bodies, a search box with three sort orders and highlighted excerpts), tested by automated tests and a Chromium run of the UI, but not yet by hand in the built app. No actions or attachment download yet.
 
 ## Index
 

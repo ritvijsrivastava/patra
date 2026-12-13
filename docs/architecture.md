@@ -45,7 +45,7 @@ Only the Rust side talks to the network. The WebView never calls Google.
 flowchart TB
     subgraph webview[WebView: src/]
         page[routes/+page.svelte<br/>composes the parts]
-        comps[lib/ AccountBar, SyncBar, Mailbox,<br/>MessageList, MessagePane, OfflineBanner]
+        comps[lib/ AccountBar, SyncBar, SearchBox, Mailbox,<br/>MessageList, MessagePane, OfflineBanner]
         doc[lib/messageDocument.ts<br/>iframe page, link messages]
         state[lib/app.svelte.ts<br/>shared state and actions]
         apits[lib/api.ts<br/>typed invoke and listen]
@@ -54,8 +54,9 @@ flowchart TB
     subgraph rust[Rust process: src-tauri/src/]
         lib[lib.rs<br/>run, setup, handler table]
         cmds[gmail/mod.rs<br/>accounts_list, gmail_refresh,<br/>gmail_login, gmail_sync, gmail_logout<br/>Error, AccountView]
-        mail[mail.rs<br/>messages_list, message_get]
+        mail[mail.rs<br/>messages_list, messages_search, message_get]
         links[links.rs<br/>open_link]
+        srch[search_query.rs, excerpt.rs, text.rs<br/>typed text to FTS5 query, excerpts, plain text]
         san[sanitize.rs, sanitize_css.rs<br/>mail HTML to safe HTML]
         mime[gmail/mime.rs<br/>MIME parts to bodies]
         sess[gmail/session.rs<br/>Sessions, AccountLocks, LoginLock]
@@ -83,6 +84,8 @@ flowchart TB
     cmds --> cfg
     cmds --> db
     mail --> db
+    mail --> srch
+    db --> srch
     mail --> folder
     mail -- "first open only" --> cmds
     cmds --> san
@@ -104,6 +107,8 @@ flowchart TB
 | `lib.rs` | Build the app, open the DB, manage shared state, register commands | Everything at wiring level |
 | `gmail/mod.rs` | Commands the UI calls for accounts and sync; session setup; error and view types | Tauri, `Db`, `Api`, `sync`, `session` |
 | `mail.rs` | Read side: message lists and opened messages from SQLite; asks `gmail::download_body` only for a message never opened | `Db`, `Folder`, `gmail` |
+| `search_query.rs`, `excerpt.rs`, `text.rs` | Search helpers, pure: parse the typed text and build a safe FTS5 query; build the excerpt with marked matches; plain text from stored HTML for the index | `unicode-normalization`, `sanitize` (tag scanner) |
+| `lib/SearchBox.svelte`, `lib/excerpt.ts`, `lib/searchStatus.ts`, `lib/shortcuts.ts`, `lib/debounce.ts` | The search UI and its pure helpers | `app`, `api` |
 | `links.rs` | Opens `http`, `https`, `mailto` links in the system browser | `url` |
 | `sanitize.rs`, `sanitize_css.rs` | Turn untrusted mail HTML into safe HTML (allow-list, CSS filter, remote images blocked). Pure | `ammonia`, `cssparser` |
 | `gmail/mime.rs` | Read Gmail's part tree into bodies and attachments. Pure | `base64`, `encoding_rs` |
@@ -165,6 +170,7 @@ flowchart LR
 | Secrets | `keyring-core` + Secret Service (Linux) | Tokens never touch disk (ADR-017) |
 | Parallel fetch | `futures-util` (`buffer_unordered`, `join_all`) | Bounded concurrency, parallel accounts (ADR-011, ADR-028) |
 | Logging | `log` + `tauri-plugin-log` | Terminal and file |
+| Search | SQLite FTS5 with the `trigram` tokenizer; `unicode-normalization` for folding accents in excerpts | Substring matching, fast, case and accents ignored (ADR-036) |
 | Mail HTML | `ammonia` (allow-list sanitizer), `cssparser` (inline CSS), `encoding_rs` (charsets) | Sanitize in Rust once, store only the safe result (ADR-035) |
 | Frontend tooling | Prettier (`prettier-plugin-svelte`), Node's built-in test runner, `svelte-check` | `npm run format`, `npm test`, `npm run check` |
 

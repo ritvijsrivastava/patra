@@ -77,7 +77,7 @@ sync_state(
 - Remote deletions are hard-deleted locally during reconcile.
 - Indexes are declared by hand. Without foreign keys nothing creates them implicitly.
 - Not in Phase 2, added by a new migration when needed: `accounts.sync_window_days` (sync window setting), `message_search` FTS5 (Phase 4). Done in Phase 3 (schema V3): `message_bodies` and `attachments` (metadata); `messages.body_state` was not needed, a body row is the state.
-- FTS5 tokenizer (Phase 4): `unicode61`, diacritics removed, prefix indexes. No trigram for now.
+- FTS5 tokenizer (Phase 4): changed to `trigram` (substring matching, case and accents ignored) at the user's request; terms under 3 characters are ignored. See ADR-036 (this line used to say `unicode61`, no trigram).
 - Attachments are never stored locally. Fetch on demand.
 
 ### Integrity rules (replace foreign keys)
@@ -199,7 +199,7 @@ Header fetching:
    5. Labels sync and initial header sync with resume. (half a day to 1 day)
    6. Incremental sync via `history.list`, reconcile on 404. (half a day)
 3. DONE (tested by the user in the built app). Reading: message view, bodies, sanitized HTML, images blocked, strict CSP. See docs/plans/phase-3-message-view.md and ADR-035. Originally: message view, bodies, sanitized HTML, images blocked. (3 to 4 days) The read-only message list (flat, unified or per account, paged) was pulled forward earlier; rows were not clickable.
-4. Search: bodies in window, FTS5 index, search box. (2 days)
+4. DONE (needs a manual test of the built app). Search: FTS5 trigram index over header text and opened bodies, search box, three orders, excerpts. See docs/plans/phase-4-search.md and ADR-036. Originally: bodies in window, FTS5 index, search box. (2 days)
 
 Estimates assume one developer working full days.
 

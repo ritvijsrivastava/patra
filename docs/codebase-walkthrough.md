@@ -2141,7 +2141,7 @@ The frontend has unit tests only for pure helpers (`src/lib/*.test.ts`); compone
 ## 12. Not built yet (from ../PLAN.md)
 
 - Done after this walkthrough was written (Phase 3): opening a message, body download, HTML sanitizing, the reading pane, the CSP. They are described in [low-level-design.md](low-level-design.md) sections 13b to 13e and 16, [data-flow.md](data-flow.md) section 10b and ADR-035 in [decisions.md](decisions.md), not line by line here. The sections above predate them.
-- Search with FTS5 (Phase 4).
+- Done after this walkthrough was written (Phase 4): search (the index, query parser, excerpts, the search box). See [low-level-design.md](low-level-design.md) sections 13f to 13h and 16, [data-flow.md](data-flow.md) section 10c and ADR-036.
 - Actions (archive, delete, star, mark read), compose and send.
 - Android OAuth and keystore (`secrets::init` errors on non-Linux).
 - Fastmail JMAP and a provider trait.
