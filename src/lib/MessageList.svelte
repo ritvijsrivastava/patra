@@ -67,12 +67,7 @@
           >
             <span class="top">
               <span class="from">{row.from_name ?? row.from_addr ?? "(unknown sender)"}</span>
-              <span class="when">
-                {#if row.has_body}
-                  <span class="saved" title="Stored on this device: readable offline">Saved</span>
-                {/if}
-                <span class="date">{when(row.date)}</span>
-              </span>
+              <span class="date">{when(row.date)}</span>
             </span>
             <span class="subject">
               {#if row.is_starred}<span class="star" aria-label="starred">★</span>{/if}
@@ -133,12 +128,6 @@
   .account {
     display: block;
   }
-  .when {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 0.5rem;
-    flex-shrink: 0;
-  }
   .unread .from,
   .unread .subject {
     font-weight: 700;
@@ -148,13 +137,6 @@
   .account {
     font-size: 0.8rem;
     color: #666;
-  }
-  .saved {
-    font-size: 0.7rem;
-    color: #2d6a3e;
-    border: 1px solid #b7d9c1;
-    border-radius: 999px;
-    padding: 0 0.4rem;
   }
   .snippet {
     white-space: nowrap;

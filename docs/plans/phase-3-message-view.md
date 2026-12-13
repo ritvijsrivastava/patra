@@ -156,7 +156,7 @@ This is the most security-sensitive piece in the app. Tests are written before t
 |---|---|
 | `api.ts` | `messageGet(id): Promise<MessageView>`, plus the type (mirrors Rust, snake_case like the others) |
 | `app.svelte.ts` | `openMessage(id)`, `closeMessage()`, state `selectedId`, `current: MessageView | null`, `messageLoading`, `messageError`, `loadImages` (per message, reset on open). A stale response (user clicked another row meanwhile) is dropped by comparing ids |
-| `MessageList.svelte` | Rows become `<button>` items (keyboard reachable, Enter opens, arrow keys move). The selected row is highlighted. Unread style stays. A small "offline" marker on rows whose body is stored (see 6a) |
+| `MessageList.svelte` | Rows become `<button>` items (keyboard reachable, Enter opens, arrow keys move). The selected row is highlighted. Unread style stays. (A marker on stored rows was dropped, see 6a.) |
 | `MessageView.svelte` (new) | Header block (subject, from, to, cc, date, account in unified mode), attachment list (names, sizes, no download yet), body, "Back" |
 | Body rendering | Sanitized HTML inside a **sandboxed iframe** `srcdoc` with `sandbox=""` (no scripts, no same-origin) and its own CSP meta. Defence in depth on top of ammonia: a sanitizer bug alone must not be enough to run script. Plain text: `<pre>` with wrapping, links not auto-linked in v1 |
 | Links | Click in the iframe is intercepted; the parent opens the URL with the system browser. This needs the Tauri opener (`open_browser` already exists in Rust; add a small command `open_link(url)` that allows only http/https/mailto) |
@@ -166,7 +166,7 @@ This is the most security-sensitive piece in the app. Tests are written before t
 
 - Wide window (about 900 px and up): list on the left (fixed width, scrolls on its own), reading pane on the right, empty-state text "Select a message" when nothing is open.
 - Narrow window: single column. Selecting a row shows the pane full width with a **Back** button. One CSS media query plus the same `selectedId` state; no second code path.
-- Offline availability (decision 4): `messages_list` rows get `has_body: bool` (a `LEFT JOIN` on `message_bodies`, covered by its primary key, no new index). The list shows a small marker so you can see what is readable offline. A stored body is never refetched; it lives until the message is deleted (sync deletion or sign-out). Unified view and per-account view both use the same field.
+- Offline availability (decision 4): `messages_list` rows get `has_body: bool` (a `LEFT JOIN` on `message_bodies`, covered by its primary key, no new index). **Changed after the first build: the list shows no marker** (you asked for none); the field is kept for a later use. A stored body is never refetched; it lives until the message is deleted (sync deletion or sign-out). Unified view and per-account view both use the same field.
 - Opening a stored message makes no network call (test in step 4).
 
 ## 7. CSP (closes KI-12)
@@ -197,7 +197,7 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 | 1 | Layout | List plus reading pane; single column with Back when narrow (6a) |
 | 2 | Remote images | Blocked by default, per-message "Load images" button, not saved (5b) |
 | 3 | CSS | Sanitized subset: `style=` attributes through an allow-list; `<style>` blocks dropped in v1 (5a) |
-| 4 | Prefetch | On click only; once fetched it is stored and readable offline, shown by a list marker (6a) |
+| 4 | Prefetch | On click only; once fetched it is stored and readable offline (no list marker, changed after the first build) |
 | 5 | New crates | OK: `ammonia`, `encoding_rs`, `cssparser`. One online `cargo fetch` at the start of step 1 |
 
 Deferred until after Phase 3 (your decision; tracked as KI-18 and KI-19 in known-issues.md):
