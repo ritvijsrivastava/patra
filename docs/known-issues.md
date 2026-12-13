@@ -12,6 +12,8 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-15 | Low | A very slow network can be reported as offline |
 | KI-16 | Low | Page-token rejection is detected by "HTTP 400 on a request with a token" (UNVERIFIED) |
 | KI-17 | Low | One early "Sign in again" right after revoking ended with a token Google rejected (not reproduced) |
+| KI-18 | Low | `<style>` blocks in HTML mail are dropped, so some newsletters look plain (planned for after Phase 3) |
+| KI-19 | Low | Links in plain-text mail are not clickable (planned for after Phase 3) |
 
 ## KI-10
 **Android and non-Linux sign-in not implemented.** `secrets::init` returns an error off Linux; `open_browser` does nothing off Linux; Android OAuth approach is open (ADR-027).
@@ -30,6 +32,12 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 
 ## KI-17
 **One early "Sign in again" right after revoking ended with a token Google rejected (not reproduced).** During the first manual test of KI-14 the keystore entry was rewritten (08:52:27 UTC) but there was no "signed in account" log line, and Google then answered `invalid_grant: Token has been expired or revoked.` for the stored token. Checked and ruled out: keystore reads and overwrites (also across processes), the DB flag logic, network. A second attempt a few minutes later worked, and so did every later attempt. Suspected: Google's revoke had not fully taken effect when the new consent was granted (UNVERIFIED). Logging added (`1531788`) so a repeat leaves a trace. If it happens again: look in `patra.log` for `sign-in failed`, `new sign-in saved`, and Google's `invalid_grant` reason.
+
+## KI-18
+**`<style>` blocks in HTML mail are dropped.** Only `style=` attributes are kept, filtered by an allow-list (plan section 5a). Mail that relies on `<style>` looks plainer. Not built yet: Phase 3 is not started. Planned follow-up: parse the blocks and inline the safe rules into elements. Decided to do this after Phase 3.
+
+## KI-19
+**Links in plain-text mail are not clickable.** Plain text is shown in a `<pre>`. Planned follow-up: turn `http`/`https` URLs into links opened in the system browser. Decided to do this after Phase 3.
 
 ---
 

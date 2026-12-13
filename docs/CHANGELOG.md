@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Deferred two Phase 3 extras to after Phase 3: <style> blocks (KI-18) and links in plain-text mail (KI-19).
 - 2026-12-13: Phase 3 plan updated with decisions (two-pane layout, Load images button, CSS subset, offline after first open). Still plan only.
 - 2026-12-13: Added docs/plans/phase-3-message-view.md (plan only, no code).
 - 2026-12-13: KI-15 mostly fixed: 10 s connect timeout (CONNECT_TIMEOUT) so an unreachable network is reported as offline after 10 s, not 30 s; request timeout stays 30 s. KI-15 stays open only for the slow-network-looks-offline caveat. 89 tests.
