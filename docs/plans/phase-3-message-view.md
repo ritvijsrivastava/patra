@@ -10,7 +10,7 @@ Status: **IN PROGRESS. Backend done (steps 1 to 4). Frontend (5), CSP (6) and fi
 | 3 migration V3, DB | Done | `20e09a8` |
 | 4 `fetch_full`, `message_get` | Done | `787ef66` |
 | 5 frontend | Done (this commit). Deviation: see below | see git log |
-| 6 CSP | Not started | |
+| 6 CSP | Done (this commit); needs your manual test of the built app | see git log |
 | 7 final docs | Not started | |
 
 Decisions taken at step 5:
@@ -170,6 +170,8 @@ This is the most security-sensitive piece in the app. Tests are written before t
 - Opening a stored message makes no network call (test in step 4).
 
 ## 7. CSP (closes KI-12)
+
+> **As built** (differs from the first draft below, see the deviation note under Status): `default-src 'self'; script-src 'self' '<hash of the link script>'; style-src 'self' 'unsafe-inline'; img-src 'self' data: http: https:; connect-src ipc: http://ipc.localhost; frame-src about:; object-src 'none'; base-uri 'none'; form-action 'none'`. The CSP applies to the built app only, not to `tauri dev`. See ADR-035 and security.md.
 
 In `tauri.conf.json`, first version (to be tightened while testing):
 

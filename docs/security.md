@@ -45,23 +45,27 @@ How secrets and mail data are handled today, and what is planned. Reasons: [deci
 
 | Gap | Impact | Plan |
 |---|---|---|
-| `tauri.conf.json` has `"csp": null` | The app page has no Content Security Policy. Today the UI renders only trusted text, so low risk. Must be fixed before rendering mail. | Set a strict CSP in Phase 3. |
 | SQLite database not encrypted | Anyone with file access can read headers and snippets | Not planned; rely on disk encryption. Document if that changes. |
 | Keystore only on Linux | No secure storage on Android, macOS, Windows | Needed before Android works. |
 | A wrong-account sign-in leaves an unused grant at Google | The user authorized Patra for the other account; nothing is stored locally, but the grant remains until removed in their Google account settings | Accepted (ADR-034). |
 | `google_client.json` permissions are advice only | A world-readable file leaks the client secret | Could check permissions at load. |
 | `open_browser` uses `xdg-open` with the URL as an argument (no shell) | No injection, since arguments are not shell-parsed | none |
 
-## 6. Rendering mail (planned, ADR-025)
+## 6. Rendering mail (ADR-035)
 
-Not built. Intended design:
+Layers, outermost first. Each one alone would stop most attacks; all of them are in place:
 
-1. Store raw HTML. Sanitize at render time with `ammonia`.
-2. Render in a sandboxed iframe: `srcdoc`, `sandbox` without `allow-scripts`, CSP `default-src 'none'`, `style-src 'unsafe-inline'`.
-3. Block remote images by default (tracking pixels). Per-sender "always load" allow list.
-4. Links open in the system browser. Show the real URL if it differs from the link text.
-5. `cid:` images resolved locally from attachments.
-6. Plain-text fallback when sanitizing fails or HTML is empty.
+1. **Sanitizer** (Rust, when the body is downloaded). `ammonia` allow-list: no `script`, `style`, `iframe`, `object`, `embed`, `form`, `noscript`, `template`, `title`; links only `http`, `https`, `mailto`; images only `data:` rasters or remote ones that are blocked; inline `style` attributes through `sanitize_css` (no `url()`, no functions but colours, a short property list). Only the sanitized HTML is stored.
+2. **Iframe sandbox.** `sandbox="allow-scripts"` without `allow-same-origin`: the page has an opaque origin and cannot reach the app. No popups, no top navigation, no forms. `referrerpolicy="no-referrer"`.
+3. **Page CSP** (meta tag in the iframe document): `default-src 'none'`, images from `data:` only until the user presses **Load images**, inline styles, one script pinned by hash, `base-uri` and `form-action` `'none'`.
+4. **App CSP** (`tauri.conf.json`): `default-src 'self'`, `script-src 'self'` plus the one hash, no `unsafe-eval`, `object-src 'none'`, `frame-src about:`, IPC only. `img-src` allows `http:` and `https:` because the iframe inherits it (needed for **Load images**).
+5. **Links.** The pinned script posts `{type, url}` to the parent; the app checks `event.source` and the message shape; Rust `open_link` re-checks the scheme and length. Nothing in the iframe can navigate.
+6. **Remote images** are blocked by default (tracking pixels). **Load images** is per message, in memory, and tells the user the sender can see the message was opened. Disabled offline.
+7. Not done: `cid:` images (shown as blocked/missing), `<style>` blocks (KI-18), clickable links in plain text (KI-19), a per-sender allow list, showing the real URL when it differs from the link text.
+
+Checked in a real browser (Chromium 158, throwaway harness, not in the repo): hostile markup that bypasses the sanitizer (script, `onerror`, `@import`, CSS `url()`) did not run or load anything while images were blocked; a link click reached the app as a message from the iframe; inline colours applied under the inherited CSP. Not checked: WebKitGTK, the engine Tauri uses on Linux.
+
+**The CSP only applies to the built app.** Tauri adds it to assets it serves itself; `tauri dev` loads the page from Vite, so it is not enforced there (UNVERIFIED, from reading Tauri's source). Test it with `npm run tauri build -- --no-bundle` and run `src-tauri/target/release/patra`.
 
 ## 7. Data deletion
 

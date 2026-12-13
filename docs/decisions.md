@@ -32,7 +32,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-022 | Single account in the UI (`first_account`) | Superseded by ADR-028 |
 | ADR-023 | Library crate plus stub `main.rs` | Accepted |
 | ADR-024 | Tests use a fake Gmail server and unresolvable base URLs | Accepted |
-| ADR-025 | Render mail: sanitize, sandboxed iframe, images blocked | Planned |
+| ADR-025 | Render mail: sanitize, sandboxed iframe, images blocked | Superseded by ADR-035 |
 | ADR-026 | Bodies: window and attachments on demand | Planned |
 | ADR-027 | Android: foreground sync first, OAuth approach open | Open |
 | ADR-028 | Multi-account with a unified scope | Accepted |
@@ -42,6 +42,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-032 | Minimal read-only message list pulled forward from Phase 3 | Accepted |
 | ADR-033 | Spam and Trash are kept once the user started syncing them | Accepted |
 | ADR-034 | "Sign in again" verifies the account that signs in | Accepted |
+| ADR-035 | Rendering mail: sanitize on write, sandboxed iframe with one pinned script, strict app CSP | Accepted |
 
 ---
 
@@ -182,7 +183,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 - **Decision:** `test_support::serve` runs a local TCP server with a handler closure. In test builds `BASE` is `http://gmail.invalid/...` and `REVOKE_URL` is `http://oauth.invalid/revoke`; tests must call `for_test(base)` to point at the fake.
 - **Why:** A test that forgets the fake fails instead of spending quota or touching a real account.
 
-## ADR-025: Render mail: sanitize, sandboxed iframe, images blocked (Planned)
+## ADR-025: Render mail: sanitize, sandboxed iframe, images blocked (Superseded by ADR-035)
 - Store raw HTML. Sanitize at render time with `ammonia`.
 - Render in a sandboxed iframe (`srcdoc`, `sandbox` without `allow-scripts`), CSP `default-src 'none'`, `style-src 'unsafe-inline'`.
 - Remote images blocked by default, per-sender allow list. Links open in the system browser and show the real URL if it differs from the text. `cid:` images resolved locally. Plain-text fallback.
@@ -190,7 +191,7 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 ## ADR-026: Bodies: window and attachments on demand (Planned)
 - Sync window configurable per account (default about 6 months on Android, all on desktop). Headers always sync; bodies only inside the window.
 - Attachments never stored locally; fetched on demand.
-- Future tables: `message_bodies`, `message_search` (FTS5, `unicode61`, diacritics removed, prefix indexes), `attachments` (metadata). Future columns: `accounts.sync_window_days`, `messages.body_state`.
+- Update (Phase 3): `message_bodies` and `attachments` (metadata) exist since schema V3; the `messages.body_state` column was not added (a body row is the state). Still future: `message_search` (FTS5, `unicode61`, diacritics removed, prefix indexes), `attachments` (metadata). Future columns: `accounts.sync_window_days`, `messages.body_state`.
 
 ## ADR-027: Android: foreground sync first, OAuth approach open (Open)
 - v1: sync on app open and in the foreground only. Later: WorkManager polling (15 minute minimum) and notifications via a custom Tauri Kotlin plugin. Gmail push is out (needs Pub/Sub); revisit with JMAP EventSource.
@@ -254,3 +255,15 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 - **Wrong token is not revoked.** It exists only in memory and is dropped. Revoking at Google might revoke the whole grant for that user and client, which could break an account already added with that email (UNVERIFIED how Google scopes it). An unused grant at Google is harmless; the user can remove it in their Google account settings.
 - **Why a pure check function:** `gmail_login` needs an `AppHandle`, the browser, and Google, so it cannot be unit tested. `check_signed_in_as` and `auth_url` are tested directly.
 - **Where:** `gmail/oauth.rs` (`auth_url`), `gmail/mod.rs` (`check_signed_in_as`, `gmail_login`, `Error::WrongAccount`), `src/lib/app.svelte.ts` (`signInAgain`), `src/lib/AccountBar.svelte`.
+
+## ADR-035: Rendering mail: sanitize on write, sandboxed iframe with one pinned script, strict app CSP
+- **Context:** Phase 3 shows mail HTML, which is hostile input. Supersedes ADR-025, which planned sanitizing at render time, a script-less sandbox, and a per-sender image allow list.
+- **Decision:**
+  1. **Sanitize once, when the body is downloaded** (`sanitize.rs`, `ammonia` allow-list, plus the CSS filter in `sanitize_css.rs`), and store only the sanitized HTML. The raw HTML is never stored, so it is never one bug away from being shown. Cost: a better sanitizer later does not improve old rows. A later migration can delete the rows to force a download.
+  2. **Remote images are blocked by default.** The sanitizer renames a remote image's `src` to `data-patra-src`. A per-message **Load images** button turns them back (in memory, never saved) and widens the iframe's CSP for that message. No per-sender list yet.
+  3. **Display in an iframe**: `srcdoc`, `sandbox="allow-scripts"` (no `allow-same-origin`, popups or top navigation), `referrerpolicy="no-referrer"`, its own CSP (`default-src 'none'`, images only from `data:` until asked, inline styles, one script pinned by SHA-256 hash). That script only reports link clicks to the app with `postMessage`; the app accepts the message only from the iframe's window, and Rust opens only `http`, `https` and `mailto` (`open_link`). The sandbox differs from ADR-025 (no scripts) because a script-less page cannot report clicks. The mail itself still cannot run script: the sanitizer removes it and the page CSP allows only the hash.
+  4. **The app CSP** (`tauri.conf.json`) is strict and also lists the link script's hash in `script-src` and `http:`/`https:` in `img-src`. Reason, found in Chromium: an `srcdoc` page obeys the CSP of the page that contains it, so without these two entries the link script is blocked and **Load images** loads nothing. The app page itself still renders no remote content.
+  5. Plain-text mail goes in a `<pre>` (text interpolation, no iframe). Links in it are not clickable yet (KI-19). `<style>` blocks are dropped (KI-18).
+- **Rejected:** keeping the raw HTML to re-sanitize later (more risk, more space); a sandbox with no scripts (cannot open links); a client-side sanitizer (Safari-class engines lack the Sanitizer API; WebKitGTK is one).
+- **Consequences:** `tauri.conf.json` and `LINK_SCRIPT_HASH` in `messageDocument.ts` must change together (`csp.test.ts` fails if they differ). If an inline `<style>` ever appears in the built `index.html`, Tauri adds a style nonce and `'unsafe-inline'` stops applying, which would also strip message colours; the fix is `dangerousDisableAssetCspModification: ["style-src"]`.
+- **Where:** `src-tauri/src/{sanitize,sanitize_css,links}.rs`, `gmail/mime.rs`, `src/lib/{messageDocument,MessagePane,Mailbox}`, `tauri.conf.json`.

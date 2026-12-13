@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Phase 3 step 6: strict CSP in tauri.conf.json (closes KI-12), guarded by src/lib/csp.test.ts. ADR-035 (supersedes ADR-025). The CSP applies to the built app, not tauri dev.
 - 2026-12-13: Phase 3 step 5: reading pane. Two-pane layout (container query), clickable rows with roving focus, MessagePane with sandboxed iframe, Load images, attachments, link clicks via open_link; frontend unit tests (npm test, 19) for the iframe page builder and helpers; added @types/node. Found in Chromium: the app CSP must also allow the link script hash and web images (applied in step 6).
 - 2026-12-13: Added Prettier (prettier, prettier-plugin-svelte; print width 100) with npm run format and format:check; formatted the 4 frontend files that differed by a few lines. Documented fmt and clippy commands.
 - 2026-12-13: Phase 3 step 5a: added src-tauri/src/links.rs and the open_link command (http, https, mailto only; Linux). gmail::open_browser now uses it. 191 tests.
