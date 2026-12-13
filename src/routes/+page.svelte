@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { app } from "../lib/app.svelte";
   import AccountBar from "../lib/AccountBar.svelte";
-  import MessageList from "../lib/MessageList.svelte";
+  import Mailbox from "../lib/Mailbox.svelte";
   import OfflineBanner from "../lib/OfflineBanner.svelte";
   import SyncBar from "../lib/SyncBar.svelte";
 
@@ -39,7 +39,7 @@
   {:else}
     <AccountBar />
     <SyncBar />
-    <MessageList />
+    <Mailbox />
   {/if}
 
   {#if app.authUrl}
@@ -53,7 +53,7 @@
   main {
     font-family: system-ui, sans-serif;
     padding: 2rem;
-    max-width: 52rem;
+    max-width: 90rem;
   }
   textarea {
     width: 100%;

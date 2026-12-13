@@ -54,7 +54,16 @@ class App {
   /** Per-account results of the last sync. */
   reports = $state<api.SyncReport[]>([]);
 
+  /** The message open in the reading pane, or `null`. */
+  selectedId = $state<number | null>(null);
+  current = $state<api.MessageView | null>(null);
+  messageLoading = $state(false);
+  messageError = $state<api.AppError | null>(null);
+  /** Remote images were allowed for the open message. Not saved: reset for every message. */
+  loadImages = $state(false);
+
   #listSeq = 0;
+  #messageSeq = 0;
 
   /** The accounts the current scope covers. */
   inScope = $derived(
@@ -197,6 +206,7 @@ class App {
   }
 
   setScope(scope: Scope) {
+    this.closeMessage();
     this.scope = scope;
     saveScope(scope);
     this.reports = [];
@@ -204,9 +214,58 @@ class App {
   }
 
   setFolder(id: string) {
+    this.closeMessage();
     this.folderId = id;
     this.reports = [];
     void this.reloadList();
+  }
+
+  /**
+   * Opens a message in the reading pane. A message opened before needs no connection; the first
+   * time it is downloaded. A newer click replaces an older one that is still loading.
+   */
+  async openMessage(id: number) {
+    if (id === this.selectedId && this.current) return;
+    const seq = ++this.#messageSeq;
+    this.selectedId = id;
+    this.current = null;
+    this.messageError = null;
+    this.loadImages = false;
+    this.messageLoading = true;
+    try {
+      const view = await api.getMessage(id);
+      if (seq !== this.#messageSeq) return;
+      this.current = view;
+      const row = this.rows.find((r) => r.id === id);
+      if (row) row.has_body = true; // it can be read offline from now on
+    } catch (e) {
+      if (seq !== this.#messageSeq) return;
+      const error = api.toAppError(e);
+      if (error.kind === "offline") this.offline = true;
+      if (error.kind === "needs_login") void this.loadAccounts(); // shows "sign in needed"
+      this.messageError = error;
+    } finally {
+      if (seq === this.#messageSeq) this.messageLoading = false;
+    }
+  }
+
+  /** Closes the reading pane. */
+  closeMessage() {
+    this.#messageSeq++; // drop a download that is still running
+    this.selectedId = null;
+    this.current = null;
+    this.messageError = null;
+    this.messageLoading = false;
+    this.loadImages = false;
+  }
+
+  /** Opens a link from the message in the system browser. */
+  async openLink(url: string) {
+    try {
+      await api.openLink(url);
+    } catch (e) {
+      this.fail(e);
+    }
   }
 
   /** Accounts whose sign-in must be renewed. Unified sync skips them. */
@@ -264,6 +323,7 @@ class App {
   async removeAccount(id: number) {
     await this.#run("logout", async () => {
       await api.logout(id);
+      if (this.current?.header.account_id === id) this.closeMessage();
       this.#clearReport(id);
       if (this.scope === id) {
         this.scope = "all";

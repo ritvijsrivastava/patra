@@ -9,15 +9,15 @@ Status: **IN PROGRESS. Backend done (steps 1 to 4). Frontend (5), CSP (6) and fi
 | 2 MIME parser | Done | `0bd24f5` |
 | 3 migration V3, DB | Done | `20e09a8` |
 | 4 `fetch_full`, `message_get` | Done | `787ef66` |
-| 5 frontend | Paused: two questions open (see below) | |
+| 5 frontend | Done (this commit). Deviation: see below | see git log |
 | 6 CSP | Not started | |
 | 7 final docs | Not started | |
 
-Open before step 5:
-1. **Links inside the message.** Section 6 asks for `sandbox=""` (no scripts) and also for link clicks to be intercepted. A sandbox with no scripts cannot report clicks to the app. Options: (A) `sandbox="allow-scripts"` with an iframe CSP that only runs one hash-pinned script of ours, which reports link clicks with `postMessage`; (B) links not clickable in v1.
-2. **TS/Svelte formatter.** None is installed. The existing code matches Prettier at print width 100 (checked with a throwaway `npx` install). Options: add `prettier` and `prettier-plugin-svelte` as dev dependencies with a `.prettierrc`, or keep formatting by hand with `svelte-check` only.
+Decisions taken at step 5:
+1. **Links inside the message: option A.** `sandbox="allow-scripts"` with a hash-pinned script that reports clicks; Rust opens only `http`, `https` and `mailto`.
+2. **Formatter: Prettier added** (`prettier`, `prettier-plugin-svelte`, print width 100). Also added `@types/node` (for the frontend unit tests, which use Node's built-in runner) and an `npm test` script.
 
-Closes: KI-12 (no CSP). Unblocks: search (Phase 4), actions (mark read, archive, reply).
+Deviation found in a real browser (Chromium 158): an `srcdoc` iframe also obeys the CSP of the app page, so the CSP in section 7 must change: `script-src` must also list the hash of the link script, and `img-src` must allow `http:` and `https:` (otherwise **Load images** loads nothing). The page of the app itself still never renders remote images. Step 6 applies this.
 
 ## 0. Goal and scope
 

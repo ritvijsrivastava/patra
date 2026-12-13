@@ -6,7 +6,7 @@
 cd src-tauri && cargo test
 ```
 
-Frontend type check: `npm run check`. There are no frontend tests.
+Frontend: `npm run check` (types and Svelte checks), `npm test` (Node's built-in test runner on `src/lib/*.test.ts`, no extra packages; TypeScript is run by Node's type stripping, Node 22.18+), `npm run format:check` (Prettier).
 
 Safety: no test reaches Google. In test builds `api.rs::BASE` is `http://gmail.invalid/...` and `oauth.rs::REVOKE_URL` is `http://oauth.invalid/revoke`. A test that forgets to point at the fake server fails on DNS instead of using quota (ADR-024).
 
@@ -40,6 +40,8 @@ Pattern for a sync test (`sync.rs`):
 | `sanitize_css.rs` | 37 tests: every kept property with normalized output; color functions; font families and quoting; `!important`; `url()` in any spelling (case, escapes, comments, `image-set`); properties outside the list (`position`, `float`, `z-index`, `background*`, `border-image`, `filter`, `animation`, custom properties); `display` limited; non-color functions (`calc`, `var`, `expression`, `attr`) rejected; sizes over 2000 and units outside the list dropped; bad hex colors; malformed input (empty declarations, unterminated strings, stray braces, comments); a 1 MB value, an 8 KB+ attribute and a 32+ token value dropped. Checked by mutation (allow `position`, no number bound, accept any function). |
 | `gmail/mime.rs` | 29 tests: plain, HTML, alternative, mixed, nested, several text parts joined; attachments (names, fallback name, size, id), inline images with `Content-ID`; attached messages not read as body; empty and calendar parts; bodies too large for Gmail to inline; charsets (ISO-8859-1, Shift_JIS, unknown, wrong, BOM); padded and unpadded base64url; invalid base64; non-ASCII data; size cap (cut, shared across parts, exact fit); depth cap; attachment cap; case-insensitive names; the wire JSON. Checked by mutation (rfc822, charset, cut flag, depth, size cap). |
 | `links.rs` | Web and mail links accepted (case, spaces); `javascript:`, `data:`, `file:`, `ftp:`, `tel:`, `about:`, relative, option-like (`--help`), empty refused; long links refused; extra slashes normalized. Checked by mutation (allowing `javascript`/`file`). |
+| `lib/messageDocument.ts` (`npm test`) | The link script: has the hash the CSP lists, cannot end its script element, reports a clicked link and prevents navigation, ignores other clicks (run against a fake page). `documentCsp`: default deny, data images only, pinned script, no eval, web images only when asked. `restoreRemoteImages`: http and https only, other schemes untouched. `buildDocument`: policy before the mail, one script, images blocked by default and restored on request. `parseLinkMessage`: shape, type, empty, over-long. Checked by mutation (any scheme restored, images always allowed, no `preventDefault`, any message type). |
+| `lib/format.ts` (`npm test`) | `formatSize` units, rounding, limits, nonsense input |
 | `gmail/session.rs` | Busy account refuses a second operation while others are free; one sign-in at a time; a cached session keeps its slowed pace |
 | `gmail/config.rs` | Desktop client parses; web client rejected |
 | `gmail/oauth.rs` | `auth_url` adds `login_hint` only when given (and keeps the other parameters); PKCE vector from RFC 7636; verifier length and uniqueness; callback parsing (success, denied, favicon, garbage); loopback server accepts right state and rejects wrong one |
@@ -56,7 +58,7 @@ Pattern for a sync test (`sync.rs`):
 | Tauri commands (`accounts_list`, `gmail_refresh`, `gmail_login`, `gmail_sync`, `gmail_logout`, `messages_list`) | Wiring, `State` injection, and event emission untested (no `AppHandle` in tests). Their logic is in tested functions (`account_view`, `list_page`, `sync::sync`, `AccountLocks`); the glue (`sync_account`, `sync_one`, `open_session`) is not. |
 | Keystore (`secrets.rs`) | Needs a Secret Service. Not run in tests. |
 | `config_dir`, `open_browser`, startup `setup` | Untested glue. |
-| Frontend | No unit or e2e tests; only `npm run check` (svelte-check) and `npm run build`. The manual checklist (accounts and unified view, sync, offline, failure cases) was run by the user against the real app and Gmail and reported as all working. It is not automated; rerun it after changes to accounts, sync, or offline handling. |
+| Frontend components | No component or e2e tests; `npm run check`, `npm run build`, and the pure helpers below. The reading pane, list focus and the iframe in the real app are manual only (see the Phase 3 plan, section 11). The manual checklist (accounts and unified view, sync, offline, failure cases) was run by the user against the real app and Gmail and reported as all working. It is not automated; rerun it after changes to accounts, sync, or offline handling. |
 | Real Gmail | Verified manually (1,003 messages once). No automated run. |
 | Concurrent commands | The lock itself is tested; an end-to-end overlapping `gmail_sync` is not. |
 | Page token expiry after hours | UNVERIFIED. |

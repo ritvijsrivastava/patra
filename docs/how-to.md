@@ -77,7 +77,7 @@ Forgot step 2: JS gets "command not found". Two commands with the same function 
 |---|---|
 | Run the app | `npm run tauri dev` |
 | Rust tests | `cd src-tauri && cargo test` |
-| Frontend check | `npm run check` (type-check) and `npm run build` (production build) |
+| Frontend check | `npm run check` (type-check), `npm test` (unit tests of the pure helpers) and `npm run build` (production build) |
 | Format | `cd src-tauri && cargo fmt`; `npm run format` (Prettier, config in `.prettierrc`, ignores in `.prettierignore`: Markdown, docs, Rust, build output) |
 | Lint Rust | `cd src-tauri && cargo clippy --all-targets` (keep at zero warnings) |
 | Start over | delete `~/.local/share/dev.patra.app/patra.db` (recreated on start) |

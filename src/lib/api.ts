@@ -51,6 +51,50 @@ export type MessageRow = {
 
 export type MessagePage = { rows: MessageRow[]; next: Cursor | null };
 
+export type MessageHeader = {
+  id: number;
+  account_id: number;
+  account_email: string;
+  /** The provider's id for the message. */
+  remote_id: string;
+  subject: string | null;
+  from_name: string | null;
+  from_addr: string | null;
+  /** Raw header values. */
+  to_addrs: string | null;
+  cc_addrs: string | null;
+  bcc_addrs: string | null;
+  /** Milliseconds since the Unix epoch. */
+  date: number;
+  snippet: string;
+  is_read: boolean;
+  is_starred: boolean;
+};
+
+export type StoredAttachment = {
+  filename: string;
+  mime_type: string;
+  size: number;
+  content_id: string | null;
+  is_inline: boolean;
+};
+
+export type StoredBody = {
+  /** Sanitized by Rust. Remote images carry `data-patra-src` instead of `src`. */
+  html: string | null;
+  text: string | null;
+  /** Remote images were blocked: offer "Load images". */
+  had_remote_content: boolean;
+  /** Part of the message was left out (size or depth limits). */
+  truncated: boolean;
+  /** Milliseconds since the Unix epoch. */
+  fetched_at: number;
+  /** Names and sizes only; downloading is not supported yet. */
+  attachments: StoredAttachment[];
+};
+
+export type MessageView = { header: MessageHeader; body: StoredBody };
+
 export type SyncProgress = { account_id: number; stored: number };
 
 /** Turns whatever a rejected `invoke` carries into an `AppError`. */
@@ -70,6 +114,14 @@ export const listMessages = (
   cursor: Cursor | null,
   limit?: number,
 ) => invoke<MessagePage>("messages_list", { accountId, folder, cursor, limit });
+
+// Local for a message opened before. The first time it needs the network and can reject with
+// `{ kind: "offline" }` or `{ kind: "needs_login" }`.
+export const getMessage = (messageId: number) => invoke<MessageView>("message_get", { messageId });
+
+// Opens a link from a message in the system browser. Rust refuses anything but http, https and
+// mailto.
+export const openLink = (url: string) => invoke<void>("open_link", { url });
 
 // Need the network. They reject with `{ kind: "offline" }` when Google cannot be reached.
 export const refreshAccount = (accountId: number) =>

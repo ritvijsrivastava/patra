@@ -241,12 +241,25 @@ Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`,
 
 | File | Detail |
 |---|---|
-| `lib/api.ts` | Types (`AppError`, `Account`, `Folder`, `SyncReport`, `Cursor`, `MessageRow`, `MessagePage`), `toAppError`, one wrapper per command, `onAuthUrl`, `onSyncProgress`. |
+| `lib/api.ts` | Types (`AppError`, `Account`, `Folder`, `SyncReport`, `Cursor`, `MessageRow`, `MessagePage`, `MessageHeader`, `StoredBody`, `StoredAttachment`, `MessageView`), `getMessage`, `openLink`, `toAppError`, one wrapper per command, `onAuthUrl`, `onSyncProgress`. |
 | `lib/app.svelte.ts` | `class App` with `$state` fields and `$derived` values (`inScope`, `folders`, `folderName`, `summary`, `showOffline`). Singleton `app`. Actions: `start`, `sync`, `addAccount`, `signInAgain`, `removeAccount`, `refreshAll`, `setScope`, `setFolder`, `reloadList`, `loadMore`, `fail`. `#listSeq` drops stale list responses. |
 | `lib/AccountBar.svelte` | Scope tabs, add account, sign-in-needed notes, two-step sign out (local `confirming` state). |
 | `lib/SyncBar.svelte` | Folder select, Sync button, summary line, per-account progress and failures. |
-| `lib/MessageList.svelte` | Rows (unread bold, star, account label in unified view), "Load more", empty states. |
+| `lib/MessageList.svelte` | Rows are `<button>`s (open on click or Enter; unread bold, star, account label in unified view, selected row has `aria-current`, a "Saved" pill when `has_body`). Roving tab stop: Tab reaches one row, arrow keys, Home and End move between rows. "Load more", empty states. |
+| `lib/Mailbox.svelte` | Layout. A container query on its own width: at 56rem and up the list (left, 18 to 24rem, scrolls on its own) and the reading pane sit side by side; narrower, one column that shows the list or, when a message is open, the pane with a Back button. In the narrow layout focus moves to the pane when a message opens and back to its row on Back |
+| `lib/MessagePane.svelte` | The reading pane: header (subject, from, to, cc, date, account in the unified view), attachment names and sizes, "Remote images are blocked" bar with **Load images** (disabled offline; says the sender will see the message was opened), the body, the "very large" note when truncated. HTML goes in a sandboxed iframe; plain text in a `<pre>`; neither: the snippet. Errors say what to do (offline: open it once while online; sign-in: sign in again) with Try again. Receives link reports from the iframe |
+| `lib/messageDocument.ts` | Pure functions: `buildDocument(html, loadImages)` makes the iframe page (own CSP before the mail, one hash-pinned script, base styles); `restoreRemoteImages` turns `data-patra-src` into `src` for http(s) only; `documentCsp`; `parseLinkMessage`. `LINK_SCRIPT` and its hash `LINK_SCRIPT_HASH` must stay equal (test) |
+| `lib/format.ts` | `formatSize`. |
 | `lib/OfflineBanner.svelte` | Banner with "Try again" (`refreshAll`). |
 | `routes/+page.svelte` | Composition and `onMount` (`app.start()` plus cleanup). |
+
+### Reading a message (frontend)
+
+- State in `app`: `selectedId`, `current` (`MessageView`), `messageLoading`, `messageError`, `loadImages`. `openMessage(id)` ignores a click on the open message, drops a stale response (sequence number), marks the row `has_body` when done, sets the offline flag on `offline` and reloads the accounts on `needs_login`. `closeMessage()` also runs on scope, folder and sign-out of the open message's account. `loadImages` resets for every message and is never saved.
+- The iframe: `sandbox="allow-scripts"` (no `allow-same-origin`, no popups, no top navigation), `referrerpolicy="no-referrer"`, `srcdoc` from `buildDocument`. Its page runs only `LINK_SCRIPT`, which posts `{type: "patra-open-link", url}` to the parent. `MessagePane` accepts it only when `event.source` is the iframe's window and `parseLinkMessage` accepts the shape, then calls `open_link` (Rust checks the scheme again).
+- Why `allow-scripts` (decision Q1, option A): a script-less sandbox cannot report clicks. The mail HTML still cannot run script: the sanitizer removes it, and the page CSP allows only the hash-pinned script.
+- Plan deviation, checked in Chromium 158 (throwaway harness, not in the repo): a `srcdoc` page also obeys the CSP of the app page. With the plan's app CSP (`script-src 'self'`, `img-src 'self' data:`) the link script is blocked (a click then navigates the frame) and **Load images** loads nothing. So the app CSP must also list `LINK_SCRIPT_HASH` in `script-src` and `http: https:` in `img-src` (step 6).
+- With the corrected app CSP, in Chromium: images blocked means no request to the image host; markup that bypasses the sanitizer (script, `onerror`, `@import`, CSS `url()`) does not run or load; a click on a link reaches the app as a message from the frame and the frame does not navigate.
+- Not verified: WebKitGTK (the engine Tauri uses on Linux); CSP semantics are standard, but run the manual test.
 
 State machine and contract: [ipc-contract.md](ipc-contract.md) section 5.

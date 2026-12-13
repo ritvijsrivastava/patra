@@ -9,6 +9,36 @@
       ? date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
       : date.toLocaleDateString();
   }
+
+  /** The row last focused with the keyboard. */
+  let focusedId = $state<number | null>(null);
+
+  /**
+   * The one row Tab reaches (a roving tab stop, so Tab does not walk through every message):
+   * the focused row, else the open message, else the first row. Arrow keys move between rows.
+   */
+  const tabStopId = $derived.by(() => {
+    const has = (id: number | null) => id !== null && app.rows.some((r) => r.id === id);
+    if (has(focusedId)) return focusedId;
+    if (has(app.selectedId)) return app.selectedId;
+    return app.rows[0]?.id ?? null;
+  });
+
+  function moveFocus(event: KeyboardEvent) {
+    const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
+    if (!keys.includes(event.key)) return;
+    const rows = app.rows;
+    const here = rows.findIndex((r) => r.id === focusedId);
+    if (here < 0) return;
+    const target =
+      event.key === "Home"
+        ? 0
+        : event.key === "End"
+          ? rows.length - 1
+          : Math.min(rows.length - 1, Math.max(0, here + (event.key === "ArrowDown" ? 1 : -1)));
+    event.preventDefault();
+    document.querySelector<HTMLElement>(`[data-message-id="${rows[target].id}"]`)?.focus();
+  }
 </script>
 
 <section>
@@ -23,17 +53,34 @@
   {:else}
     <ul class="messages">
       {#each app.rows as row (row.id)}
-        <li class:unread={!row.is_read}>
-          <div class="top">
-            <span class="from">{row.from_name ?? row.from_addr ?? "(unknown sender)"}</span>
-            <span class="date">{when(row.date)}</span>
-          </div>
-          <div class="subject">
-            {#if row.is_starred}<span class="star" aria-label="starred">★</span>{/if}
-            {row.subject ?? "(no subject)"}
-          </div>
-          <div class="snippet">{row.snippet}</div>
-          {#if app.scope === "all"}<div class="account">{row.account_email}</div>{/if}
+        {@const selected = row.id === app.selectedId}
+        <li class:unread={!row.is_read} class:selected>
+          <button
+            type="button"
+            class="row"
+            data-message-id={row.id}
+            aria-current={selected ? "true" : undefined}
+            tabindex={row.id === tabStopId ? 0 : -1}
+            onclick={() => app.openMessage(row.id)}
+            onfocus={() => (focusedId = row.id)}
+            onkeydown={moveFocus}
+          >
+            <span class="top">
+              <span class="from">{row.from_name ?? row.from_addr ?? "(unknown sender)"}</span>
+              <span class="when">
+                {#if row.has_body}
+                  <span class="saved" title="Stored on this device: readable offline">Saved</span>
+                {/if}
+                <span class="date">{when(row.date)}</span>
+              </span>
+            </span>
+            <span class="subject">
+              {#if row.is_starred}<span class="star" aria-label="starred">★</span>{/if}
+              {row.subject ?? "(no subject)"}
+            </span>
+            <span class="snippet">{row.snippet}</span>
+            {#if app.scope === "all"}<span class="account">{row.account_email}</span>{/if}
+          </button>
         </li>
       {/each}
     </ul>
@@ -53,12 +100,44 @@
   }
   li {
     border-bottom: 1px solid #ddd;
-    padding: 0.5rem 0.2rem;
+  }
+  li.selected {
+    background: #eef3fd;
+  }
+  .row {
+    display: block;
+    inline-size: 100%;
+    min-block-size: 2.75rem;
+    padding: 0.5rem 0.4rem;
+    border: 0;
+    background: none;
+    font: inherit;
+    color: inherit;
+    text-align: start;
+    cursor: pointer;
+  }
+  .row:hover {
+    background: #f5f5f5;
+  }
+  .row:focus-visible {
+    outline: 3px solid #0b57d0;
+    outline-offset: -3px;
   }
   .top {
     display: flex;
     justify-content: space-between;
     gap: 1rem;
+  }
+  .subject,
+  .snippet,
+  .account {
+    display: block;
+  }
+  .when {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    flex-shrink: 0;
   }
   .unread .from,
   .unread .subject {
@@ -69,6 +148,13 @@
   .account {
     font-size: 0.8rem;
     color: #666;
+  }
+  .saved {
+    font-size: 0.7rem;
+    color: #2d6a3e;
+    border: 1px solid #b7d9c1;
+    border-radius: 999px;
+    padding: 0 0.4rem;
   }
   .snippet {
     white-space: nowrap;
