@@ -5,7 +5,7 @@ Status: **IN PROGRESS.**
 | Step | State | Commit |
 |---|---|---|
 | 1 `text.rs` | Done | see git log |
-| 2 migration V4, index upkeep | Not started | |
+| 2 migration V4, index upkeep | Done | see git log |
 | 3 `search_query.rs` | Not started | |
 | 4 `excerpt.rs` | Not started | |
 | 5 `db::search_messages`, command | Not started | |
@@ -13,6 +13,8 @@ Status: **IN PROGRESS.**
 | 7 docs | Not started | |
 
 Decisions in section 9 are settled.
+
+Verified in step 2 (were UNVERIFIED): the trigram options `case_sensitive 0` and `remove_diacritics 1` work in the bundled SQLite 3.53.2 (accents ignored both ways, case ignored, a 2-character query finds nothing); `INSERT OR REPLACE` works on an FTS5 rowid but replaces the whole row, so the code updates or inserts instead; `M::up_with_hook` runs after the SQL in the same transaction. Measured index size (1,000 messages, repetitive text): about 0.75 KB per message for headers and about 11 KB per opened 2 KB body, so plan for 10 to 20 KB per opened message, which is more than the "few MB" the first draft expected for a few thousand opened messages.
 Builds on: Phase 3 (stored bodies, `message_bodies`, `attachments`). Unblocks: nothing else; actions are independent.
 Changed since the first draft: "fuzzy" now means **pieces inside words** (substring matching), not typo tolerance. This replaces the planned word-based index with a trigram index and supersedes the "no trigram for now" line in `PLAN.md`. Terms shorter than 3 characters are **ignored** (decided), which removes the slow scan from the design.
 

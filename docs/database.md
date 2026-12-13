@@ -30,6 +30,7 @@ erDiagram
     messages ||--o{ message_labels : "message_labels.message_id"
     messages ||--o| message_bodies : "message_bodies.message_id"
     messages ||--o{ attachments : "attachments.message_id"
+    messages ||--o| message_search : "message_search.rowid"
     labels   ||--o{ message_labels : "message_labels.label_id"
 
     accounts {
@@ -72,6 +73,15 @@ erDiagram
         INTEGER had_remote_content
         INTEGER truncated
         INTEGER fetched_at
+    }
+    message_search {
+        INTEGER rowid PK
+        TEXT subject
+        TEXT sender
+        TEXT recipients
+        TEXT attachments
+        TEXT snippet
+        TEXT body
     }
     attachments {
         INTEGER id PK
@@ -163,6 +173,24 @@ Names and sizes only; nothing is downloaded yet.
 
 Index: `attachments_by_message (message_id)`.
 
+### `message_search` (migration V4)
+The full-text search index (Phase 4): an FTS5 virtual table with the **trigram** tokenizer (`trigram case_sensitive 0 remove_diacritics 1`). Every term matches anywhere inside words, ignoring case and accents. Terms must be at least 3 characters (the search code drops shorter ones; verified: a 2-character `MATCH` finds nothing).
+
+| Column | Content |
+|---|---|
+| `rowid` | `messages.id`. No foreign key: the delete paths remove the row. |
+| `subject` | The subject (empty when none). |
+| `sender` | From name and address joined by one space, trimmed of spaces. |
+| `recipients` | The `To` and `Cc` headers joined by one space, trimmed of spaces. |
+| `attachments` | File names joined by a space; set when the body is saved. |
+| `snippet` | Gmail's snippet. |
+| `body` | Plain text of the body (`text.rs`): the plain-text part if it has content, else text taken from the stored HTML. Empty until the message is opened. |
+
+- A normal FTS5 table (not contentless): the text is stored in it, so one column can be updated and excerpts can be built from it. The plain text therefore exists twice (HTML in `message_bodies`, text here).
+- Size, measured on 1,000 synthetic messages (repetitive text, so real mail is likely larger): headers about 0.75 KB per message; a 2 KB body about 11 KB (the trigram index is about 5 times the text). Plan for 10 to 20 KB per opened message.
+- Written by `upsert_messages` (header columns), `save_body` (body and attachments), the migration (both, for existing data). Removed by `delete_messages`, `delete_account` and `sweep_orphans`.
+- Verified in SQLite 3.53.2: `INSERT OR REPLACE` works on the rowid but replaces the whole row, so the code does not use it: it reads the stored header columns and updates or inserts, and does nothing when nothing changed (an `UPDATE` re-indexes the whole row, body included).
+
 ### `sync_state`
 Per-account progress, not user data. `PRIMARY KEY (account_id, key)`.
 
@@ -207,9 +235,9 @@ Because there are no foreign keys:
 | # | Rule | Implemented in |
 |---|---|---|
 | 1 | Every delete goes through one function in `db.rs`. | `delete_account`, `delete_messages`, `delete_labels` |
-| 2 | `delete_messages` removes `message_labels`, `message_bodies` and `attachments` of the message first, then `messages`, in one transaction. | `db::delete_messages` |
+| 2 | `delete_messages` removes `message_labels`, `message_bodies`, `attachments` and the `message_search` row of the message first, then `messages`, in one transaction. | `db::delete_messages` |
 | 3 | `delete_labels` removes links for those labels, then the labels, in one transaction (inside the caller's). | `db::delete_labels`, called by `sync_labels` |
-| 4 | `delete_account` removes `message_labels`, `message_bodies`, `attachments`, `messages`, `labels`, `sync_state`, then the account, in one transaction. The caller also clears the keystore entry. | `db::delete_account`, `gmail_logout` |
+| 4 | `delete_account` removes `message_labels`, `message_bodies`, `attachments`, the `message_search` rows, `messages`, `labels`, `sync_state`, then the account, in one transaction. The caller also clears the keystore entry. | `db::delete_account`, `gmail_logout` |
 | 5 | Inserts check the parent exists in the same transaction: the account for labels and messages, the message for a body. A body for a message deleted meanwhile fails with `QueryReturnedNoRows`. | `ensure_account` in `sync_labels`, `upsert_messages`; the check in `save_body` |
 | 6 | Folder syncs and repair end with an orphan sweep that logs a warning if it removes anything. | `sync::sweep_orphans` → `db::sweep_orphans` |
 | 7 | Tests create data, run each delete, assert no orphans. | `db.rs` tests |
@@ -240,7 +268,7 @@ Everything `db.rs` exposes, and who calls it.
 | `get_message_header(conn, message_id) -> Option<MessageHeader>` | One message's header, account email and provider id | step 4 (`message_get`) |
 | `save_body(conn, message_id, &NewBody, &[NewAttachment], fetched_at)` | Store or replace a body and its attachments, one transaction | step 4 (`message_get`) |
 | `get_body(conn, message_id) -> Option<StoredBody>` | The stored body with attachments; `None` if never opened | step 4 (`message_get`) |
-| `sweep_orphans(conn)` | Delete dangling links, bodies and attachments | `sync::sweep_orphans` |
+| `sweep_orphans(conn)` | Delete dangling links, bodies, attachments and search index rows | `sync::sweep_orphans` |
 | `get_state` / `set_state` / `delete_state` | `sync_state` access | `sync.rs`, `folder_infos` |
 
 ### `Membership` and folder queries
@@ -279,7 +307,7 @@ Note: functions that take `&mut Connection` open their own transaction. Composin
 
 ## 7. Migrations
 
-- `migrations()` returns `Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2), M::up(SCHEMA_V3)])`. V2 only adds the index `messages_by_date_all`. V3 adds `message_bodies`, `attachments` and `attachments_by_message`. Neither touches existing data (test `upgrading_a_version_2_database_keeps_its_messages`).
+- `migrations()` returns `Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2), M::up(SCHEMA_V3), M::up_with_hook(SCHEMA_V4, index_existing_bodies)])`. V4 creates `message_search`, fills the header and attachment columns with SQL, then the hook fills `body` from the bodies already stored (Rust extracts the text; tested by `upgrading_a_version_3_database_indexes_headers_attachments_and_bodies`). V2 only adds the index `messages_by_date_all`. V3 adds `message_bodies`, `attachments` and `attachments_by_message`. Neither touches existing data (test `upgrading_a_version_2_database_keeps_its_messages`).
 - Version lives in `PRAGMA user_version`. `to_latest` runs on every start.
 - Test `migrations_are_valid` calls `validate()`.
 - Add a change: append `M::up("...")`. Never edit an earlier entry. See [how-to.md](how-to.md#add-a-migration).
@@ -289,7 +317,6 @@ Note: functions that take `&mut Connection` open their own transaction. Composin
 | Change | Phase |
 |---|---|
 | `accounts.sync_window_days` | 3 |
-| `message_search` (FTS5, `unicode61`, diacritics removed, prefix indexes) | 4 |
 | `app_settings` (global settings) | later |
 
 ## 9. Performance notes

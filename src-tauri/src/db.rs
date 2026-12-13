@@ -5,6 +5,7 @@
 //! by the delete functions below, which remove child rows in the same transaction as their
 //! parents. `PRAGMA foreign_keys` is never turned on. Do not run `DELETE` anywhere else.
 
+use crate::text;
 use log::warn;
 use rusqlite::{
     Connection, OptionalExtension, Transaction, params, params_from_iter, types::Value,
@@ -114,8 +115,63 @@ CREATE TABLE attachments (
 CREATE INDEX attachments_by_message ON attachments (message_id);
 ";
 
+/// The statement that writes the header columns of the search index from `messages`. A macro so
+/// the same text is used by the migration (every message) and by `index_body` (one message,
+/// with ` WHERE m.id = ?1` appended). The Rust side that keeps these columns current
+/// (`header_columns`) must produce the same text: sender is the name and address joined by one
+/// space, recipients are the `To` and `Cc` headers joined by one space, both trimmed of spaces.
+macro_rules! index_headers_sql {
+    () => {
+        "INSERT INTO message_search (rowid, subject, sender, recipients, attachments, snippet, body)
+         SELECT m.id,
+                coalesce(m.subject, ''),
+                trim(coalesce(m.from_name, '') || ' ' || coalesce(m.from_addr, '')),
+                trim(coalesce(m.to_addrs, '') || ' ' || coalesce(m.cc_addrs, '')),
+                coalesce((SELECT group_concat(a.filename, ' ') FROM attachments a
+                          WHERE a.message_id = m.id), ''),
+                coalesce(m.snippet, ''),
+                ''
+         FROM messages m"
+    };
+}
+
+/// Schema version 4: the full-text search index (Phase 4). A trigram index: every term matches
+/// anywhere inside words, ignoring case and accents. Terms need at least 3 characters (the
+/// search code drops shorter ones). `rowid` is `messages.id`; the text is stored in the table so
+/// single columns can be updated and excerpts built from it. The header columns are filled here
+/// with SQL, the body column by [`index_existing_bodies`] (it needs Rust to extract text).
+const SCHEMA_V4: &str = concat!(
+    "CREATE VIRTUAL TABLE message_search USING fts5(
+        subject, sender, recipients, attachments, snippet, body,
+        tokenize = 'trigram case_sensitive 0 remove_diacritics 1'
+    );\n",
+    index_headers_sql!(),
+    ";"
+);
+
+/// Migration hook for V4: indexes the body of every message that was opened before the index
+/// existed.
+fn index_existing_bodies(tx: &Transaction) -> rusqlite_migration::HookResult {
+    let mut bodies = tx.prepare("SELECT message_id, html, text FROM message_bodies")?;
+    let mut rows = bodies.query([])?;
+    while let Some(row) = rows.next()? {
+        let (id, html, text): (i64, Option<String>, Option<String>) =
+            (row.get(0)?, row.get(1)?, row.get(2)?);
+        tx.execute(
+            "UPDATE message_search SET body = ?1 WHERE rowid = ?2",
+            params![text::indexable_body(html.as_deref(), text.as_deref()), id],
+        )?;
+    }
+    Ok(())
+}
+
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2), M::up(SCHEMA_V3)])
+    Migrations::new(vec![
+        M::up(SCHEMA_V1),
+        M::up(SCHEMA_V2),
+        M::up(SCHEMA_V3),
+        M::up_with_hook(SCHEMA_V4, index_existing_bodies),
+    ])
 }
 
 /// Handle to the database. Cheap to clone. All access goes through one connection, which
@@ -374,6 +430,10 @@ pub fn delete_account(conn: &mut Connection, account_id: i64) -> rusqlite::Resul
             [account_id],
         )?;
     }
+    tx.execute(
+        "DELETE FROM message_search WHERE rowid IN (SELECT id FROM messages WHERE account_id = ?1)",
+        [account_id],
+    )?;
     for table in ["messages", "labels", "sync_state"] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE account_id = ?1"),
@@ -468,6 +528,7 @@ pub fn upsert_messages(
             ],
             |r| r.get(0),
         )?;
+        index_headers(&tx, message_id, &header_columns(m))?;
         tx.execute(
             "DELETE FROM message_labels WHERE message_id = ?1",
             [message_id],
@@ -491,8 +552,8 @@ pub fn upsert_messages(
     tx.commit()
 }
 
-/// Removes messages with their label links, body and attachments, in one transaction. Unknown
-/// ids are ignored.
+/// Removes messages with their label links, body, attachments and search index row, in one
+/// transaction. Unknown ids are ignored.
 pub fn delete_messages(
     conn: &mut Connection,
     account_id: i64,
@@ -512,6 +573,11 @@ pub fn delete_messages(
                 params![account_id, remote_id],
             )?;
         }
+        tx.execute(
+            "DELETE FROM message_search WHERE rowid IN
+               (SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2)",
+            params![account_id, remote_id],
+        )?;
         tx.execute(
             "DELETE FROM messages WHERE account_id = ?1 AND remote_id = ?2",
             params![account_id, remote_id],
@@ -709,6 +775,13 @@ pub fn save_body(
             ],
         )?;
     }
+    let names: Vec<&str> = attachments.iter().map(|a| a.filename.as_str()).collect();
+    index_body(
+        &tx,
+        message_id,
+        &text::indexable_body(body.html.as_deref(), body.text.as_deref()),
+        &names.join(" "),
+    )?;
     tx.commit()
 }
 
@@ -760,7 +833,8 @@ pub fn count_messages(conn: &Connection, account_id: i64) -> rusqlite::Result<i6
     )
 }
 
-/// Deletes rows whose message or label no longer exists: label links, bodies and attachments.
+/// Deletes rows whose message or label no longer exists: label links, bodies, attachments and
+/// search index rows.
 /// Returns how many it removed. Anything above zero means a delete path skipped its cleanup,
 /// which is a bug.
 pub fn sweep_orphans(conn: &Connection) -> rusqlite::Result<usize> {
@@ -775,7 +849,113 @@ pub fn sweep_orphans(conn: &Connection) -> rusqlite::Result<usize> {
             [],
         )?;
     }
+    removed += conn.execute(
+        "DELETE FROM message_search WHERE rowid NOT IN (SELECT id FROM messages)",
+        [],
+    )?;
     Ok(removed)
+}
+
+// ---- search index ---------------------------------------------------------------------------
+
+/// The header columns of one message in the search index.
+#[derive(Debug, PartialEq, Eq)]
+struct HeaderColumns {
+    subject: String,
+    sender: String,
+    recipients: String,
+    snippet: String,
+}
+
+/// The two strings joined by one space, with spaces trimmed from both ends. Matches the SQL in
+/// [`index_headers_sql`].
+fn join_trimmed(first: Option<&str>, second: Option<&str>) -> String {
+    format!("{} {}", first.unwrap_or(""), second.unwrap_or(""))
+        .trim_matches(' ')
+        .to_string()
+}
+
+fn header_columns(m: &NewMessage) -> HeaderColumns {
+    HeaderColumns {
+        subject: m.subject.clone().unwrap_or_default(),
+        sender: join_trimmed(m.from_name.as_deref(), m.from_addr.as_deref()),
+        recipients: join_trimmed(m.to_addrs.as_deref(), m.cc_addrs.as_deref()),
+        snippet: m.snippet.clone(),
+    }
+}
+
+/// Makes the header columns of a message's index row equal to `columns`. Inserts the row when
+/// there is none. Does nothing when the row already has these values: an update re-indexes the
+/// whole row, body included, and sync often rewrites messages whose text did not change (a flag
+/// changed).
+fn index_headers(
+    tx: &Transaction,
+    message_id: i64,
+    columns: &HeaderColumns,
+) -> rusqlite::Result<()> {
+    let stored = tx
+        .query_row(
+            "SELECT subject, sender, recipients, snippet FROM message_search WHERE rowid = ?1",
+            [message_id],
+            |r| {
+                Ok(HeaderColumns {
+                    subject: r.get(0)?,
+                    sender: r.get(1)?,
+                    recipients: r.get(2)?,
+                    snippet: r.get(3)?,
+                })
+            },
+        )
+        .optional()?;
+    match stored {
+        Some(old) if old == *columns => Ok(()),
+        Some(_) => tx
+            .execute(
+                "UPDATE message_search SET subject = ?1, sender = ?2, recipients = ?3, snippet = ?4
+                 WHERE rowid = ?5",
+                params![
+                    columns.subject,
+                    columns.sender,
+                    columns.recipients,
+                    columns.snippet,
+                    message_id
+                ],
+            )
+            .map(drop),
+        None => tx
+            .execute(
+                "INSERT INTO message_search (rowid, subject, sender, recipients, attachments, snippet, body)
+                 VALUES (?1, ?2, ?3, ?4, '', ?5, '')",
+                params![
+                    message_id,
+                    columns.subject,
+                    columns.sender,
+                    columns.recipients,
+                    columns.snippet
+                ],
+            )
+            .map(drop),
+    }
+}
+
+/// Sets the body text and attachment names of a message's index row. If the row is missing (the
+/// index was not filled for this message) it is created from the `messages` row first.
+fn index_body(
+    tx: &Transaction,
+    message_id: i64,
+    body: &str,
+    attachment_names: &str,
+) -> rusqlite::Result<()> {
+    let update = "UPDATE message_search SET body = ?1, attachments = ?2 WHERE rowid = ?3";
+    let params = params![body, attachment_names, message_id];
+    if tx.execute(update, params)? == 0 {
+        tx.execute(
+            concat!(index_headers_sql!(), " WHERE m.id = ?1"),
+            [message_id],
+        )?;
+        tx.execute(update, params)?;
+    }
+    Ok(())
 }
 
 // ---- sync_state -----------------------------------------------------------------------------
@@ -1144,7 +1324,8 @@ mod tests {
         let (conn, _) = seeded();
         conn.execute("DELETE FROM messages WHERE remote_id = 'm2'", [])
             .unwrap();
-        assert_eq!(sweep_orphans(&conn).unwrap(), 1);
+        // One label link and the message's search index row.
+        assert_eq!(sweep_orphans(&conn).unwrap(), 2);
     }
 
     #[test]
@@ -1427,8 +1608,8 @@ mod tests {
         .unwrap();
         conn.execute("DELETE FROM messages WHERE id = ?1", [id])
             .unwrap();
-        // One body, two attachments, and m1's two label links.
-        assert_eq!(sweep_orphans(&conn).unwrap(), 5);
+        // One body, two attachments, m1's two label links and its search index row.
+        assert_eq!(sweep_orphans(&conn).unwrap(), 6);
         assert_eq!(count(&conn, "message_bodies"), 0);
         assert_eq!(count(&conn, "attachments"), 0);
     }
@@ -1480,7 +1661,7 @@ mod tests {
         migrations().to_version(&mut conn, 2).unwrap();
         let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
         sync_labels(&mut conn, account, &[label("INBOX")]).unwrap();
-        upsert_messages(&mut conn, account, &[message("m1", &["INBOX"])]).unwrap();
+        insert_message_without_index(&conn, account, "m1", "hi", true);
         let before = conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap();
@@ -1497,6 +1678,451 @@ mod tests {
         let after = conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap();
-        assert_eq!(after, 3);
+        assert_eq!(after, 4);
+    }
+
+    // ---- search index (schema V4) -----------------------------------------------------------
+
+    /// Adds a message the way schema V1 to V3 databases did: no search index exists yet.
+    fn insert_message_without_index(
+        conn: &Connection,
+        account: i64,
+        remote_id: &str,
+        subject: &str,
+        link_to_inbox: bool,
+    ) -> i64 {
+        conn.execute(
+            "INSERT INTO messages (account_id, remote_id, thread_id, subject, from_name, from_addr,
+                                   to_addrs, cc_addrs, bcc_addrs, date, snippet, is_read, is_starred)
+             VALUES (?1, ?2, 't', ?3, 'Ada Lovelace', 'ada@example.com', 'me@example.com', 'cc@example.com',
+                     NULL, 1, 'the snippet', 1, 0)",
+            params![account, remote_id, subject],
+        )
+        .unwrap();
+        let id = conn.last_insert_rowid();
+        if link_to_inbox {
+            conn.execute(
+                "INSERT INTO message_labels (message_id, label_id)
+                 SELECT ?1, id FROM labels WHERE account_id = ?2 AND remote_id = 'INBOX'",
+                params![id, account],
+            )
+            .unwrap();
+        }
+        id
+    }
+
+    /// The message ids the index finds for a FTS5 query, in id order.
+    fn found(conn: &Connection, query: &str) -> Vec<i64> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT rowid FROM message_search WHERE message_search MATCH ?1 ORDER BY rowid",
+            )
+            .unwrap();
+        stmt.query_map([query], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    /// The six index columns of one message: subject, sender, recipients, attachments, snippet, body.
+    fn index_row(conn: &Connection, id: i64) -> Option<[String; 6]> {
+        conn.query_row(
+            "SELECT subject, sender, recipients, attachments, snippet, body FROM message_search WHERE rowid = ?1",
+            [id],
+            |r| {
+                Ok([
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ])
+            },
+        )
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn the_index_matches_pieces_of_words_ignoring_case_and_accents() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        let mut m = message("m1", &["INBOX"]);
+        m.subject = Some("Your Invoice is ready".into());
+        m.from_name = Some("Jörg Müller".into());
+        upsert_messages(&mut conn, account, &[m]).unwrap();
+
+        assert_eq!(found(&conn, "\"voic\""), [id], "the middle of a word");
+        assert_eq!(found(&conn, "\"INVOICE\""), [id], "case");
+        assert_eq!(found(&conn, "\"your inv\""), [id], "a phrase across words");
+        assert_eq!(
+            found(&conn, "\"jorg\""),
+            [id],
+            "accents ignored in the text"
+        );
+        assert_eq!(
+            found(&conn, "\"JÖRG\""),
+            [id],
+            "accents ignored in the query"
+        );
+        assert_eq!(found(&conn, "\"muller\""), [id]);
+        assert_eq!(found(&conn, "subject : \"nvoi\""), [id], "a column filter");
+        assert_eq!(found(&conn, "sender : \"nvoi\""), Vec::<i64>::new());
+        assert_eq!(
+            found(&conn, "\"vo\""),
+            Vec::<i64>::new(),
+            "under 3 characters finds nothing"
+        );
+        assert_eq!(found(&conn, "\"zzzzz\""), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn every_stored_message_has_an_index_row_with_its_header_text() {
+        let (conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        assert_eq!(count(&conn, "message_search"), count(&conn, "messages"));
+        assert_eq!(
+            index_row(&conn, id).unwrap(),
+            ["hi", "a@example.com", "c@example.com", "", "", ""].map(String::from),
+            "no name: just the address; recipients: the Cc header (To is empty); no body yet"
+        );
+    }
+
+    #[test]
+    fn sender_and_recipients_join_name_and_address_and_to_and_cc() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        let mut m = message("m1", &["INBOX"]);
+        m.from_name = Some("Ada Lovelace".into());
+        m.to_addrs = Some("me@example.com".into());
+        m.snippet = "the snippet".into();
+        upsert_messages(&mut conn, account, &[m]).unwrap();
+        let row = index_row(&conn, id).unwrap();
+        assert_eq!(row[1], "Ada Lovelace a@example.com");
+        assert_eq!(row[2], "me@example.com c@example.com");
+        assert_eq!(row[4], "the snippet");
+        assert_eq!(found(&conn, "sender : \"ace a@\""), [id]);
+        assert_eq!(found(&conn, "recipients : \"com c@\""), [id]);
+    }
+
+    #[test]
+    fn a_changed_header_updates_the_row_and_keeps_the_body() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(Some("<p>kept body</p>"), None),
+            &[attachment("keep.pdf")],
+            1,
+        )
+        .unwrap();
+        let mut m = message("m1", &["INBOX"]);
+        m.subject = Some("a new subject".into());
+        m.snippet = "a new snippet".into();
+        upsert_messages(&mut conn, account, &[m]).unwrap();
+
+        let row = index_row(&conn, id).unwrap();
+        assert_eq!(
+            (row[0].as_str(), row[4].as_str()),
+            ("a new subject", "a new snippet")
+        );
+        assert_eq!(
+            (row[3].as_str(), row[5].as_str()),
+            ("keep.pdf", "kept body"),
+            "body and attachments stay"
+        );
+        assert_eq!(found(&conn, "\"new subj\""), [id]);
+        assert_eq!(
+            found(&conn, "subject : \"hi\""),
+            Vec::<i64>::new(),
+            "the old subject is gone"
+        );
+        assert_eq!(count(&conn, "message_search"), count(&conn, "messages"));
+    }
+
+    #[test]
+    fn syncing_an_unchanged_message_leaves_the_index_alone() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        let before = index_row(&conn, id);
+        upsert_messages(&mut conn, account, &[message("m1", &["INBOX", "STARRED"])]).unwrap();
+        assert_eq!(index_row(&conn, id), before);
+        assert_eq!(count(&conn, "message_search"), 2);
+    }
+
+    #[test]
+    fn a_saved_body_is_indexed_as_plain_text_with_the_attachment_names() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(
+                Some("<p>first para</p><p>second <b>bold</b>word</p><style>p{color:red}</style>"),
+                None,
+            ),
+            &[attachment("report-2026.pdf"), attachment("photo.png")],
+            1,
+        )
+        .unwrap();
+        let row = index_row(&conn, id).unwrap();
+        assert_eq!(row[5], "first para second boldword");
+        assert_eq!(row[3], "report-2026.pdf photo.png");
+        assert_eq!(
+            found(&conn, "body : \"para second\""),
+            [id],
+            "block tags became a space"
+        );
+        assert_eq!(
+            found(&conn, "body : \"boldword\""),
+            [id],
+            "inline tags did not split the word"
+        );
+        assert_eq!(
+            found(&conn, "body : \"color\""),
+            Vec::<i64>::new(),
+            "css is not text"
+        );
+        assert_eq!(found(&conn, "attachments : \"port-20\""), [id]);
+    }
+
+    #[test]
+    fn the_plain_text_part_is_indexed_in_preference_to_the_html() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(Some("<p>from html</p>"), Some("from  the\ntext part")),
+            &[],
+            1,
+        )
+        .unwrap();
+        assert_eq!(index_row(&conn, id).unwrap()[5], "from the text part");
+    }
+
+    #[test]
+    fn saving_a_body_again_replaces_the_indexed_text_and_names() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(Some("<p>old words</p>"), None),
+            &[attachment("old.txt")],
+            1,
+        )
+        .unwrap();
+        save_body(&mut conn, id, &body(None, Some("new words")), &[], 2).unwrap();
+        let row = index_row(&conn, id).unwrap();
+        assert_eq!((row[3].as_str(), row[5].as_str()), ("", "new words"));
+        assert_eq!(found(&conn, "\"old words\""), Vec::<i64>::new());
+        assert_eq!(found(&conn, "\"new words\""), [id]);
+    }
+
+    #[test]
+    fn saving_a_body_creates_a_missing_index_row_from_the_message() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        conn.execute("DELETE FROM message_search WHERE rowid = ?1", [id])
+            .unwrap();
+        save_body(&mut conn, id, &body(None, Some("late body")), &[], 1).unwrap();
+        let row = index_row(&conn, id).unwrap();
+        assert_eq!(row[0], "hi");
+        assert_eq!(row[5], "late body");
+    }
+
+    #[test]
+    fn a_failed_body_save_leaves_no_index_change() {
+        let (mut conn, _) = seeded();
+        assert!(save_body(&mut conn, 9999, &body(None, Some("x")), &[], 1).is_err());
+        assert_eq!(count(&conn, "message_search"), 2);
+        assert_eq!(found(&conn, "\"x\""), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn delete_messages_removes_their_index_rows_only() {
+        let (mut conn, account) = seeded();
+        let (m1, m2) = (id_of(&conn, account, "m1"), id_of(&conn, account, "m2"));
+        delete_messages(&mut conn, account, &["m1".into(), "unknown".into()]).unwrap();
+        assert_eq!(index_row(&conn, m1), None);
+        assert!(index_row(&conn, m2).is_some());
+        assert_eq!(count(&conn, "message_search"), 1);
+        assert_eq!(sweep_orphans(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn delete_account_removes_its_index_rows_only() {
+        let (mut conn, account) = seeded();
+        let other = upsert_account(&conn, "gmail", "other@example.com").unwrap();
+        sync_labels(&mut conn, other, &[label("INBOX")]).unwrap();
+        upsert_messages(&mut conn, other, &[message("o1", &["INBOX"])]).unwrap();
+        let theirs = id_of(&conn, other, "o1");
+        delete_account(&mut conn, account).unwrap();
+        assert_eq!(count(&conn, "message_search"), 1);
+        assert!(index_row(&conn, theirs).is_some());
+        assert_eq!(sweep_orphans(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn sweep_orphans_removes_index_rows_of_missing_messages() {
+        let (conn, account) = seeded();
+        let id = id_of(&conn, account, "m2");
+        conn.execute("DELETE FROM messages WHERE id = ?1", [id])
+            .unwrap();
+        conn.execute("DELETE FROM message_labels WHERE message_id = ?1", [id])
+            .unwrap();
+        assert_eq!(sweep_orphans(&conn).unwrap(), 1);
+        assert_eq!(count(&conn, "message_search"), 1);
+        assert_eq!(sweep_orphans(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn upgrading_a_version_3_database_indexes_headers_attachments_and_bodies() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 3).unwrap();
+        let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
+        sync_labels(&mut conn, account, &[label("INBOX")]).unwrap();
+        let opened = insert_message_without_index(&conn, account, "m1", "Quarterly Invoice", true);
+        let html_only = insert_message_without_index(&conn, account, "m2", "No body", true);
+        let both = insert_message_without_index(&conn, account, "m3", "Two parts", true);
+        let unopened = insert_message_without_index(&conn, account, "m4", "Never opened", true);
+        for (id, html, text) in [
+            (
+                opened,
+                Some("<p>please pay <b>today</b></p><style>p{color:red}</style>"),
+                None,
+            ),
+            (html_only, Some("<div>only&nbsp;html</div>"), None),
+            (both, Some("<p>html version</p>"), Some("text  version")),
+        ] {
+            conn.execute(
+                "INSERT INTO message_bodies (message_id, html, text, had_remote_content, truncated, fetched_at)
+                 VALUES (?1, ?2, ?3, 0, 0, 1)",
+                params![id, html, text],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO attachments (message_id, remote_part_id, filename, mime_type, size, content_id, is_inline)
+             VALUES (?1, NULL, 'contract.pdf', 'application/pdf', 5, NULL, 0), (?1, NULL, 'scan.png', 'image/png', 5, NULL, 0)",
+            [opened],
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+
+        migrations().to_latest(&mut conn).unwrap();
+
+        assert_eq!(
+            conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            count(&conn, "message_search"),
+            4,
+            "every message is indexed"
+        );
+        let row = index_row(&conn, opened).unwrap();
+        assert_eq!(row[0], "Quarterly Invoice");
+        assert_eq!(row[1], "Ada Lovelace ada@example.com");
+        assert_eq!(row[2], "me@example.com cc@example.com");
+        assert_eq!(row[4], "the snippet");
+        assert_eq!(row[5], "please pay today", "html text, css skipped");
+        assert!(
+            row[3] == "contract.pdf scan.png" || row[3] == "scan.png contract.pdf",
+            "{}",
+            row[3]
+        );
+        assert_eq!(index_row(&conn, html_only).unwrap()[5], "only html");
+        assert_eq!(
+            index_row(&conn, both).unwrap()[5],
+            "text version",
+            "the text part wins"
+        );
+        assert_eq!(
+            index_row(&conn, unopened).unwrap()[5],
+            "",
+            "no body, nothing to index"
+        );
+        assert_eq!(found(&conn, "\"voice\""), [opened]);
+        assert_eq!(found(&conn, "\"se pay to\""), [opened]);
+        assert_eq!(found(&conn, "\"ract.p\""), [opened]);
+        assert_eq!(
+            found(&conn, "\"Lovelace\""),
+            [opened, html_only, both, unopened]
+        );
+        assert_eq!(sweep_orphans(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn upgrading_an_empty_version_3_database_works() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 3).unwrap();
+        migrations().to_latest(&mut conn).unwrap();
+        assert_eq!(count(&conn, "message_search"), 0);
+    }
+
+    #[test]
+    fn a_new_database_has_the_index_and_it_is_empty() {
+        let db = Db::open_in_memory();
+        let conn = db.0.lock().unwrap();
+        assert_eq!(count(&conn, "message_search"), 0);
+    }
+
+    /// Records how big the index gets, so the plan's size estimate can be checked (run with
+    /// `--nocapture` to see the numbers).
+    #[test]
+    fn the_index_size_is_measured() {
+        let mut conn = memory();
+        let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
+        sync_labels(&mut conn, account, &[label("INBOX")]).unwrap();
+        let size = |c: &Connection| -> i64 {
+            c.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
+                .unwrap()
+                * c.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+                    .unwrap()
+        };
+        let start = size(&conn);
+        let words = [
+            "invoice", "meeting", "tomorrow", "project", "update", "payment", "report", "thanks",
+            "schedule", "review",
+        ];
+        let messages: Vec<NewMessage> = (0..1000)
+            .map(|i| {
+                let mut m = message(&format!("m{i}"), &["INBOX"]);
+                m.subject = Some(format!(
+                    "{} {} number {i}",
+                    words[i % 10],
+                    words[(i / 10) % 10]
+                ));
+                m.snippet = "a short preview of the message text goes here".into();
+                m
+            })
+            .collect();
+        upsert_messages(&mut conn, account, &messages).unwrap();
+        let headers = size(&conn) - start;
+        let text: String = (0..300)
+            .map(|i| words[i % 10])
+            .collect::<Vec<_>>()
+            .join(" "); // about 2 KB
+        for i in 0..1000i64 {
+            let id = id_of(&conn, account, &format!("m{i}"));
+            save_body(&mut conn, id, &body(None, Some(&text)), &[], 1).unwrap();
+        }
+        let with_bodies = size(&conn) - start - headers;
+        println!(
+            "index size for 1,000 messages: headers {} KB, bodies of 2 KB each {} KB",
+            headers / 1024,
+            with_bodies / 1024
+        );
+        assert!(headers < 30 * 1024 * 1024, "headers: {headers}");
+        assert!(with_bodies < 60 * 1024 * 1024, "bodies: {with_bodies}");
     }
 }

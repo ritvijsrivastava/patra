@@ -41,6 +41,7 @@ Public API and semantics: see [database.md](database.md) section 5. Extra notes:
 | `Db::run` | Generic over the closure's return type. Panics in the closure poison the mutex; poisoning is ignored on next lock (`PoisonError::into_inner`) since SQLite rolled back. `spawn_blocking` join failure panics (`expect`). |
 | Closure type | `FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static`. Hence owned values (`move`) and cloned ids at call sites. |
 | `Membership<'a>` | Borrowed label ids. `filter(Option<i64>)` builds numbered placeholders from `?1` (no account) or `?2` (account). |
+| Search index helpers | `header_columns(&NewMessage)`, `join_trimmed`, `index_headers(tx, id, &HeaderColumns)` (insert, update, or nothing when unchanged), `index_body(tx, id, text, names)` (creates the row from `messages` when missing). The migration and `index_body` share one SQL text through the `index_headers_sql!` macro, so migrated rows and live rows are built the same way |
 | `Cursor`, `MessageRow` | Serializable list types (`serde`). `Cursor {date, id}` is the last row of the previous page. `MessageRow.has_body` says the body is stored. |
 | `MessageHeader`, `StoredBody`, `StoredAttachment` | Serializable reader types. `NewBody`, `NewAttachment` are what the provider module hands over (`html` already sanitized). Marked `allow(dead_code)` until step 4 uses them |
 | Key constants | `key::HISTORY_ID`, `key::INBOX_TOTAL`, `key::INBOX_TOTAL_AT`, `key::NEEDS_LOGIN`. Per-folder keys are built in `folder.rs`. |
@@ -206,14 +207,14 @@ Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`,
 | Decoding | base64url, padded or not (`URL_SAFE_NO_PAD_INDIFFERENT`) |
 | Plan deviation | None in behaviour. Added: the `truncated` handling of un-inlined text parts (the plan listed such parts as attachments) |
 
-## 13f. `text.rs` (Phase 4, step 1; not wired in yet)
+## 13f. `text.rs` (used by `save_body` and the V4 migration)
 
 | Item | Detail |
 |---|---|
 | `plain_text(html) -> String` | Text of stored (sanitized) HTML for the search index. Scans with `sanitize::tag_end`. Block tags (`p div br li tr td th h1`-`h6 blockquote pre hr table`) become a space, other tags vanish (so `he<b>llo</b>` stays one word), `<style>` content is skipped, a `<` not followed by a letter or `/` is text, entities decoded in one pass (`&amp; &lt; &gt; &quot; &#39; &#x27; &nbsp;`), whitespace collapsed to single spaces, at most 200,000 characters |
 | `indexable_body(html, text)` | The plain-text part when it has content, else `plain_text(html)`, else empty. Both collapsed and limited |
 | `collapse_whitespace` | Public: reused by the index for header columns if needed |
-| Dependency | `unicode-normalization` added now (used by `excerpt.rs`, step 4). The offline build works with it |
+| Dependency | `unicode-normalization` added in step 1 for `excerpt.rs` (step 4). The offline build works with it |
 
 ## 13e. `links.rs`
 
