@@ -1,14 +1,10 @@
 mod db;
-// `excerpt` and `search_query` are used from step 5 of the Phase 4 plan (the search command);
-// until then only the tests call them.
-#[cfg_attr(not(test), allow(dead_code))]
 mod excerpt;
 mod gmail;
 mod links;
 mod mail;
 mod sanitize;
 mod sanitize_css;
-#[cfg_attr(not(test), allow(dead_code))]
 mod search_query;
 mod text;
 
@@ -48,6 +44,7 @@ pub fn run() {
             gmail::gmail_logout,
             mail::messages_list,
             mail::message_get,
+            mail::messages_search,
             links::open_link
         ])
         .run(tauri::generate_context!())

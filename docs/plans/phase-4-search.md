@@ -8,11 +8,15 @@ Status: **IN PROGRESS.**
 | 2 migration V4, index upkeep | Done | see git log |
 | 3 `search_query.rs` | Done | see git log |
 | 4 `excerpt.rs` | Done | see git log |
-| 5 `db::search_messages`, command | Not started | |
+| 5 `db::search_messages`, command | Done | see git log |
 | 6 frontend | Not started | |
 | 7 docs | Not started | |
 
 Decisions in section 9 are settled.
+
+Measured in step 5 (20,000 synthetic messages, 2,000 with a 2 KB body, **debug build** where SQLite is compiled without optimization, so a release build is faster): building took 4.5 s; first page of 50 results in 27 to 140 ms for plain words, a piece of a word, a phrase, a `from:` filter, three words, and a word that is not there, in every order. No scan or special handling is needed.
+
+Interpretations in step 5: the UI recognizes the 500-result cap by having 500 rows and no `next` (the plan lists no separate flag); the new commands report a position that does not fit the order as `other`.
 
 Verified in step 2 (were UNVERIFIED): the trigram options `case_sensitive 0` and `remove_diacritics 1` work in the bundled SQLite 3.53.2 (accents ignored both ways, case ignored, a 2-character query finds nothing); `INSERT OR REPLACE` works on an FTS5 rowid but replaces the whole row, so the code updates or inserts instead; `M::up_with_hook` runs after the SQL in the same transaction. Measured index size (1,000 messages, repetitive text): about 0.75 KB per message for headers and about 11 KB per opened 2 KB body, so plan for 10 to 20 KB per opened message, which is more than the "few MB" the first draft expected for a few thousand opened messages.
 Builds on: Phase 3 (stored bodies, `message_bodies`, `attachments`). Unblocks: nothing else; actions are independent.

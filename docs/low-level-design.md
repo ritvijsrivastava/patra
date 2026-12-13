@@ -56,6 +56,9 @@ Public API and semantics: see [database.md](database.md) section 5. Extra notes:
 | `messages_list` (command) | `Folder::parse` then `list_page`. Default limit 50. `account_id: null` merges all accounts. |
 | `open_message(db, id, download) -> MessageView` | Reads header and body. A stored body is returned and `download` is never called. Otherwise `download(header)` runs, then the body is read back (`NotFound` if it is still missing). Unknown id is `Other("unknown message N")`. Generic over `download` so tests need no Tauri |
 | `message_get` (command) | `open_message` with `gmail::download_body` |
+| `search_page(db, account?, query, order, next?, limit) -> SearchPage` | Refuses a `next` that does not fit the order (`Error::Other`). Clamps `limit` to 1..200. `parse_query`, `build_match`, then in one `db.run`: `db::search_messages` (only when there is a query) and `db::search_coverage`, always over "everything except Spam and Trash" (`Membership::HasNoneOf`). Reads one extra row to know whether there is a next page; the excerpt of each row comes from `excerpt::make`. `next` is `After(last date, id)` for the date orders and `Offset(offset + rows)` for best match, `None` at 500 |
+| `messages_search` (command) | `search_page` with the default limit 50 |
+| `SearchRow`, `Coverage`, `SearchPage` | Serializable. `SearchRow` flattens `MessageRow` next to `excerpt` |
 
 Lists and stored messages are SQLite only and work offline. Only a never-opened message uses the network, through `download`.
 

@@ -260,6 +260,7 @@ Internal control flow also uses errors: `NotFound` from `history` triggers `repa
 | Inbox total | Shown from `sync_state` with "as of <date>" while the banner is up. |
 | `gmail_refresh` (automatic at start, "Try again") | Rejects with `offline`; banner stays. |
 | Sync | Each account's report has `error.kind = "offline"`; banner shown; no red error. A network that drops packets is detected after the 10 s connect timeout. |
+| Search | Works (SQLite only). Covers header text of every synced message and the body of messages opened before |
 | Open a message | Works if it was opened before (body stored). Otherwise `offline`; the list marks which messages are stored (`has_body`). |
 | Add account | Rejects with `offline` (the token exchange needs Google). |
 | Sign out | Works locally; the Google revoke fails silently. |
@@ -293,6 +294,33 @@ sequenceDiagram
 - No account lock is taken: reading works while that account syncs.
 - Errors: `offline` and `needs_login` (which also sets the needs-login flag) go to the UI as they are. A message deleted while downloading is `not_found`.
 - A stored body is never refetched, and stays until the message is deleted.
+
+## 10c. Search (Phase 4)
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant M as mail::messages_search
+    participant Q as search_query
+    participant DB as SQLite (message_search)
+    participant X as excerpt
+    UI->>M: messages_search(accountId, query, order, next)
+    M->>Q: parse_query(query)
+    Q-->>M: terms, ignored (under 3 characters, beyond 12)
+    M->>Q: build_match(terms)
+    alt no terms
+        M->>DB: coverage only
+    else terms
+        M->>DB: search_messages (MATCH, scope, not Spam/Trash, order, page) and coverage
+        DB-->>M: hits (row + indexed text)
+        M->>X: make(text, terms) for each hit
+    end
+    M-->>UI: SearchPage { rows, next, coverage, ignored }
+```
+
+- Local only: no network, works offline. The index is kept current by sync (header text), by opening a message (body text) and by the delete paths.
+- Order: `newest` and `oldest` page with a `(date, id)` cursor; `best` pages with an offset and stops at 500 results.
+- Searching waits while a sync batch is being written (one SQLite connection).
 
 ## 11. Events (Rust to UI)
 

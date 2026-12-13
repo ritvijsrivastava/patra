@@ -12,6 +12,7 @@ Registered in `lib.rs` (`generate_handler!`). All are `async` and return a Promi
 |---|---|---|---|---|---|
 | `accounts_list` | `gmail/mod.rs` | none | `Account[]` | **No** (SQLite + keystore) | none |
 | `messages_list` | `mail.rs` | `{ accountId: number \| null, folder: string, cursor: Cursor \| null, limit?: number }` | `MessagePage` | **No** (SQLite) | none |
+| `messages_search` | `mail.rs` | `{ accountId: number \| null, query: string, order: "best" \| "newest" \| "oldest", next?: SearchNext, limit?: number }` | `SearchPage` | **No** (SQLite) | none. The query text is never logged |
 | `message_get` | `mail.rs` | `{ messageId: number }` | `MessageView` | **Only the first time** a message is opened | Downloads the body (`format=full`), sanitizes it, stores it in `message_bodies`/`attachments`. A stored message needs no network. May set the needs-login flag. Takes no account lock, so it works while that account syncs |
 | `open_link` | `links.rs` | `{ url: string }` | `void` | No | Opens the link in the system browser (`xdg-open` on Linux). Accepts only `http`, `https` (with a host) and `mailto`; anything else is `other` (HTTP 400 style `BadRequest`). Not supported off Linux yet (returns an error; see KI-10) |
 | `gmail_refresh` | `gmail/mod.rs` | `{ accountId }` | `Account` | Yes | Stores the latest Inbox size; sets or clears the needs-login flag |
@@ -27,6 +28,7 @@ Removed: `gmail_status` (replaced by `accounts_list` for local state and `gmail_
 - `folder` must be one of `INBOX`, `ARCHIVE`, `SENT`, `DRAFT`, `SPAM`, `TRASH`. Otherwise the command rejects with `unknown folder <id>`.
 - `messages_list.accountId`: `null` = unified view (all accounts); a number = one account.
 - `messages_list.limit`: default 50, clamped to 1..200.
+- `messages_search`: searches all mail except Spam and Trash, for one account or all. Terms match anywhere inside words, ignoring case and accents. `best` returns at most 500 results in total (`next` becomes `null` there; the UI shows the cap note when it has 500 rows); `newest` and `oldest` have no limit. `limit` is clamped to 1..200 (default 50). A `next` that does not fit the order, or a negative offset, is `other`. A query with nothing searchable returns no rows, `coverage`, and `ignored`.
 - `message_get` errors: `offline` (never opened, no connection), `needs_login` (never opened, sign-in rejected), `not_found` (Gmail no longer has it, or it was deleted meanwhile), `other` (unknown id, bad response).
 - `gmail_sync.accountIds`: duplicates are removed. An unknown id yields a failed `SyncReport` for it (`unknown account <id>`).
 
@@ -78,7 +80,24 @@ type StoredBody = {
   attachments: StoredAttachment[]; // names and sizes only; no download yet
 };
 type MessageView = { header: MessageHeader; body: StoredBody };
+
+type SearchOrder = "best" | "newest" | "oldest";
+// Where the next page starts. Pass the previous page's `next` back unchanged, with the same
+// query, order and scope. `after` for newest/oldest (keyset), `offset` for best.
+type SearchNext = { after: Cursor } | { offset: number };
+// A list row plus the text to show under it. U+E000 marks the start of a match and U+E001 the
+// end (split on them; never insert as HTML). The Gmail snippet, unmarked, when the matching text
+// itself has no match. null when there is nothing to show.
+type SearchRow = MessageRow & { excerpt: string | null };
+type SearchPage = {
+  rows: SearchRow[];
+  next: SearchNext | null;         // null on the last page
+  coverage: { messages: number; with_body: number }; // messages in scope; of those, with a stored body
+  ignored: string[];               // typed terms left out: under 3 characters, or beyond the 12th
+};
 ```
+
+Rust (search): `SearchPage`, `SearchRow`, `Coverage` in `mail.rs`; `SearchOrder`, `SearchNext` in `db.rs`.
 
 Rust: `AuthState`, `AccountView` (sent as `Account`), `FolderInfo`, `SyncReport`, `Progress` in `gmail/mod.rs`; `Cursor`, `MessageRow`, `MessageHeader`, `StoredBody`, `StoredAttachment` in `db.rs`; `MessagePage`, `MessageView` in `mail.rs`.
 

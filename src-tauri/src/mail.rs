@@ -1,9 +1,14 @@
-//! Read side for the UI: message lists and opened messages, straight from SQLite. A message
+//! Read side for the UI: message lists, search results and opened messages, straight from SQLite. A message
 //! that was opened before works offline. Only a message never opened asks the provider
 //! (`gmail/`) for its body, which then writes it to SQLite (PLAN.md, "Architecture").
 
-use crate::db::{self, Cursor, Db, MessageHeader, MessageRow, StoredBody};
+use crate::db::{
+    self, Cursor, Db, MAX_BEST_MATCHES, MessageHeader, MessageRow, SearchNext, SearchOrder,
+    StoredBody,
+};
+use crate::excerpt::{self, RowText};
 use crate::gmail::{self, Error, folder::Folder, session::Sessions};
+use crate::search_query;
 use serde::Serialize;
 use std::future::Future;
 use tauri::State;
@@ -96,6 +101,148 @@ pub async fn message_get(
     open_message(db, message_id, |header| async move {
         gmail::download_body(app, db, sessions, &header).await
     })
+    .await
+}
+
+/// One search result: the list row and the excerpt to show under it.
+#[derive(Serialize)]
+pub struct SearchRow {
+    #[serde(flatten)]
+    pub row: MessageRow,
+    /// The matching text with `U+E000` before and `U+E001` after each match (see `excerpt.rs`),
+    /// or the Gmail snippet when the text itself has no match. `None` when there is nothing.
+    pub excerpt: Option<String>,
+}
+
+/// How much of the searched mail can be searched in full text.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct Coverage {
+    /// Messages in the search scope.
+    pub messages: i64,
+    /// Of those, the ones with a stored body (opened before).
+    pub with_body: i64,
+}
+
+/// One page of search results.
+#[derive(Serialize)]
+pub struct SearchPage {
+    pub rows: Vec<SearchRow>,
+    /// Pass this back as `next` for the following page. `None` on the last page.
+    pub next: Option<SearchNext>,
+    pub coverage: Coverage,
+    /// What was typed but left out of the search (terms under 3 characters, terms beyond the
+    /// twelfth), as typed.
+    pub ignored: Vec<String>,
+}
+
+/// Searches the stored mail of one account, or of all accounts (`account_id: None`), except
+/// Spam and Trash. Local only: it works offline.
+///
+/// `query` is the text typed in the search box (see `search_query.rs`). When nothing in it can be
+/// searched the page has no rows, and `ignored` says what was left out. `next` is the value of
+/// the previous page's `next`; it must fit `order`.
+pub async fn search_page(
+    db: &Db,
+    account_id: Option<i64>,
+    query: &str,
+    order: SearchOrder,
+    next: Option<SearchNext>,
+    limit: i64,
+) -> Result<SearchPage, Error> {
+    match (order, next) {
+        (SearchOrder::Best, Some(SearchNext::After(_)))
+        | (SearchOrder::Newest | SearchOrder::Oldest, Some(SearchNext::Offset(_))) => {
+            return Err(Error::Other(
+                "That search position does not fit this order.".into(),
+            ));
+        }
+        (SearchOrder::Best, Some(SearchNext::Offset(offset))) if offset < 0 => {
+            return Err(Error::Other("That search position is not valid.".into()));
+        }
+        _ => {}
+    }
+    let limit = limit.clamp(1, MAX_LIMIT);
+    let parsed = search_query::parse_query(query);
+    let expression = search_query::build_match(&parsed.terms);
+    let terms = parsed.terms;
+    let (hits, (messages, with_body)) = db
+        .run(move |c| {
+            let membership = db::Membership::HasNoneOf(&["SPAM", "TRASH"]);
+            let hits = match &expression {
+                Some(expression) => {
+                    db::search_messages(c, account_id, &membership, expression, order, next, limit)?
+                }
+                None => Vec::new(),
+            };
+            Ok((hits, db::search_coverage(c, account_id, &membership)?))
+        })
+        .await?;
+
+    let mut rows: Vec<SearchRow> = Vec::with_capacity(hits.len());
+    let mut hits = hits;
+    // One more row than the page holds was read: its presence says there is a next page.
+    let more = hits.len() as i64 > limit;
+    hits.truncate(limit as usize);
+    for hit in hits {
+        let text = RowText {
+            subject: &hit.text.subject,
+            sender: &hit.text.sender,
+            recipients: &hit.text.recipients,
+            attachments: &hit.text.attachments,
+            snippet: &hit.text.snippet,
+            body: &hit.text.body,
+        };
+        let excerpt = excerpt::make(&text, &terms);
+        rows.push(SearchRow {
+            row: hit.row,
+            excerpt,
+        });
+    }
+    let next = match (more, order, rows.last()) {
+        (false, ..) | (true, _, None) => None,
+        (true, SearchOrder::Best, _) => {
+            let offset = match next {
+                Some(SearchNext::Offset(offset)) => offset,
+                _ => 0,
+            };
+            let following = offset + rows.len() as i64;
+            (following < MAX_BEST_MATCHES).then_some(SearchNext::Offset(following))
+        }
+        (true, _, Some(last)) => Some(SearchNext::After(Cursor {
+            date: last.row.date,
+            id: last.row.id,
+        })),
+    };
+    Ok(SearchPage {
+        rows,
+        next,
+        coverage: Coverage {
+            messages,
+            with_body,
+        },
+        ignored: parsed.ignored,
+    })
+}
+
+/// Searches stored mail. `account_id: null` searches all accounts. `order` is `"best"`,
+/// `"newest"` or `"oldest"`. `next` is the previous page's `next`, unchanged.
+#[tauri::command]
+pub async fn messages_search(
+    db: State<'_, Db>,
+    account_id: Option<i64>,
+    query: String,
+    order: SearchOrder,
+    next: Option<SearchNext>,
+    limit: Option<i64>,
+) -> Result<SearchPage, Error> {
+    search_page(
+        &db,
+        account_id,
+        &query,
+        order,
+        next,
+        limit.unwrap_or(DEFAULT_LIMIT),
+    )
     .await
 }
 
@@ -359,5 +506,576 @@ mod tests {
                 .get("remote_part_id")
                 .is_none()
         );
+    }
+
+    // ---- searching ----------------------------------------------------------------------------
+
+    use crate::excerpt::{MARK_END, MARK_START};
+
+    fn titled(remote_id: &str, labels: &[&str], date: i64, subject: &str) -> NewMessage {
+        let mut m = message(remote_id, date);
+        m.subject = Some(subject.into());
+        m.label_ids = labels.iter().map(|l| l.to_string()).collect();
+        m
+    }
+
+    /// Two accounts with mail about invoices, a résumé and a meeting, plus spam and trash.
+    async fn search_db() -> (Db, i64, i64) {
+        let db = Db::open_in_memory();
+        let (a, b) = db
+            .run(|c| {
+                let a = db::upsert_account(c, "gmail", "a@example.com")?;
+                let b = db::upsert_account(c, "gmail", "b@example.com")?;
+                let labels = ["INBOX", "SPAM", "TRASH"].map(|l| NewLabel {
+                    remote_id: l.into(),
+                    name: l.into(),
+                    role: None,
+                });
+                db::sync_labels(c, a, &labels)?;
+                db::sync_labels(c, b, &labels)?;
+                let mut invoice_march = titled("a-inv1", &["INBOX"], 10, "Invoice March");
+                invoice_march.from_name = Some("Billing Team".into());
+                invoice_march.from_addr = Some("billing@example.com".into());
+                let mut resume = titled("a-resume", &["INBOX"], 40, "R\u{e9}sum\u{e9} attached");
+                resume.snippet = "Please find my CV attached".into();
+                db::upsert_messages(
+                    c,
+                    a,
+                    &[
+                        invoice_march,
+                        titled("a-inv2", &["INBOX"], 30, "Invoice April"),
+                        resume,
+                        titled("a-meet", &["INBOX"], 20, "Team meeting"),
+                        titled("a-spam", &["SPAM"], 50, "Invoice from a stranger"),
+                        titled("a-trash", &["TRASH"], 60, "Invoice deleted"),
+                    ],
+                )?;
+                db::upsert_messages(c, b, &[titled("b-inv", &["INBOX"], 25, "Invoice May")])?;
+                Ok((a, b))
+            })
+            .await
+            .unwrap();
+        (db, a, b)
+    }
+
+    async fn search(db: &Db, account: Option<i64>, query: &str, order: SearchOrder) -> SearchPage {
+        search_page(db, account, query, order, None, 50)
+            .await
+            .unwrap()
+    }
+
+    fn found_subjects(page: &SearchPage) -> Vec<String> {
+        page.rows
+            .iter()
+            .map(|r| r.row.subject.clone().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_typed_query_finds_rows_with_a_marked_excerpt() {
+        let (db, _, _) = search_db().await;
+        let page = search(&db, None, "voic", SearchOrder::Newest).await;
+        assert_eq!(
+            found_subjects(&page),
+            ["Invoice April", "Invoice May", "Invoice March"]
+        );
+        let excerpt = page.rows[0].excerpt.clone().unwrap();
+        assert_eq!(excerpt, format!("In{MARK_START}voic{MARK_END}e April"));
+        assert!(page.ignored.is_empty());
+    }
+
+    #[tokio::test]
+    async fn spam_and_trash_are_left_out_and_the_scope_is_respected() {
+        let (db, a, b) = search_db().await;
+        let all = search(&db, None, "invoice", SearchOrder::Newest).await;
+        assert_eq!(all.rows.len(), 3, "no spam, no trash");
+        let mine = search(&db, Some(a), "invoice", SearchOrder::Newest).await;
+        assert_eq!(found_subjects(&mine), ["Invoice April", "Invoice March"]);
+        let theirs = search(&db, Some(b), "invoice", SearchOrder::Newest).await;
+        assert_eq!(found_subjects(&theirs), ["Invoice May"]);
+        assert_eq!(theirs.rows[0].row.account_email, "b@example.com");
+    }
+
+    #[tokio::test]
+    async fn accents_and_case_do_not_matter_and_the_excerpt_keeps_the_original_text() {
+        let (db, _, _) = search_db().await;
+        let page = search(&db, None, "RESUME", SearchOrder::Newest).await;
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(
+            page.rows[0].excerpt.clone().unwrap(),
+            format!("{MARK_START}R\u{e9}sum\u{e9}{MARK_END} attached")
+        );
+    }
+
+    #[tokio::test]
+    async fn filters_limit_a_term_to_a_column() {
+        let (db, _, _) = search_db().await;
+        assert_eq!(
+            search(&db, None, "subject:meeting", SearchOrder::Newest)
+                .await
+                .rows
+                .len(),
+            1
+        );
+        assert!(
+            search(&db, None, "from:meeting", SearchOrder::Newest)
+                .await
+                .rows
+                .is_empty()
+        );
+        let billing = search(&db, None, "from:billing", SearchOrder::Newest).await;
+        assert_eq!(found_subjects(&billing), ["Invoice March"]);
+        assert_eq!(
+            found_subjects(&search(&db, None, "from:billing invoice", SearchOrder::Newest).await),
+            ["Invoice March"],
+            "a filter and a plain term together"
+        );
+        assert!(
+            search(&db, None, "from:nobody invoice", SearchOrder::Newest)
+                .await
+                .rows
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn terms_under_three_characters_are_reported_and_not_searched() {
+        let (db, _, _) = search_db().await;
+        let page = search(&db, None, "cv invoice", SearchOrder::Newest).await;
+        assert_eq!(page.ignored, ["cv"]);
+        assert_eq!(page.rows.len(), 3, "the search ran on invoice alone");
+    }
+
+    #[tokio::test]
+    async fn when_nothing_can_be_searched_there_are_no_rows_but_the_page_explains() {
+        let (db, _, _) = search_db().await;
+        for query in ["", "   ", "cv", "a b", "\"\"", "from:"] {
+            let page = search(&db, None, query, SearchOrder::Best).await;
+            assert!(page.rows.is_empty(), "{query:?}");
+            assert!(page.next.is_none());
+            assert_eq!(
+                page.coverage.messages,
+                4 + 1,
+                "coverage is still reported: {query:?}"
+            );
+        }
+        assert_eq!(
+            search(&db, None, "cv ai", SearchOrder::Best).await.ignored,
+            ["cv", "ai"]
+        );
+        assert!(
+            search(&db, None, "", SearchOrder::Best)
+                .await
+                .ignored
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn coverage_says_how_much_mail_has_a_body() {
+        let (db, a, _) = search_db().await;
+        let page = search(&db, None, "invoice", SearchOrder::Newest).await;
+        assert_eq!(
+            page.coverage,
+            Coverage {
+                messages: 5,
+                with_body: 0
+            }
+        );
+        let id = db
+            .run(move |c| {
+                c.query_row(
+                    "SELECT id FROM messages WHERE remote_id = 'a-inv1' AND account_id = ?1",
+                    [a],
+                    |r| r.get::<_, i64>(0),
+                )
+            })
+            .await
+            .unwrap();
+        db.run(move |c| {
+            let body = NewBody {
+                html: None,
+                text: Some("the amount is forty two".into()),
+                had_remote_content: false,
+                truncated: false,
+            };
+            db::save_body(c, id, &body, &[], 1)
+        })
+        .await
+        .unwrap();
+        let page = search(&db, None, "\"forty two\"", SearchOrder::Newest).await;
+        assert_eq!(
+            page.coverage,
+            Coverage {
+                messages: 5,
+                with_body: 1
+            }
+        );
+        assert_eq!(found_subjects(&page), ["Invoice March"]);
+        assert_eq!(
+            page.rows[0].excerpt.clone().unwrap(),
+            format!("the amount is {MARK_START}forty two{MARK_END}"),
+            "a quoted phrase is one mark"
+        );
+        assert!(page.rows[0].row.has_body);
+        let separate = search(&db, None, "forty two", SearchOrder::Newest).await;
+        assert_eq!(
+            separate.rows[0].excerpt.clone().unwrap(),
+            format!("the amount is {MARK_START}forty{MARK_END} {MARK_START}two{MARK_END}"),
+            "two words are two terms, each marked"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_excerpt_falls_back_to_the_snippet_when_the_match_is_in_no_text() {
+        let (db, _, _) = search_db().await;
+        // The phrase is only in the Gmail snippet of the r\u{e9}sum\u{e9} message.
+        let page = search(&db, None, "\"find my\"", SearchOrder::Newest).await;
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(
+            page.rows[0].excerpt.clone().unwrap(),
+            format!("Please {MARK_START}find my{MARK_END} CV attached")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_order_works_and_paging_follows_the_next_value() {
+        let (db, a, _) = search_db().await;
+        db.run(move |c| {
+            let batch: Vec<NewMessage> = (0..30)
+                .map(|i| {
+                    titled(
+                        &format!("x{i}"),
+                        &["INBOX"],
+                        100 + i,
+                        &format!("Invoice bulk {i}"),
+                    )
+                })
+                .collect();
+            db::upsert_messages(c, a, &batch)
+        })
+        .await
+        .unwrap();
+        for order in [SearchOrder::Best, SearchOrder::Newest, SearchOrder::Oldest] {
+            let everything = search_page(&db, None, "invoice", order, None, 200)
+                .await
+                .unwrap();
+            assert_eq!(everything.rows.len(), 33, "{order:?}");
+            assert!(everything.next.is_none());
+            let mut seen = Vec::new();
+            let mut next = None;
+            let mut pages = 0;
+            loop {
+                let page = search_page(&db, None, "invoice", order, next, 10)
+                    .await
+                    .unwrap();
+                seen.extend(page.rows.iter().map(|r| r.row.id));
+                pages += 1;
+                match page.next {
+                    Some(n) => next = Some(n),
+                    None => break,
+                }
+            }
+            let expected: Vec<i64> = everything.rows.iter().map(|r| r.row.id).collect();
+            assert_eq!(seen, expected, "{order:?}");
+            assert_eq!(pages, 4, "33 results in pages of 10");
+        }
+        let newest = search_page(&db, None, "invoice", SearchOrder::Newest, None, 200)
+            .await
+            .unwrap();
+        let dates: Vec<i64> = newest.rows.iter().map(|r| r.row.date).collect();
+        assert!(dates.windows(2).all(|w| w[0] >= w[1]));
+        let oldest = search_page(&db, None, "invoice", SearchOrder::Oldest, None, 200)
+            .await
+            .unwrap();
+        let dates: Vec<i64> = oldest.rows.iter().map(|r| r.row.date).collect();
+        assert!(dates.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[tokio::test]
+    async fn the_next_value_has_the_shape_for_its_order() {
+        let (db, _, _) = search_db().await;
+        let newest = search_page(&db, None, "invoice", SearchOrder::Newest, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            newest.next,
+            Some(SearchNext::After(Cursor {
+                date: 30,
+                id: newest.rows[0].row.id
+            }))
+        );
+        let best = search_page(&db, None, "invoice", SearchOrder::Best, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(best.next, Some(SearchNext::Offset(1)));
+        let second = search_page(&db, None, "invoice", SearchOrder::Best, best.next, 1)
+            .await
+            .unwrap();
+        assert_eq!(second.next, Some(SearchNext::Offset(2)));
+        let last = search_page(&db, None, "invoice", SearchOrder::Best, second.next, 1)
+            .await
+            .unwrap();
+        assert_eq!(last.next, None);
+    }
+
+    #[tokio::test]
+    async fn best_match_stops_at_the_cap_with_no_next_page() {
+        let (db, a, _) = search_db().await;
+        db.run(move |c| {
+            let batch: Vec<NewMessage> = (0..520)
+                .map(|i| titled(&format!("c{i}"), &["INBOX"], 1000 + i, "Capped words"))
+                .collect();
+            db::upsert_messages(c, a, &batch)
+        })
+        .await
+        .unwrap();
+        let mut total = 0;
+        let mut pages = 0;
+        let mut next = None;
+        loop {
+            let page = search_page(&db, None, "capped words", SearchOrder::Best, next, 200)
+                .await
+                .unwrap();
+            total += page.rows.len();
+            pages += 1;
+            match page.next {
+                Some(n) => next = Some(n),
+                None => break,
+            }
+        }
+        assert_eq!(total as i64, MAX_BEST_MATCHES);
+        assert_eq!(pages, 3, "200, 200 and 100: the third page has no next");
+        let newest = search_page(&db, None, "capped words", SearchOrder::Newest, None, 200)
+            .await
+            .unwrap();
+        assert!(newest.next.is_some(), "date orders go on past 500");
+    }
+
+    #[tokio::test]
+    async fn a_position_for_another_order_is_refused() {
+        let (db, _, _) = search_db().await;
+        let after = Some(SearchNext::After(Cursor { date: 1, id: 1 }));
+        let offset = Some(SearchNext::Offset(1));
+        for (order, next) in [
+            (SearchOrder::Best, after),
+            (SearchOrder::Newest, offset),
+            (SearchOrder::Oldest, offset),
+            (SearchOrder::Best, Some(SearchNext::Offset(-5))),
+        ] {
+            let result = search_page(&db, None, "invoice", order, next, 10).await;
+            let Err(Error::Other(message)) = result else {
+                panic!("{order:?} {next:?}")
+            };
+            assert!(message.starts_with("That search position"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_page_size_is_kept_between_one_and_the_maximum() {
+        let (db, a, _) = search_db().await;
+        db.run(move |c| {
+            let batch: Vec<NewMessage> = (0..250)
+                .map(|i| titled(&format!("l{i}"), &["INBOX"], 2000 + i, "Limit words"))
+                .collect();
+            db::upsert_messages(c, a, &batch)
+        })
+        .await
+        .unwrap();
+        let zero = search_page(&db, None, "limit words", SearchOrder::Newest, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(zero.rows.len(), 1);
+        let huge = search_page(&db, None, "limit words", SearchOrder::Newest, None, 100_000)
+            .await
+            .unwrap();
+        assert_eq!(huge.rows.len() as i64, MAX_LIMIT);
+        assert!(huge.next.is_some());
+    }
+
+    #[tokio::test]
+    async fn the_page_serializes_for_the_ui() {
+        let (db, _, _) = search_db().await;
+        let page = search_page(&db, None, "cv invoice", SearchOrder::Newest, None, 1)
+            .await
+            .unwrap();
+        let json = serde_json::to_value(&page).unwrap();
+        let row = &json["rows"][0];
+        assert_eq!(
+            row["subject"], "Invoice April",
+            "the row fields sit beside the excerpt"
+        );
+        assert_eq!(row["account_email"], "a@example.com");
+        assert_eq!(row["has_body"], false);
+        assert!(row["excerpt"].as_str().unwrap().contains(MARK_START));
+        assert_eq!(json["next"]["after"]["date"], 30);
+        assert!(json["next"]["after"]["id"].is_i64());
+        assert_eq!(
+            json["coverage"],
+            serde_json::json!({"messages": 5, "with_body": 0})
+        );
+        assert_eq!(json["ignored"], serde_json::json!(["cv"]));
+        let best = search_page(&db, None, "invoice", SearchOrder::Best, None, 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&best).unwrap()["next"],
+            serde_json::json!({"offset": 1})
+        );
+        let last = search_page(&db, None, "march", SearchOrder::Best, None, 5)
+            .await
+            .unwrap();
+        assert!(serde_json::to_value(&last).unwrap()["next"].is_null());
+    }
+
+    #[tokio::test]
+    async fn special_characters_never_break_a_search() {
+        let (db, _, _) = search_db().await;
+        for query in [
+            "\"",
+            "AND",
+            "NOT invoice",
+            "-invoice",
+            "invoice*",
+            "(invoice",
+            "'; DROP TABLE messages; --",
+            "\u{0}",
+            "invoice\u{0}march",
+        ] {
+            let result = search_page(&db, None, query, SearchOrder::Best, None, 10).await;
+            assert!(result.is_ok(), "{query:?}");
+        }
+        assert_eq!(
+            search(&db, None, "march", SearchOrder::Newest)
+                .await
+                .rows
+                .len(),
+            1,
+            "the data is intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_search_needs_no_network() {
+        // `search_page` takes only the database: there is nothing to connect to.
+        let (db, _, _) = search_db().await;
+        assert!(
+            !search(&db, None, "invoice", SearchOrder::Best)
+                .await
+                .rows
+                .is_empty()
+        );
+    }
+
+    /// Times searches on a mailbox of synthetic messages. The small run is part of the suite; the
+    /// large one (20,000 messages, as the plan asks) is `--ignored` because it takes a while:
+    /// `cargo test --offline --release synthetic -- --ignored --nocapture`.
+    async fn timed_searches(messages: i64, with_bodies_every: i64, limit: std::time::Duration) {
+        let db = Db::open_in_memory();
+        let words = [
+            "invoice", "meeting", "tomorrow", "project", "update", "payment", "report", "thanks",
+            "schedule", "review", "travel", "budget", "contract", "holiday", "feedback", "release",
+        ];
+        let account = db
+            .run(|c| {
+                let a = db::upsert_account(c, "gmail", "me@example.com")?;
+                let label = NewLabel {
+                    remote_id: "INBOX".into(),
+                    name: "INBOX".into(),
+                    role: None,
+                };
+                db::sync_labels(c, a, &[label])?;
+                Ok(a)
+            })
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let mut seed = 7u64;
+        let mut next_word = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            words[((seed >> 33) as usize) % words.len()]
+        };
+        for chunk in 0..(messages / 1000) {
+            let batch: Vec<NewMessage> = (0..1000)
+                .map(|i| {
+                    let n = chunk * 1000 + i;
+                    let mut m = message(&format!("m{n}"), n);
+                    m.subject = Some(format!("{} {} {}", next_word(), next_word(), n));
+                    m.from_name = Some(format!("Person{} Surname", n % 300));
+                    m.from_addr = Some(format!("person{}@example.com", n % 300));
+                    m.snippet = format!(
+                        "{} {} {} {}",
+                        next_word(),
+                        next_word(),
+                        next_word(),
+                        next_word()
+                    );
+                    m
+                })
+                .collect();
+            db.run(move |c| db::upsert_messages(c, account, &batch))
+                .await
+                .unwrap();
+        }
+        let ids: Vec<i64> = db
+            .run(move |c| {
+                let mut stmt = c.prepare("SELECT id FROM messages WHERE id % ?1 = 0")?;
+                stmt.query_map([with_bodies_every], |r| r.get(0))?.collect()
+            })
+            .await
+            .unwrap();
+        for id in &ids {
+            let text: String = (0..300).map(|_| next_word()).collect::<Vec<_>>().join(" ");
+            let id = *id;
+            db.run(move |c| {
+                let body = NewBody {
+                    html: None,
+                    text: Some(text),
+                    had_remote_content: false,
+                    truncated: false,
+                };
+                db::save_body(c, id, &body, &[], 1)
+            })
+            .await
+            .unwrap();
+        }
+        println!(
+            "built {messages} messages, {} with bodies, in {:?}",
+            ids.len(),
+            started.elapsed()
+        );
+        for (query, order) in [
+            ("invoice", SearchOrder::Best),
+            ("invoice", SearchOrder::Newest),
+            ("voic", SearchOrder::Oldest),
+            ("from:person42 invoice", SearchOrder::Best),
+            ("\"invoice meeting\"", SearchOrder::Best),
+            ("budget holiday feedback", SearchOrder::Newest),
+            ("zzzzzz", SearchOrder::Best),
+        ] {
+            let t = std::time::Instant::now();
+            let page = search_page(&db, None, query, order, None, 50)
+                .await
+                .unwrap();
+            let elapsed = t.elapsed();
+            println!(
+                "  {query:>26} {order:?}: {} rows on the first page in {elapsed:?}",
+                page.rows.len()
+            );
+            assert!(elapsed < limit, "{query:?} {order:?} took {elapsed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn searching_two_thousand_synthetic_messages_is_fast() {
+        timed_searches(2_000, 10, std::time::Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "slow: 20,000 synthetic messages; run with --ignored"]
+    async fn searching_twenty_thousand_synthetic_messages_is_fast() {
+        timed_searches(20_000, 10, std::time::Duration::from_secs(5)).await;
     }
 }

@@ -246,6 +246,52 @@ pub struct MessageRow {
     pub has_body: bool,
 }
 
+/// How search results are ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchOrder {
+    /// Best match first (`bm25`, then newest first). Limited to [`MAX_BEST_MATCHES`] results.
+    Best,
+    Newest,
+    Oldest,
+}
+
+/// Where the next page of search results starts. Date orders continue after the last row
+/// (keyset, like the message list); best match continues at an offset, because a score is a
+/// poor keyset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchNext {
+    After(Cursor),
+    Offset(i64),
+}
+
+/// Most results the best-match order returns in total. The UI says so when it is reached.
+pub const MAX_BEST_MATCHES: i64 = 500;
+
+/// Column weights for `bm25`, in the column order of `message_search`: subject, sender,
+/// recipients, attachments, snippet, body. A match in the subject or sender outranks one in the
+/// body.
+const BM25_WEIGHTS: &str = "10.0, 5.0, 2.0, 3.0, 1.0, 1.0";
+
+/// The text of a result row as the index holds it, for building the excerpt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchText {
+    pub subject: String,
+    pub sender: String,
+    pub recipients: String,
+    pub attachments: String,
+    pub snippet: String,
+    pub body: String,
+}
+
+/// One search result: the list row and the text that matched.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    pub row: MessageRow,
+    pub text: SearchText,
+}
+
 /// A stored message header with everything the reader needs, plus the ids to fetch its body.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MessageHeader {
@@ -823,6 +869,139 @@ pub fn get_body(conn: &Connection, message_id: i64) -> rusqlite::Result<Option<S
         })?
         .collect::<Result<_, _>>()?;
     Ok(Some(body))
+}
+
+/// One page of messages whose index row matches `match_expression` (an FTS5 query built by
+/// `search_query::build_match`), in the folder and account scope, in the given order.
+/// `next` must fit the order (`After` for the date orders, `Offset` for best match) and `limit`
+/// is the page size; one extra row is read so the caller can tell whether there is a next page.
+/// Best match never goes past [`MAX_BEST_MATCHES`] results in total.
+pub fn search_messages(
+    conn: &Connection,
+    account: Option<i64>,
+    folder: &Membership,
+    match_expression: &str,
+    order: SearchOrder,
+    next: Option<SearchNext>,
+    limit: i64,
+) -> rusqlite::Result<Vec<SearchHit>> {
+    let (filter, mut params) = folder.filter(account);
+    let mut sql = format!(
+        "SELECT m.id, m.account_id, a.email, m.subject, m.from_name, m.from_addr,
+                m.date, m.snippet, m.is_read, m.is_starred, b.message_id IS NOT NULL,
+                message_search.subject, message_search.sender, message_search.recipients,
+                message_search.attachments, message_search.snippet, message_search.body
+         FROM message_search
+              JOIN messages m ON m.id = message_search.rowid
+              JOIN accounts a ON a.id = m.account_id
+              LEFT JOIN message_bodies b ON b.message_id = m.id
+         WHERE {filter} AND message_search MATCH ?{}",
+        params.len() + 1
+    );
+    params.push(Value::Text(match_expression.to_string()));
+    match (order, next) {
+        (SearchOrder::Best, next) => {
+            let offset = match next {
+                None => 0,
+                Some(SearchNext::Offset(offset)) if offset >= 0 => offset,
+                Some(_) => {
+                    return Err(rusqlite::Error::InvalidParameterName(
+                        "search position".into(),
+                    ));
+                }
+            };
+            let room = (MAX_BEST_MATCHES - offset).min(limit + 1);
+            if room <= 0 {
+                return Ok(Vec::new());
+            }
+            sql.push_str(&format!(
+                " ORDER BY bm25(message_search, {BM25_WEIGHTS}), m.date DESC, m.id DESC LIMIT ?{} OFFSET ?{}",
+                params.len() + 1,
+                params.len() + 2
+            ));
+            params.push(Value::Integer(room));
+            params.push(Value::Integer(offset));
+        }
+        (date_order, next) => {
+            let (compare, direction) = match date_order {
+                SearchOrder::Newest => ("<", "DESC"),
+                _ => (">", "ASC"),
+            };
+            match next {
+                None => {}
+                Some(SearchNext::After(cursor)) => {
+                    let n = params.len();
+                    sql.push_str(&format!(
+                        " AND (m.date {compare} ?{} OR (m.date = ?{} AND m.id {compare} ?{}))",
+                        n + 1,
+                        n + 1,
+                        n + 2
+                    ));
+                    params.push(Value::Integer(cursor.date));
+                    params.push(Value::Integer(cursor.id));
+                }
+                Some(SearchNext::Offset(_)) => {
+                    return Err(rusqlite::Error::InvalidParameterName(
+                        "search position".into(),
+                    ));
+                }
+            }
+            sql.push_str(&format!(
+                " ORDER BY m.date {direction}, m.id {direction} LIMIT ?{}",
+                params.len() + 1
+            ));
+            params.push(Value::Integer(limit + 1));
+        }
+    }
+    let mut stmt = conn.prepare(&sql)?;
+    stmt.query_map(params_from_iter(params), |r| {
+        let text = |i: usize| -> rusqlite::Result<String> {
+            Ok(r.get::<_, Option<String>>(i)?.unwrap_or_default())
+        };
+        Ok(SearchHit {
+            row: MessageRow {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                account_email: r.get(2)?,
+                subject: r.get(3)?,
+                from_name: r.get(4)?,
+                from_addr: r.get(5)?,
+                date: r.get(6)?,
+                snippet: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                is_read: r.get(8)?,
+                is_starred: r.get(9)?,
+                has_body: r.get(10)?,
+            },
+            text: SearchText {
+                subject: text(11)?,
+                sender: text(12)?,
+                recipients: text(13)?,
+                attachments: text(14)?,
+                snippet: text(15)?,
+                body: text(16)?,
+            },
+        })
+    })?
+    .collect()
+}
+
+/// How many messages are in the search scope, and how many of them have a stored body (so their
+/// full text is searchable).
+pub fn search_coverage(
+    conn: &Connection,
+    account: Option<i64>,
+    folder: &Membership,
+) -> rusqlite::Result<(i64, i64)> {
+    let (filter, params) = folder.filter(account);
+    conn.query_row(
+        &format!(
+            "SELECT count(*), count(b.message_id)
+             FROM messages m LEFT JOIN message_bodies b ON b.message_id = m.id
+             WHERE {filter}"
+        ),
+        params_from_iter(params),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
 }
 
 pub fn count_messages(conn: &Connection, account_id: i64) -> rusqlite::Result<i64> {
@@ -2124,5 +2303,551 @@ mod tests {
         );
         assert!(headers < 30 * 1024 * 1024, "headers: {headers}");
         assert!(with_bodies < 60 * 1024 * 1024, "bodies: {with_bodies}");
+    }
+
+    // ---- searching (Phase 4, step 5) --------------------------------------------------------
+
+    fn titled(remote_id: &str, labels: &[&str], date: i64, subject: &str) -> NewMessage {
+        let mut m = message(remote_id, labels);
+        m.date = date;
+        m.subject = Some(subject.into());
+        m
+    }
+
+    fn ids(hits: &[SearchHit]) -> Vec<i64> {
+        hits.iter().map(|h| h.row.id).collect()
+    }
+
+    fn all_mail() -> Membership<'static> {
+        Membership::HasNoneOf(&["SPAM", "TRASH"])
+    }
+
+    fn run(
+        conn: &Connection,
+        account: Option<i64>,
+        expression: &str,
+        order: SearchOrder,
+        next: Option<SearchNext>,
+        limit: i64,
+    ) -> Vec<SearchHit> {
+        search_messages(conn, account, &all_mail(), expression, order, next, limit).unwrap()
+    }
+
+    /// An account with labels INBOX, SPAM, TRASH and messages about invoices on dates 10 to 14.
+    fn searchable() -> (Connection, i64) {
+        let mut conn = memory();
+        let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
+        sync_labels(
+            &mut conn,
+            account,
+            &[label("INBOX"), label("SPAM"), label("TRASH")],
+        )
+        .unwrap();
+        upsert_messages(
+            &mut conn,
+            account,
+            &[
+                titled("a", &["INBOX"], 10, "Invoice one"),
+                titled("b", &["INBOX"], 12, "Invoice two"),
+                titled("c", &["INBOX"], 12, "Invoice three"),
+                titled("d", &["INBOX"], 14, "Meeting notes"),
+                titled("e", &[], 11, "Invoice archived"),
+            ],
+        )
+        .unwrap();
+        (conn, account)
+    }
+
+    #[test]
+    fn a_search_finds_messages_by_header_text() {
+        let (conn, account) = searchable();
+        let hits = run(&conn, None, "\"voic\"", SearchOrder::Newest, None, 10);
+        let want: Vec<i64> = ["b", "c", "e", "a"]
+            .iter()
+            .map(|r| id_of(&conn, account, r))
+            .collect();
+        // Dates 12, 12, 11, 10; the tie between b and c goes to the higher id first.
+        assert_eq!(ids(&hits), [want[1], want[0], want[2], want[3]]);
+        assert_eq!(
+            run(&conn, None, "\"meeting\"", SearchOrder::Newest, None, 10).len(),
+            1
+        );
+        assert!(run(&conn, None, "\"nothing\"", SearchOrder::Newest, None, 10).is_empty());
+    }
+
+    #[test]
+    fn a_search_is_limited_to_the_account_in_scope() {
+        let (mut conn, account) = searchable();
+        let other = upsert_account(&conn, "gmail", "other@example.com").unwrap();
+        sync_labels(&mut conn, other, &[label("INBOX")]).unwrap();
+        upsert_messages(
+            &mut conn,
+            other,
+            &[titled("o", &["INBOX"], 20, "Invoice other")],
+        )
+        .unwrap();
+        assert_eq!(
+            run(&conn, None, "\"invoice\"", SearchOrder::Newest, None, 10).len(),
+            5
+        );
+        let mine = run(
+            &conn,
+            Some(account),
+            "\"invoice\"",
+            SearchOrder::Newest,
+            None,
+            10,
+        );
+        assert_eq!(mine.len(), 4);
+        assert!(mine.iter().all(|h| h.row.account_id == account));
+        let theirs = run(
+            &conn,
+            Some(other),
+            "\"invoice\"",
+            SearchOrder::Newest,
+            None,
+            10,
+        );
+        assert_eq!(theirs.len(), 1);
+        assert_eq!(theirs[0].row.account_email, "other@example.com");
+    }
+
+    #[test]
+    fn spam_and_trash_are_not_searched() {
+        let (mut conn, account) = searchable();
+        upsert_messages(
+            &mut conn,
+            account,
+            &[
+                titled("s", &["SPAM"], 30, "Invoice spam"),
+                titled("t", &["TRASH", "INBOX"], 31, "Invoice trash"),
+            ],
+        )
+        .unwrap();
+        let hits = run(&conn, None, "\"invoice\"", SearchOrder::Newest, None, 10);
+        assert_eq!(
+            hits.len(),
+            4,
+            "spam and trash excluded, archived mail (no label) included"
+        );
+        let subjects: Vec<_> = hits
+            .iter()
+            .map(|h| h.row.subject.clone().unwrap())
+            .collect();
+        assert!(
+            !subjects
+                .iter()
+                .any(|s| s.contains("spam") || s.contains("trash")),
+            "{subjects:?}"
+        );
+    }
+
+    #[test]
+    fn newest_and_oldest_first_order_by_date_then_id() {
+        let (conn, account) = searchable();
+        let id = |r: &str| id_of(&conn, account, r);
+        let newest = ids(&run(
+            &conn,
+            None,
+            "\"invoice\"",
+            SearchOrder::Newest,
+            None,
+            10,
+        ));
+        assert_eq!(newest, [id("c"), id("b"), id("e"), id("a")]);
+        let oldest = ids(&run(
+            &conn,
+            None,
+            "\"invoice\"",
+            SearchOrder::Oldest,
+            None,
+            10,
+        ));
+        assert_eq!(oldest, [id("a"), id("e"), id("b"), id("c")]);
+    }
+
+    #[test]
+    fn date_orders_page_by_keyset_without_repeats_or_gaps() {
+        let (mut conn, account) = searchable();
+        let batch: Vec<NewMessage> = (0..23)
+            .map(|i| {
+                titled(
+                    &format!("p{i}"),
+                    &["INBOX"],
+                    100 + i % 5,
+                    &format!("Invoice page {i}"),
+                )
+            })
+            .collect();
+        upsert_messages(&mut conn, account, &batch).unwrap();
+        for order in [SearchOrder::Newest, SearchOrder::Oldest] {
+            let everything = ids(&run(&conn, None, "\"invoice\"", order, None, 1000));
+            assert_eq!(everything.len(), 27);
+            let mut paged = Vec::new();
+            let mut next = None;
+            loop {
+                let hits = run(&conn, None, "\"invoice\"", order, next, 7);
+                let more = hits.len() > 7;
+                paged.extend(ids(&hits[..hits.len().min(7)]));
+                if !more {
+                    break;
+                }
+                let last = &hits[6].row;
+                next = Some(SearchNext::After(Cursor {
+                    date: last.date,
+                    id: last.id,
+                }));
+            }
+            assert_eq!(paged, everything, "{order:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_message_between_pages_does_not_disturb_keyset_paging() {
+        let (mut conn, account) = searchable();
+        let first = run(&conn, None, "\"invoice\"", SearchOrder::Newest, None, 2);
+        let last = &first[1].row;
+        upsert_messages(
+            &mut conn,
+            account,
+            &[titled("late", &["INBOX"], 1000, "Invoice late")],
+        )
+        .unwrap();
+        let second = run(
+            &conn,
+            None,
+            "\"invoice\"",
+            SearchOrder::Newest,
+            Some(SearchNext::After(Cursor {
+                date: last.date,
+                id: last.id,
+            })),
+            10,
+        );
+        let seen: Vec<i64> = ids(&first[..2]).into_iter().chain(ids(&second)).collect();
+        let mut unique = seen.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(seen.len(), unique.len(), "no repeats");
+        assert_eq!(
+            seen.len(),
+            4,
+            "the four older messages, the new one is not in the middle"
+        );
+    }
+
+    #[test]
+    fn best_match_ranks_subject_and_sender_above_the_body() {
+        let (mut conn, account) = searchable();
+        let mut in_body = titled("in-body", &["INBOX"], 99, "Plain subject");
+        in_body.snippet = String::new();
+        let mut in_sender = titled("in-sender", &["INBOX"], 1, "Another plain subject");
+        in_sender.from_name = Some("Zoltan Quokka".into());
+        let mut in_subject = titled("in-subject", &["INBOX"], 1, "A quokka appears");
+        in_subject.snippet = String::new();
+        upsert_messages(&mut conn, account, &[in_body, in_sender, in_subject]).unwrap();
+        let body_id = id_of(&conn, account, "in-body");
+        save_body(
+            &mut conn,
+            body_id,
+            &body(None, Some("the quokka is mentioned here only in the body")),
+            &[],
+            1,
+        )
+        .unwrap();
+        let id = |r: &str| id_of(&conn, account, r);
+
+        let hits = run(&conn, None, "\"quokka\"", SearchOrder::Best, None, 10);
+        assert_eq!(
+            ids(&hits),
+            [id("in-subject"), id("in-sender"), id("in-body")],
+            "subject, then sender, then body"
+        );
+    }
+
+    #[test]
+    fn the_column_weights_decide_between_one_subject_match_and_many_body_matches() {
+        let (mut conn, account) = searchable();
+        let mut once_in_subject = titled("subject-once", &["INBOX"], 1, "A zebra crossing");
+        once_in_subject.snippet = String::new();
+        let mut many_in_body = titled("body-many", &["INBOX"], 2, "Plain");
+        many_in_body.snippet = String::new();
+        upsert_messages(&mut conn, account, &[once_in_subject, many_in_body]).unwrap();
+        let body_id = id_of(&conn, account, "body-many");
+        save_body(
+            &mut conn,
+            body_id,
+            &body(None, Some(&"zebra ".repeat(40))),
+            &[],
+            1,
+        )
+        .unwrap();
+        let hits = run(&conn, None, "\"zebra\"", SearchOrder::Best, None, 10);
+        let subjects: Vec<_> = hits
+            .iter()
+            .map(|h| h.row.subject.clone().unwrap())
+            .collect();
+        assert_eq!(
+            subjects,
+            ["A zebra crossing", "Plain"],
+            "one match in the subject beats forty in the body"
+        );
+    }
+
+    #[test]
+    fn best_match_breaks_ties_by_newest_first() {
+        let (mut conn, account) = searchable();
+        let same: Vec<NewMessage> = (0..5)
+            .map(|i| titled(&format!("t{i}"), &["INBOX"], 200 + i, "Tied words"))
+            .collect();
+        upsert_messages(&mut conn, account, &same).unwrap();
+        let hits = run(&conn, None, "\"tied words\"", SearchOrder::Best, None, 10);
+        let dates: Vec<i64> = hits.iter().map(|h| h.row.date).collect();
+        assert_eq!(dates, [204, 203, 202, 201, 200]);
+    }
+
+    #[test]
+    fn best_match_pages_by_offset_without_repeats() {
+        let (mut conn, account) = searchable();
+        let batch: Vec<NewMessage> = (0..17)
+            .map(|i| titled(&format!("q{i}"), &["INBOX"], 300 + i, "Invoice offset"))
+            .collect();
+        upsert_messages(&mut conn, account, &batch).unwrap();
+        let everything = ids(&run(
+            &conn,
+            None,
+            "\"invoice\"",
+            SearchOrder::Best,
+            None,
+            1000,
+        ));
+        let mut paged = Vec::new();
+        let mut offset = 0;
+        loop {
+            let hits = run(
+                &conn,
+                None,
+                "\"invoice\"",
+                SearchOrder::Best,
+                Some(SearchNext::Offset(offset)),
+                6,
+            );
+            let more = hits.len() > 6;
+            paged.extend(ids(&hits[..hits.len().min(6)]));
+            if !more {
+                break;
+            }
+            offset += 6;
+        }
+        assert_eq!(paged, everything);
+        assert_eq!(paged.len(), 21);
+    }
+
+    #[test]
+    fn best_match_never_returns_more_than_the_cap() {
+        let (mut conn, account) = searchable();
+        let batch: Vec<NewMessage> = (0..520)
+            .map(|i| titled(&format!("w{i}"), &["INBOX"], 1000 + i, "Capped words"))
+            .collect();
+        upsert_messages(&mut conn, account, &batch).unwrap();
+        let expression = "\"capped words\"";
+        let all = run(&conn, None, expression, SearchOrder::Best, None, 1000);
+        assert_eq!(
+            all.len() as i64,
+            MAX_BEST_MATCHES,
+            "one request cannot pass the cap"
+        );
+        let page = run(
+            &conn,
+            None,
+            expression,
+            SearchOrder::Best,
+            Some(SearchNext::Offset(400)),
+            200,
+        );
+        assert_eq!(page.len(), 100, "the last page is cut at the cap");
+        assert!(
+            run(
+                &conn,
+                None,
+                expression,
+                SearchOrder::Best,
+                Some(SearchNext::Offset(MAX_BEST_MATCHES)),
+                10
+            )
+            .is_empty()
+        );
+        assert!(
+            run(
+                &conn,
+                None,
+                expression,
+                SearchOrder::Best,
+                Some(SearchNext::Offset(900)),
+                10
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            run(&conn, None, expression, SearchOrder::Newest, None, 1000).len(),
+            520,
+            "date orders have no cap"
+        );
+    }
+
+    #[test]
+    fn a_position_that_does_not_fit_the_order_is_an_error() {
+        let (conn, _) = searchable();
+        let after = Some(SearchNext::After(Cursor { date: 1, id: 1 }));
+        let offset = Some(SearchNext::Offset(1));
+        for (order, next) in [
+            (SearchOrder::Best, after),
+            (SearchOrder::Newest, offset),
+            (SearchOrder::Oldest, offset),
+            (SearchOrder::Best, Some(SearchNext::Offset(-1))),
+        ] {
+            let result = search_messages(&conn, None, &all_mail(), "\"invoice\"", order, next, 5);
+            assert!(result.is_err(), "{order:?} {next:?}");
+        }
+    }
+
+    #[test]
+    fn a_hit_carries_the_row_and_the_indexed_text() {
+        let (mut conn, account) = searchable();
+        let id = id_of(&conn, account, "d");
+        save_body(
+            &mut conn,
+            id,
+            &body(Some("<p>agenda <b>items</b></p>"), None),
+            &[attachment("notes.pdf")],
+            1,
+        )
+        .unwrap();
+        let hits = run(&conn, None, "\"meeting\"", SearchOrder::Newest, None, 5);
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        assert_eq!(hit.row.id, id);
+        assert_eq!(hit.row.account_email, "me@example.com");
+        assert_eq!(hit.row.date, 14);
+        assert!(hit.row.has_body);
+        assert_eq!(hit.text.subject, "Meeting notes");
+        assert_eq!(hit.text.sender, "a@example.com");
+        assert_eq!(hit.text.attachments, "notes.pdf");
+        assert_eq!(hit.text.body, "agenda items");
+        let other = run(&conn, None, "\"invoice one\"", SearchOrder::Newest, None, 5);
+        assert!(!other[0].row.has_body);
+    }
+
+    #[test]
+    fn a_column_filter_in_the_expression_limits_the_match() {
+        let (conn, _) = searchable();
+        assert_eq!(
+            run(
+                &conn,
+                None,
+                "subject : \"meeting\"",
+                SearchOrder::Newest,
+                None,
+                5
+            )
+            .len(),
+            1
+        );
+        assert!(
+            run(
+                &conn,
+                None,
+                "sender : \"meeting\"",
+                SearchOrder::Newest,
+                None,
+                5
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            run(
+                &conn,
+                None,
+                "sender : \"a@exam\" AND \"meeting\"",
+                SearchOrder::Newest,
+                None,
+                5
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_message_opened_later_becomes_searchable_and_a_deleted_one_disappears() {
+        let (mut conn, account) = searchable();
+        let id = id_of(&conn, account, "a");
+        assert!(run(&conn, None, "\"unicorn\"", SearchOrder::Newest, None, 5).is_empty());
+        save_body(
+            &mut conn,
+            id,
+            &body(None, Some("a unicorn appears")),
+            &[],
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            ids(&run(
+                &conn,
+                None,
+                "\"unicorn\"",
+                SearchOrder::Newest,
+                None,
+                5
+            )),
+            [id]
+        );
+        delete_messages(&mut conn, account, &["a".into()]).unwrap();
+        assert!(run(&conn, None, "\"unicorn\"", SearchOrder::Newest, None, 5).is_empty());
+        assert!(run(&conn, None, "\"invoice one\"", SearchOrder::Newest, None, 5).is_empty());
+    }
+
+    #[test]
+    fn coverage_counts_the_messages_in_scope_and_those_with_a_body() {
+        let (mut conn, account) = searchable();
+        upsert_messages(&mut conn, account, &[titled("spam", &["SPAM"], 50, "Spam")]).unwrap();
+        assert_eq!(
+            search_coverage(&conn, None, &all_mail()).unwrap(),
+            (5, 0),
+            "spam is not in scope"
+        );
+        let id = id_of(&conn, account, "a");
+        save_body(&mut conn, id, &body(None, Some("text")), &[], 1).unwrap();
+        let spam = id_of(&conn, account, "spam");
+        save_body(&mut conn, spam, &body(None, Some("text")), &[], 1).unwrap();
+        assert_eq!(search_coverage(&conn, None, &all_mail()).unwrap(), (5, 1));
+        let other = upsert_account(&conn, "gmail", "other@example.com").unwrap();
+        assert_eq!(
+            search_coverage(&conn, Some(other), &all_mail()).unwrap(),
+            (0, 0)
+        );
+        assert_eq!(
+            search_coverage(&conn, Some(account), &all_mail()).unwrap(),
+            (5, 1)
+        );
+    }
+
+    #[test]
+    fn the_search_enums_use_the_names_the_ui_sends() {
+        for (json, order) in [
+            ("\"best\"", SearchOrder::Best),
+            ("\"newest\"", SearchOrder::Newest),
+            ("\"oldest\"", SearchOrder::Oldest),
+        ] {
+            assert_eq!(serde_json::from_str::<SearchOrder>(json).unwrap(), order);
+            assert_eq!(serde_json::to_string(&order).unwrap(), json);
+        }
+        assert!(serde_json::from_str::<SearchOrder>("\"relevance\"").is_err());
+        let after: SearchNext = serde_json::from_str(r#"{"after":{"date":5,"id":9}}"#).unwrap();
+        assert_eq!(after, SearchNext::After(Cursor { date: 5, id: 9 }));
+        let offset: SearchNext = serde_json::from_str(r#"{"offset":40}"#).unwrap();
+        assert_eq!(offset, SearchNext::Offset(40));
+        assert_eq!(serde_json::to_string(&offset).unwrap(), r#"{"offset":40}"#);
+        assert!(serde_json::from_str::<SearchNext>(r#"{"other":1}"#).is_err());
     }
 }

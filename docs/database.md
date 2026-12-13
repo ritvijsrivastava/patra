@@ -264,6 +264,8 @@ Everything `db.rs` exposes, and who calls it.
 | `folder_remote_ids(conn, account, &Membership)` | Ids in a folder | `sync_folder` (refresh step) |
 | `count_folder(conn, account, &Membership)` | Count in a folder | `folder_infos` |
 | `count_messages(conn, account)` | Count all | `store_batches` (progress) |
+| `search_messages(conn, account?, &Membership, match, order, next?, limit) -> Vec<SearchHit>` | FTS5 `MATCH` on `message_search` joined to `messages`, `accounts` and `message_bodies`, in the folder and account scope. Newest and oldest: `ORDER BY date, id` with a keyset `after`. Best: `ORDER BY bm25(weights 10, 5, 2, 3, 1, 1 for subject, sender, recipients, attachments, snippet, body), date DESC, id DESC` with `LIMIT/OFFSET`, never past 500 results in total. Returns one extra row for next-page detection and the indexed text of each row | `mail::search_page` |
+| `search_coverage(conn, account?, &Membership) -> (messages, with_body)` | Messages in scope and how many have a stored body | `mail::search_page` |
 | `list_messages(conn, account?, &Membership, after?, limit) -> Vec<MessageRow>` | One page of a folder (rows carry `has_body`, from a `LEFT JOIN` on `message_bodies`' primary key), newest first, one account or all (keyset paging by `(date, id)`) | `mail::list_page` (`messages_list`) |
 | `get_message_header(conn, message_id) -> Option<MessageHeader>` | One message's header, account email and provider id | step 4 (`message_get`) |
 | `save_body(conn, message_id, &NewBody, &[NewAttachment], fetched_at)` | Store or replace a body and its attachments, one transaction | step 4 (`message_get`) |
