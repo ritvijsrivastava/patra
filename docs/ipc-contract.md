@@ -12,6 +12,7 @@ Registered in `lib.rs` (`generate_handler!`). All are `async` and return a Promi
 |---|---|---|---|---|---|
 | `accounts_list` | `gmail/mod.rs` | none | `Account[]` | **No** (SQLite + keystore) | none |
 | `messages_list` | `mail.rs` | `{ accountId: number \| null, folder: string, cursor: Cursor \| null, limit?: number }` | `MessagePage` | **No** (SQLite) | none |
+| `message_get` | `mail.rs` | `{ messageId: number }` | `MessageView` | **Only the first time** a message is opened | Downloads the body (`format=full`), sanitizes it, stores it in `message_bodies`/`attachments`. A stored message needs no network. May set the needs-login flag. Takes no account lock, so it works while that account syncs |
 | `gmail_refresh` | `gmail/mod.rs` | `{ accountId }` | `Account` | Yes | Stores the latest Inbox size; sets or clears the needs-login flag |
 | `gmail_login` | `gmail/mod.rs` | `{ accountId?: number }` | `Account` | Yes | Opens the browser, listens on `127.0.0.1:<port>`, writes account row + keystore entry, caches the session. Emits `gmail-auth-url`. One at a time (`Busy` otherwise). With `accountId` it renews that account: Google preselects it and a different account is rejected with `wrong_account` before anything is saved. |
 | `gmail_sync` | `gmail/mod.rs` | `{ accountIds: number[], folder: string }` | `SyncReport[]` | Yes | Syncs labels and the folder for each account **in parallel**. Emits `gmail-sync-progress`. |
@@ -25,6 +26,7 @@ Removed: `gmail_status` (replaced by `accounts_list` for local state and `gmail_
 - `folder` must be one of `INBOX`, `ARCHIVE`, `SENT`, `DRAFT`, `SPAM`, `TRASH`. Otherwise the command rejects with `unknown folder <id>`.
 - `messages_list.accountId`: `null` = unified view (all accounts); a number = one account.
 - `messages_list.limit`: default 50, clamped to 1..200.
+- `message_get` errors: `offline` (never opened, no connection), `needs_login` (never opened, sign-in rejected), `not_found` (Gmail no longer has it, or it was deleted meanwhile), `other` (unknown id, bad response).
 - `gmail_sync.accountIds`: duplicates are removed. An unknown id yields a failed `SyncReport` for it (`unknown account <id>`).
 
 ## 2. Types
@@ -53,9 +55,31 @@ type MessageRow = {
   has_body: boolean; // the body is stored: readable offline
 };
 type MessagePage = { rows: MessageRow[]; next: Cursor | null };
+
+type MessageHeader = {
+  id: number; account_id: number; account_email: string;
+  remote_id: string;               // the provider's id
+  subject: string | null; from_name: string | null; from_addr: string | null;
+  to_addrs: string | null; cc_addrs: string | null; bcc_addrs: string | null; // raw header values
+  date: number;                    // ms since epoch
+  snippet: string; is_read: boolean; is_starred: boolean;
+};
+type StoredAttachment = {
+  filename: string; mime_type: string; size: number;
+  content_id: string | null; is_inline: boolean;
+};
+type StoredBody = {
+  html: string | null;             // sanitized; remote images carry data-patra-src instead of src
+  text: string | null;
+  had_remote_content: boolean;     // remote images were blocked: offer "Load images"
+  truncated: boolean;              // part of the message was left out (size/depth caps)
+  fetched_at: number;              // ms since epoch
+  attachments: StoredAttachment[]; // names and sizes only; no download yet
+};
+type MessageView = { header: MessageHeader; body: StoredBody };
 ```
 
-Rust: `AuthState`, `AccountView` (sent as `Account`), `FolderInfo`, `SyncReport`, `Progress` in `gmail/mod.rs`; `Cursor`, `MessageRow` in `db.rs`; `MessagePage` in `mail.rs`.
+Rust: `AuthState`, `AccountView` (sent as `Account`), `FolderInfo`, `SyncReport`, `Progress` in `gmail/mod.rs`; `Cursor`, `MessageRow`, `MessageHeader`, `StoredBody`, `StoredAttachment` in `db.rs`; `MessagePage`, `MessageView` in `mail.rs`.
 
 ### Field meanings
 

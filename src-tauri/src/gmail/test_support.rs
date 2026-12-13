@@ -69,6 +69,22 @@ pub fn api(server: &Server) -> Api {
     .for_test(server.base.clone())
 }
 
+/// A `format=full` response with the given `payload` (a MIME part as Gmail sends it).
+pub fn full_response(payload: serde_json::Value) -> String {
+    serde_json::json!({"id": "m1", "threadId": "t", "payload": payload}).to_string()
+}
+
+/// A MIME part holding `content` inline, as Gmail sends it (base64url, no padding).
+pub fn text_part(mime_type: &str, content: &str) -> serde_json::Value {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    serde_json::json!({
+        "mimeType": mime_type,
+        "filename": "",
+        "headers": [],
+        "body": {"size": content.len(), "data": URL_SAFE_NO_PAD.encode(content)},
+    })
+}
+
 /// A minimal stored message for seeding the database.
 pub fn stored_message(remote_id: &str) -> NewMessage {
     NewMessage {

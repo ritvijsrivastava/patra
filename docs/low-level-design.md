@@ -53,8 +53,10 @@ Public API and semantics: see [database.md](database.md) section 5. Extra notes:
 |---|---|
 | `list_page(db, account_id?, &Folder, cursor?, limit)` | Clamps `limit` to 1..200, asks `db::list_messages` for `limit + 1` rows, trims to `limit`, and returns `next` (the last kept row's `(date, id)`) only if the extra row existed. |
 | `messages_list` (command) | `Folder::parse` then `list_page`. Default limit 50. `account_id: null` merges all accounts. |
+| `open_message(db, id, download) -> MessageView` | Reads header and body. A stored body is returned and `download` is never called. Otherwise `download(header)` runs, then the body is read back (`NotFound` if it is still missing). Unknown id is `Other("unknown message N")`. Generic over `download` so tests need no Tauri |
+| `message_get` (command) | `open_message` with `gmail::download_body` |
 
-SQLite only; no network; works offline.
+Lists and stored messages are SQLite only and work offline. Only a never-opened message uses the network, through `download`.
 
 ## 5. `gmail/session.rs`
 
@@ -130,6 +132,7 @@ Pure logic, no I/O. API and numbers: [sync-design.md](sync-design.md) section 5.
 | `profile`, `label_total`, `labels` | Small typed wrappers. |
 | `list_message_ids(folder, token)` | Builds the query per `Folder`; page size 500. A 400 with a token → `InvalidPageToken`. |
 | `history(start, token)` | Flattens `messagesAdded`, `labelsAdded`, `labelsRemoved` into `changed`; `messagesDeleted` into `deleted`. |
+| `fetch_full(remote_id) -> ParsedBody` | One `GET messages/{id}?format=full&fields=id,payload`, then `mime::parse_body`. `NotFound` when Gmail no longer has it. No payload gives an empty body. Uses the same `get` loop (pacing, 401 refresh, retries) |
 | `fetch_metadata(ids) -> Fetched` | `buffer_unordered(concurrency)` over `fetch_one`. Never fails as a whole: stops at the first non-404 error and returns it in `Fetched.error` together with what was fetched. A message that cannot be converted is logged and skipped. Results are unordered. |
 | Wire types | `WireMessage`, `Payload`, `Header` are private; only `NewMessage`/`NewLabel` leave the module. |
 | Helpers | `parse_address`, `role_for`, `quota_limit_note`, `error_message`. |
@@ -199,6 +202,14 @@ Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`,
 | Caps | Depth 20, body 5 MB decoded (shared by all body parts, only what fits is decoded), 500 attachments. Hitting any, or invalid base64, sets `truncated` |
 | Decoding | base64url, padded or not (`URL_SAFE_NO_PAD_INDIFFERENT`) |
 | Plan deviation | None in behaviour. Added: the `truncated` handling of un-inlined text parts (the plan listed such parts as attachments) |
+
+## 13d. `gmail/mod.rs`: reading a message
+
+| Item | Detail |
+|---|---|
+| `download_body(app, db, sessions, &header)` | `open_session`, then `fetch_and_store_body`. Takes no account lock. `NeedsLogin` also calls `mark_needs_login` |
+| `fetch_and_store_body(db, api, header)` | `api.fetch_full`; sanitizes the HTML on a blocking thread; HTML that sanitizes to nothing counts as no HTML (the text is shown); `save_body`. A message gone from SQLite meanwhile is `NotFound` |
+| `now_ms()` | Milliseconds since the epoch, for `fetched_at` (`now()` is seconds) |
 
 ## 14. Concurrency map
 

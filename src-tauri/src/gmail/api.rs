@@ -8,6 +8,7 @@ use super::{
     Error,
     config::ClientConfig,
     folder::{ARCHIVE_QUERY, Folder},
+    mime::{self, ParsedBody},
     oauth,
     rate_limit::{self, MAX_RETRIES, Pacing},
 };
@@ -36,6 +37,8 @@ const CONCURRENCY: usize = 4;
 const HEADERS: [&str; 5] = ["From", "To", "Cc", "Bcc", "Subject"];
 /// Trims the `messages.get` response to what we store.
 const MESSAGE_FIELDS: &str = "id,threadId,labelIds,snippet,internalDate,payload/headers";
+/// Trims the `format=full` response to the part tree; labels and snippet are already stored.
+const FULL_FIELDS: &str = "id,payload";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -379,6 +382,22 @@ impl Api {
         (id, result)
     }
 
+    /// Fetches one message with its whole part tree (`format=full`) and reads its bodies and
+    /// attachment list. One request. `Error::NotFound` when Gmail no longer has the message.
+    pub async fn fetch_full(&self, remote_id: &str) -> Result<ParsedBody, Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            payload: Option<mime::Part>,
+        }
+        let query = [("format", "full"), ("fields", FULL_FIELDS)];
+        let wire: Wire = self.get(&format!("messages/{remote_id}"), &query).await?;
+        Ok(wire
+            .payload
+            .as_ref()
+            .map(mime::parse_body)
+            .unwrap_or_default())
+    }
+
     /// Fetches headers, labels and snippet for `ids`, [`CONCURRENCY`] requests at a time.
     ///
     /// This is the one place that fetches message metadata. Gmail's batch endpoint
@@ -558,6 +577,42 @@ mod tests {
     use super::*;
     use crate::gmail::test_support as mock;
     use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn a_full_message_is_requested_once_and_its_body_is_read() {
+        let server = mock::serve(|_| {
+            let payload = serde_json::json!({
+                "mimeType": "multipart/alternative", "filename": "", "headers": [], "body": {"size": 0},
+                "parts": [mock::text_part("text/plain", "plain"), mock::text_part("text/html", "<p>rich</p>")],
+            });
+            (200, mock::full_response(payload))
+        })
+        .await;
+        let parsed = mock::api(&server).fetch_full("m1").await.unwrap();
+        assert_eq!(parsed.text.as_deref(), Some("plain"));
+        assert_eq!(parsed.html.as_deref(), Some("<p>rich</p>"));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("/messages/m1?"), "{requests:?}");
+        assert!(requests[0].contains("format=full"), "{requests:?}");
+        assert!(requests[0].contains("fields=id%2Cpayload"), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn a_message_gmail_no_longer_has_is_not_found() {
+        let server = mock::serve(|_| (404, "{}".into())).await;
+        assert!(matches!(
+            mock::api(&server).fetch_full("gone").await,
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_full_message_without_a_payload_has_an_empty_body() {
+        let server = mock::serve(|_| (200, r#"{"id":"m1"}"#.into())).await;
+        let parsed = mock::api(&server).fetch_full("m1").await.unwrap();
+        assert_eq!(parsed, ParsedBody::default());
+    }
 
     #[test]
     fn address_forms() {

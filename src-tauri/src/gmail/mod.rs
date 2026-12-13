@@ -3,8 +3,6 @@
 pub mod api;
 pub mod config;
 pub mod folder;
-// Used from step 4 of the Phase 3 plan; until then only the tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub mod mime;
 pub mod oauth;
 mod rate_limit;
@@ -14,7 +12,8 @@ pub mod sync;
 #[cfg(test)]
 mod test_support;
 
-use crate::db::{self, Account, Db, key};
+use crate::db::{self, Account, Db, MessageHeader, NewAttachment, NewBody, key};
+use crate::sanitize;
 use api::Api;
 use folder::Folder;
 use log::{info, warn};
@@ -211,6 +210,12 @@ fn now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 fn http() -> Result<reqwest::Client, Error> {
     client(CONNECT_TIMEOUT)
 }
@@ -271,6 +276,70 @@ async fn open_session(
     )
     .await?;
     Ok(sessions.insert_if_absent(id, Arc::new(api)))
+}
+
+/// Downloads the body of a message that has none stored, and stores it. Takes no account lock:
+/// reading a message must work while that account syncs.
+pub async fn download_body(
+    app: &tauri::AppHandle,
+    db: &Db,
+    sessions: &Sessions,
+    header: &MessageHeader,
+) -> Result<(), Error> {
+    let account = Account {
+        id: header.account_id,
+        email: header.account_email.clone(),
+    };
+    let result = async {
+        let api = open_session(app, sessions, &account).await?;
+        fetch_and_store_body(db, &api, header).await
+    }
+    .await;
+    if matches!(result, Err(Error::NeedsLogin)) {
+        mark_needs_login(db, sessions, account.id).await;
+    }
+    result
+}
+
+/// Fetches a message in full, sanitizes its HTML and stores body and attachment list.
+async fn fetch_and_store_body(db: &Db, api: &Api, header: &MessageHeader) -> Result<(), Error> {
+    let parsed = api.fetch_full(&header.remote_id).await?;
+    // Sanitizing a large document takes real CPU time: keep it off the async runtime.
+    let html = match parsed.html {
+        Some(untrusted) => blocking(move || Ok(sanitize::sanitize_html(&untrusted)))
+            .await
+            .map(Some)?,
+        None => None,
+    };
+    let had_remote_content = html.as_ref().is_some_and(|h| h.had_remote_content);
+    // Everything stripped (a message that was only a script) counts as no HTML.
+    let html = html.map(|h| h.html).filter(|h| !h.trim().is_empty());
+    let body = NewBody {
+        html,
+        text: parsed.text,
+        had_remote_content,
+        truncated: parsed.truncated,
+    };
+    let attachments: Vec<NewAttachment> = parsed
+        .attachments
+        .into_iter()
+        .map(|a| NewAttachment {
+            remote_part_id: a.remote_part_id,
+            filename: a.filename,
+            mime_type: a.mime_type,
+            size: i64::try_from(a.size).unwrap_or(i64::MAX),
+            content_id: a.content_id,
+            is_inline: a.is_inline,
+        })
+        .collect();
+    let (message_id, fetched_at) = (header.id, now_ms());
+    db.run(move |c| db::save_body(c, message_id, &body, &attachments, fetched_at))
+        .await
+        .map_err(|e| match e {
+            // A sync deleted the message while its body was downloading.
+            rusqlite::Error::QueryReturnedNoRows => Error::NotFound,
+            other => other.into(),
+        })
 }
 
 /// Remembers that Google rejected the sign-in (so the UI can say so offline) and drops the session.
@@ -625,6 +694,196 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("+ Add account"), "{message}");
+    }
+
+    // ---- opening a message (Phase 3) --------------------------------------------------------
+
+    use crate::gmail::test_support as mock;
+
+    /// A database with one account and one stored message `m1`, plus its header.
+    async fn db_with_message() -> (Db, MessageHeader) {
+        let db = Db::open_in_memory();
+        let id = db
+            .run(|c| {
+                let account = db::upsert_account(c, "gmail", "me@example.com")?;
+                db::upsert_messages(c, account, &[mock::stored_message("m1")])?;
+                c.query_row("SELECT id FROM messages", [], |r| r.get::<_, i64>(0))
+            })
+            .await
+            .unwrap();
+        let header = db
+            .run(move |c| db::get_message_header(c, id))
+            .await
+            .unwrap()
+            .unwrap();
+        (db, header)
+    }
+
+    #[tokio::test]
+    async fn a_downloaded_body_is_sanitized_and_stored_with_its_attachments() {
+        let html = r#"<p onclick="x()">Hi</p><script>alert(1)</script><img src="https://track.example/p.gif">"#;
+        let server = mock::serve(move |_| {
+            let payload = serde_json::json!({
+                "mimeType": "multipart/mixed", "filename": "", "headers": [], "body": {"size": 0},
+                "parts": [
+                    mock::text_part("text/html", html),
+                    mock::text_part("text/plain", "Hi"),
+                    {"mimeType": "application/pdf", "filename": "a.pdf", "headers": [],
+                     "body": {"attachmentId": "ATT", "size": 77}},
+                ],
+            });
+            (200, mock::full_response(payload))
+        })
+        .await;
+        let (db, header) = db_with_message().await;
+
+        fetch_and_store_body(&db, &mock::api(&server), &header)
+            .await
+            .unwrap();
+
+        let id = header.id;
+        let stored = db.run(move |c| db::get_body(c, id)).await.unwrap().unwrap();
+        let html = stored.html.unwrap();
+        assert!(html.contains("<p>Hi</p>"), "{html}");
+        assert!(
+            !html.contains("script") && !html.contains("onclick"),
+            "{html}"
+        );
+        assert!(!html.contains(" src="), "{html}");
+        assert!(
+            html.contains("data-patra-src=\"https://track.example/p.gif\""),
+            "{html}"
+        );
+        assert!(stored.had_remote_content);
+        assert_eq!(stored.text.as_deref(), Some("Hi"));
+        assert!(!stored.truncated);
+        assert!(
+            stored.fetched_at > 1_600_000_000_000,
+            "milliseconds: {}",
+            stored.fetched_at
+        );
+        assert_eq!(stored.attachments.len(), 1);
+        assert_eq!(stored.attachments[0].filename, "a.pdf");
+        assert_eq!(stored.attachments[0].size, 77);
+    }
+
+    #[tokio::test]
+    async fn plain_text_mail_is_stored_without_html() {
+        let server = mock::serve(|_| {
+            (
+                200,
+                mock::full_response(mock::text_part("text/plain", "just text")),
+            )
+        })
+        .await;
+        let (db, header) = db_with_message().await;
+        fetch_and_store_body(&db, &mock::api(&server), &header)
+            .await
+            .unwrap();
+        let id = header.id;
+        let stored = db.run(move |c| db::get_body(c, id)).await.unwrap().unwrap();
+        assert_eq!(
+            (stored.html, stored.text.as_deref()),
+            (None, Some("just text"))
+        );
+        assert!(!stored.had_remote_content);
+    }
+
+    #[tokio::test]
+    async fn html_that_sanitizes_to_nothing_falls_back_to_the_text() {
+        let payload = serde_json::json!({
+            "mimeType": "multipart/alternative", "filename": "", "headers": [], "body": {"size": 0},
+            "parts": [mock::text_part("text/plain", "readable"),
+                      mock::text_part("text/html", "<script>alert(1)</script>")],
+        });
+        let server = mock::serve(move |_| (200, mock::full_response(payload.clone()))).await;
+        let (db, header) = db_with_message().await;
+        fetch_and_store_body(&db, &mock::api(&server), &header)
+            .await
+            .unwrap();
+        let id = header.id;
+        let stored = db.run(move |c| db::get_body(c, id)).await.unwrap().unwrap();
+        assert_eq!(
+            (stored.html, stored.text.as_deref()),
+            (None, Some("readable"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_deleted_while_downloading_is_not_found_and_nothing_is_stored() {
+        let server =
+            mock::serve(|_| (200, mock::full_response(mock::text_part("text/plain", "x")))).await;
+        let (db, mut header) = db_with_message().await;
+        header.id += 100; // the row is gone by the time the body arrives
+        let result = fetch_and_store_body(&db, &mock::api(&server), &header).await;
+        assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
+        let stored = db.run(|c| db::get_body(c, 1)).await.unwrap();
+        assert_eq!(stored, None);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_is_offline_and_nothing_is_stored() {
+        let api = Api::new(
+            client(Duration::from_millis(300)).unwrap(),
+            config::ClientConfig {
+                client_id: "id".into(),
+                client_secret: "secret".into(),
+                auth_uri: "http://127.0.0.1:1/auth".into(),
+                token_uri: "http://127.0.0.1:1/token".into(),
+            },
+            "refresh".into(),
+            "access".into(),
+        )
+        .for_test("http://127.0.0.1:1".into());
+        let (db, header) = db_with_message().await;
+        let result = fetch_and_store_body(&db, &api, &header).await;
+        assert!(matches!(result, Err(Error::Offline)), "{result:?}");
+        let id = header.id;
+        assert_eq!(db.run(move |c| db::get_body(c, id)).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn opening_a_message_twice_downloads_it_once_and_the_second_open_needs_no_network() {
+        let server = mock::serve(|_| {
+            (
+                200,
+                mock::full_response(mock::text_part("text/html", "<b>hi</b>")),
+            )
+        })
+        .await;
+        let (db, header) = db_with_message().await;
+        let api = mock::api(&server);
+        let id = header.id;
+
+        let first = crate::mail::open_message(&db, id, |h| {
+            let api = &api;
+            let db = &db;
+            async move { fetch_and_store_body(db, api, &h).await }
+        })
+        .await
+        .unwrap();
+        assert_eq!(first.body.html.as_deref(), Some("<b>hi</b>"));
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+
+        // The server is gone: a stored body must still open.
+        let second = crate::mail::open_message(&db, id, |_| async { Err::<(), _>(Error::Offline) })
+            .await
+            .unwrap();
+        assert_eq!(second.body, first.body);
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            1,
+            "no second request"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_never_opened_cannot_be_read_offline() {
+        let (db, header) = db_with_message().await;
+        let result =
+            crate::mail::open_message(&db, header.id, |_| async { Err::<(), _>(Error::Offline) })
+                .await;
+        assert!(matches!(result, Err(Error::Offline)));
     }
 
     #[tokio::test]

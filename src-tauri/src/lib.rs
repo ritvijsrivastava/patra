@@ -1,10 +1,7 @@
 mod db;
 mod gmail;
 mod mail;
-// Used from step 4 of the Phase 3 plan; until then only the tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 mod sanitize;
-#[cfg_attr(not(test), allow(dead_code))]
 mod sanitize_css;
 
 use tauri::Manager;
@@ -41,7 +38,8 @@ pub fn run() {
             gmail::gmail_login,
             gmail::gmail_sync,
             gmail::gmail_logout,
-            mail::messages_list
+            mail::messages_list,
+            mail::message_get
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

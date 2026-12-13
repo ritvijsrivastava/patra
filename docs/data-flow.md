@@ -260,10 +260,39 @@ Internal control flow also uses errors: `NotFound` from `history` triggers `repa
 | Inbox total | Shown from `sync_state` with "as of <date>" while the banner is up. |
 | `gmail_refresh` (automatic at start, "Try again") | Rejects with `offline`; banner stays. |
 | Sync | Each account's report has `error.kind = "offline"`; banner shown; no red error. A network that drops packets is detected after the 10 s connect timeout. |
+| Open a message | Works if it was opened before (body stored). Otherwise `offline`; the list marks which messages are stored (`has_body`). |
 | Add account | Rejects with `offline` (the token exchange needs Google). |
 | Sign out | Works locally; the Google revoke fails silently. |
 
 The banner clears on the next successful network action or when the browser fires `online`.
+
+## 10b. Open a message (Phase 3)
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant M as mail::message_get
+    participant DB as SQLite
+    participant G as gmail::download_body
+    participant API as Gmail API
+    UI->>M: message_get(messageId)
+    M->>DB: get_message_header + get_body
+    alt body stored
+        DB-->>M: body (no network)
+    else never opened
+        M->>G: download_body(header)
+        G->>API: GET messages/{id}?format=full (open_session, may refresh the token)
+        API-->>G: part tree
+        G->>G: mime::parse_body, then sanitize_html (blocking thread)
+        G->>DB: save_body (one transaction)
+        M->>DB: get_body
+    end
+    M-->>UI: MessageView { header, body }
+```
+
+- No account lock is taken: reading works while that account syncs.
+- Errors: `offline` and `needs_login` (which also sets the needs-login flag) go to the UI as they are. A message deleted while downloading is `not_found`.
+- A stored body is never refetched, and stays until the message is deleted.
 
 ## 11. Events (Rust to UI)
 

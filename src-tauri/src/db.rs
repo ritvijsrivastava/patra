@@ -191,7 +191,6 @@ pub struct MessageRow {
 }
 
 /// A stored message header with everything the reader needs, plus the ids to fetch its body.
-#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MessageHeader {
     pub id: i64,
@@ -206,12 +205,12 @@ pub struct MessageHeader {
     pub cc_addrs: Option<String>,
     pub bcc_addrs: Option<String>,
     pub date: i64,
+    pub snippet: String,
     pub is_read: bool,
     pub is_starred: bool,
 }
 
 /// A body as the provider module hands it over. `html` is already sanitized.
-#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
 pub struct NewBody {
     pub html: Option<String>,
     pub text: Option<String>,
@@ -219,7 +218,6 @@ pub struct NewBody {
     pub truncated: bool,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
 pub struct NewAttachment {
     pub remote_part_id: Option<String>,
     pub filename: String,
@@ -230,7 +228,6 @@ pub struct NewAttachment {
 }
 
 /// A stored body with its attachments.
-#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StoredBody {
     pub html: Option<String>,
@@ -242,7 +239,6 @@ pub struct StoredBody {
     pub attachments: Vec<StoredAttachment>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StoredAttachment {
     pub filename: String,
@@ -629,14 +625,13 @@ pub fn list_messages(
 }
 
 /// One stored message header, or `None` when there is no such message.
-#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
 pub fn get_message_header(
     conn: &Connection,
     message_id: i64,
 ) -> rusqlite::Result<Option<MessageHeader>> {
     conn.query_row(
         "SELECT m.id, m.account_id, a.email, m.remote_id, m.subject, m.from_name, m.from_addr,
-                m.to_addrs, m.cc_addrs, m.bcc_addrs, m.date, m.is_read, m.is_starred
+                m.to_addrs, m.cc_addrs, m.bcc_addrs, m.date, m.snippet, m.is_read, m.is_starred
          FROM messages m JOIN accounts a ON a.id = m.account_id
          WHERE m.id = ?1",
         [message_id],
@@ -653,8 +648,9 @@ pub fn get_message_header(
                 cc_addrs: r.get(8)?,
                 bcc_addrs: r.get(9)?,
                 date: r.get(10)?,
-                is_read: r.get(11)?,
-                is_starred: r.get(12)?,
+                snippet: r.get::<_, Option<String>>(11)?.unwrap_or_default(),
+                is_read: r.get(12)?,
+                is_starred: r.get(13)?,
             })
         },
     )
@@ -666,7 +662,6 @@ pub fn get_message_header(
 /// Stores the body and attachment list of a message, replacing any earlier ones, in one
 /// transaction. Fails with `QueryReturnedNoRows` when the message no longer exists (it was
 /// deleted by a sync while its body was downloading).
-#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
 pub fn save_body(
     conn: &mut Connection,
     message_id: i64,
@@ -718,7 +713,6 @@ pub fn save_body(
 }
 
 /// The stored body of a message with its attachments, or `None` when it was never opened.
-#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
 pub fn get_body(conn: &Connection, message_id: i64) -> rusqlite::Result<Option<StoredBody>> {
     let stored = conn
         .query_row(
