@@ -4,6 +4,9 @@ mod links;
 mod mail;
 mod sanitize;
 mod sanitize_css;
+// Used from step 2 of the Phase 4 plan (the search index); until then only the tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod text;
 
 use tauri::Manager;
 

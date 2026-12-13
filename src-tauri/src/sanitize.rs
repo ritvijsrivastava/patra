@@ -88,7 +88,7 @@ fn contains_style_tag(html: &str) -> bool {
 }
 
 /// The byte index of the first `needle` (lower-case ASCII) in `haystack`, ignoring ASCII case.
-fn find_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+pub(crate) fn find_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
     haystack
         .as_bytes()
         .windows(needle.len())
@@ -218,7 +218,7 @@ fn mark_remote_images(sanitized: &str) -> (String, bool) {
 /// Byte length of the tag that starts at the beginning of `text` (which begins with `<`).
 /// A `>` inside a quoted attribute value does not end the tag. An unterminated tag runs to
 /// the end of the text.
-fn tag_end(text: &str) -> usize {
+pub(crate) fn tag_end(text: &str) -> usize {
     let mut in_quotes = false;
     for (index, byte) in text.bytes().enumerate().skip(1) {
         match byte {

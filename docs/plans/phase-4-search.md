@@ -1,6 +1,18 @@
 # Plan: Phase 4, search
 
-Status: **PLAN ONLY. Nothing implemented.** Decisions in section 9 are settled. Waiting for your go.
+Status: **IN PROGRESS.**
+
+| Step | State | Commit |
+|---|---|---|
+| 1 `text.rs` | Done | see git log |
+| 2 migration V4, index upkeep | Not started | |
+| 3 `search_query.rs` | Not started | |
+| 4 `excerpt.rs` | Not started | |
+| 5 `db::search_messages`, command | Not started | |
+| 6 frontend | Not started | |
+| 7 docs | Not started | |
+
+Decisions in section 9 are settled.
 Builds on: Phase 3 (stored bodies, `message_bodies`, `attachments`). Unblocks: nothing else; actions are independent.
 Changed since the first draft: "fuzzy" now means **pieces inside words** (substring matching), not typo tolerance. This replaces the planned word-based index with a trigram index and supersedes the "no trigram for now" line in `PLAN.md`. Terms shorter than 3 characters are **ignored** (decided), which removes the slow scan from the design.
 

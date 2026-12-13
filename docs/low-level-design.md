@@ -206,6 +206,15 @@ Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`,
 | Decoding | base64url, padded or not (`URL_SAFE_NO_PAD_INDIFFERENT`) |
 | Plan deviation | None in behaviour. Added: the `truncated` handling of un-inlined text parts (the plan listed such parts as attachments) |
 
+## 13f. `text.rs` (Phase 4, step 1; not wired in yet)
+
+| Item | Detail |
+|---|---|
+| `plain_text(html) -> String` | Text of stored (sanitized) HTML for the search index. Scans with `sanitize::tag_end`. Block tags (`p div br li tr td th h1`-`h6 blockquote pre hr table`) become a space, other tags vanish (so `he<b>llo</b>` stays one word), `<style>` content is skipped, a `<` not followed by a letter or `/` is text, entities decoded in one pass (`&amp; &lt; &gt; &quot; &#39; &#x27; &nbsp;`), whitespace collapsed to single spaces, at most 200,000 characters |
+| `indexable_body(html, text)` | The plain-text part when it has content, else `plain_text(html)`, else empty. Both collapsed and limited |
+| `collapse_whitespace` | Public: reused by the index for header columns if needed |
+| Dependency | `unicode-normalization` added now (used by `excerpt.rs`, step 4). The offline build works with it |
+
 ## 13e. `links.rs`
 
 | Item | Detail |

@@ -4,6 +4,7 @@ One line per change that affects design, behaviour, or these docs. Newest first.
 
 Rule: every code change that touches something described in `docs/` adds a line here. See [README.md](README.md#keep-the-docs-true).
 
+- 2026-12-13: Phase 4 step 1: src-tauri/src/text.rs (plain text from stored HTML for the search index, 16 tests); added unicode-normalization. Not wired in yet.
 - 2026-12-13: Phase 4 plan: terms under 3 characters are ignored and reported (no slow scan). Still plan only.
 - 2026-12-13: Phase 4 plan changed to substring matching (trigram index, Rust excerpts) instead of typo tolerance, as requested. Still plan only.
 - 2026-12-13: Phase 4 plan updated with decisions: selectable order (best match default, newest, oldest), fuzzy matching, / and Ctrl+K shortcuts. Still plan only.

@@ -33,6 +33,7 @@ tauri-plugin-log = "2.10.2"
 ammonia = "4.2.6"
 encoding_rs = "0.8.44"
 cssparser = "0.38.0"
+unicode-normalization = "0.1.25"
 
 
 [profile.release]
