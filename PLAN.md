@@ -198,7 +198,7 @@ Header fetching:
    4. Gmail client: authenticated requests, token refresh, backoff. (half a day)
    5. Labels sync and initial header sync with resume. (half a day to 1 day)
    6. Incremental sync via `history.list`, reconcile on 404. (half a day)
-3. DONE (needs a manual test of the built app). Reading: message view, bodies, sanitized HTML, images blocked, strict CSP. See docs/plans/phase-3-message-view.md and ADR-035. Originally: message view, bodies, sanitized HTML, images blocked. (3 to 4 days) The read-only message list (flat, unified or per account, paged) was pulled forward earlier; rows were not clickable.
+3. DONE (tested by the user in the built app). Reading: message view, bodies, sanitized HTML, images blocked, strict CSP. See docs/plans/phase-3-message-view.md and ADR-035. Originally: message view, bodies, sanitized HTML, images blocked. (3 to 4 days) The read-only message list (flat, unified or per account, paged) was pulled forward earlier; rows were not clickable.
 4. Search: bodies in window, FTS5 index, search box. (2 days)
 
 Estimates assume one developer working full days.

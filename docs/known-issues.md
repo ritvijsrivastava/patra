@@ -13,7 +13,6 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-17 | Low | One early "Sign in again" right after revoking ended with a token Google rejected (not reproduced) |
 | KI-18 | Low | `<style>` blocks in HTML mail are dropped, so some newsletters look plain (planned for after Phase 3) |
 | KI-19 | Low | Links in plain-text mail are not clickable (planned for after Phase 3) |
-| KI-20 | Medium | The reading pane and CSP are not yet verified in the built app (WebKitGTK); the CSP is not enforced by `tauri dev` |
 | KI-21 | Low | `cid:` inline images in mail are not shown (the sanitizer drops them) |
 
 ## KI-10
@@ -39,9 +38,6 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 
 ---
 
-## KI-20
-**The reading pane and CSP are not yet verified in the built app.** Everything was verified with automated tests and, for the iframe and CSP, in Chromium 158 with a throwaway harness. Tauri on Linux uses WebKitGTK, and `tauri dev` does not enforce the CSP (Tauri adds it to assets it serves itself; UNVERIFIED, from reading its source). Manual test: `npm run tauri build -- --no-bundle`, run `src-tauri/target/release/patra`, then the checklist in docs/plans/phase-3-message-view.md section 11. If a message shows no colours, see ADR-035 (style nonce).
-
 ## KI-21
 **`cid:` inline images are not shown.** Mail that embeds images from its own attachments (`<img src="cid:...">`) shows a blank spot, because the sanitizer drops any image source that is not a `data:` raster or a remote URL. The attachment list records `content_id` and `is_inline`, so a later change can resolve them after attachment download exists.
 
@@ -58,6 +54,7 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-13 | Multi-account change not run in a Tauri window or against real Gmail | Manual run of the checklist (plans/multi-account-and-fixes.md section 7 and the extended list): reported by the user as all working as expected |
 | KI-14 | "Sign in again" could add a different account instead of renewing the flagged one | `login_hint` plus an email check; a different account is rejected with `wrong_account` before anything is saved (ADR-034). Verified manually with two real Google accounts (renew, wrong account, stale error cleared) |
 | KI-06 | Spam/trash "synced" rule counted `in_progress` | By design, made explicit: renamed to `folder_requested`, documented, tested (ADR-033). Requiring `done` would lose data |
-| KI-12 | `csp` was null | Strict CSP in `tauri.conf.json` (ADR-035), guarded by `src/lib/csp.test.ts`. Only applies to the built app, not `tauri dev` (see security.md). Verified in Chromium, not yet in WebKitGTK |
+| KI-20 | The reading pane and CSP were not verified in the built app | Tested by the user in the built app (WebKitGTK) and reported as working. The CSP still applies only to the built app, not `tauri dev` |
+| KI-12 | `csp` was null | Strict CSP in `tauri.conf.json` (ADR-035), guarded by `src/lib/csp.test.ts`. Only applies to the built app, not `tauri dev` (see security.md). Verified in Chromium and, by the user, in the built app |
 | KI-04 | Page title was the template text | `src/app.html` title is `Patra`; window title in `tauri.conf.json` is `Patra` (`productName` and `identifier` unchanged so data paths stay) |
 | KI-09 | `gmail_status` needed the network | Replaced by `accounts_list` (local) and `gmail_refresh` (network) |

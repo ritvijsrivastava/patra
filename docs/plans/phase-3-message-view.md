@@ -1,6 +1,6 @@
 # Plan: Phase 3, open a message
 
-Status: **IMPLEMENTED (all 7 steps). Waiting for your manual test of the built app (section 11), KI-20.**
+Status: **IMPLEMENTED and tested by the user in the built app (section 11).** Marking messages read is not part of Phase 3 (needs the `gmail.modify` scope); it comes with the actions phase.
 
 | Step | State | Commit |
 |---|---|---|
