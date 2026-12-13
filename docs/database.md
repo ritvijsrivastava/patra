@@ -28,6 +28,8 @@ erDiagram
     accounts ||--o{ messages : "messages.account_id"
     accounts ||--o{ sync_state : "sync_state.account_id"
     messages ||--o{ message_labels : "message_labels.message_id"
+    messages ||--o| message_bodies : "message_bodies.message_id"
+    messages ||--o{ attachments : "attachments.message_id"
     labels   ||--o{ message_labels : "message_labels.label_id"
 
     accounts {
@@ -62,6 +64,24 @@ erDiagram
     message_labels {
         INTEGER message_id PK
         INTEGER label_id PK
+    }
+    message_bodies {
+        INTEGER message_id PK
+        TEXT html
+        TEXT text
+        INTEGER had_remote_content
+        INTEGER truncated
+        INTEGER fetched_at
+    }
+    attachments {
+        INTEGER id PK
+        INTEGER message_id
+        TEXT remote_part_id
+        TEXT filename
+        TEXT mime_type
+        INTEGER size
+        TEXT content_id
+        INTEGER is_inline
     }
     sync_state {
         INTEGER account_id PK
@@ -113,6 +133,36 @@ Indexes: `messages_by_date (account_id, date DESC)`, `messages_by_thread (accoun
 Many-to-many link. `PRIMARY KEY (message_id, label_id)`. Index `message_labels_by_label (label_id, message_id)`.
 `UNREAD` and `STARRED` are also stored here as ordinary labels.
 
+### `message_bodies` (migration V3)
+One row per message that has been opened. **The row is the "readable offline" state**: there is no separate `body_state` column. Lists show it as `has_body`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `message_id` | INTEGER PK | `messages.id`. |
+| `html` | TEXT | Sanitized HTML (see [low-level-design.md](low-level-design.md) 13b). NULL when the message has no HTML part. Remote images carry `data-patra-src`. The raw HTML is never stored. |
+| `text` | TEXT | Plain text part. NULL when none. |
+| `had_remote_content` | INTEGER NOT NULL | 1 when the sanitizer blocked remote images (enables the "Load images" button). |
+| `truncated` | INTEGER NOT NULL | 1 when part of the message was left out (size, depth or attachment caps, or a body Gmail did not inline). |
+| `fetched_at` | INTEGER NOT NULL | ms since the Unix epoch. |
+
+A re-synced message keeps its row id (`upsert_messages` updates in place), so the body survives flag changes.
+
+### `attachments` (migration V3)
+Names and sizes only; nothing is downloaded yet.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | INTEGER PK | Order of insertion is the display order. |
+| `message_id` | INTEGER NOT NULL | `messages.id`. |
+| `remote_part_id` | TEXT | Gmail `attachmentId`, for a later download. |
+| `filename` | TEXT NOT NULL | `attachment` when the part had no name. |
+| `mime_type` | TEXT NOT NULL | Lower-case. |
+| `size` | INTEGER NOT NULL | Bytes. |
+| `content_id` | TEXT | Without angle brackets, for `cid:` references. |
+| `is_inline` | INTEGER NOT NULL | `Content-Disposition: inline` with a `Content-ID`. |
+
+Index: `attachments_by_message (message_id)`.
+
 ### `sync_state`
 Per-account progress, not user data. `PRIMARY KEY (account_id, key)`.
 
@@ -157,10 +207,10 @@ Because there are no foreign keys:
 | # | Rule | Implemented in |
 |---|---|---|
 | 1 | Every delete goes through one function in `db.rs`. | `delete_account`, `delete_messages`, `delete_labels` |
-| 2 | `delete_messages` removes `message_labels` first, then `messages`, in one transaction. | `db::delete_messages` |
+| 2 | `delete_messages` removes `message_labels`, `message_bodies` and `attachments` of the message first, then `messages`, in one transaction. | `db::delete_messages` |
 | 3 | `delete_labels` removes links for those labels, then the labels, in one transaction (inside the caller's). | `db::delete_labels`, called by `sync_labels` |
-| 4 | `delete_account` removes `message_labels`, `messages`, `labels`, `sync_state`, then the account, in one transaction. The caller also clears the keystore entry. | `db::delete_account`, `gmail_logout` |
-| 5 | Inserts check the account exists in the same transaction. | `ensure_account` in `sync_labels`, `upsert_messages` |
+| 4 | `delete_account` removes `message_labels`, `message_bodies`, `attachments`, `messages`, `labels`, `sync_state`, then the account, in one transaction. The caller also clears the keystore entry. | `db::delete_account`, `gmail_logout` |
+| 5 | Inserts check the parent exists in the same transaction: the account for labels and messages, the message for a body. A body for a message deleted meanwhile fails with `QueryReturnedNoRows`. | `ensure_account` in `sync_labels`, `upsert_messages`; the check in `save_body` |
 | 6 | Folder syncs and repair end with an orphan sweep that logs a warning if it removes anything. | `sync::sweep_orphans` → `db::sweep_orphans` |
 | 7 | Tests create data, run each delete, assert no orphans. | `db.rs` tests |
 
@@ -186,8 +236,11 @@ Everything `db.rs` exposes, and who calls it.
 | `folder_remote_ids(conn, account, &Membership)` | Ids in a folder | `sync_folder` (refresh step) |
 | `count_folder(conn, account, &Membership)` | Count in a folder | `folder_infos` |
 | `count_messages(conn, account)` | Count all | `store_batches` (progress) |
-| `list_messages(conn, account?, &Membership, after?, limit) -> Vec<MessageRow>` | One page of a folder, newest first, one account or all (keyset paging by `(date, id)`) | `mail::list_page` (`messages_list`) |
-| `sweep_orphans(conn)` | Delete dangling links | `sync::sweep_orphans` |
+| `list_messages(conn, account?, &Membership, after?, limit) -> Vec<MessageRow>` | One page of a folder (rows carry `has_body`, from a `LEFT JOIN` on `message_bodies`' primary key), newest first, one account or all (keyset paging by `(date, id)`) | `mail::list_page` (`messages_list`) |
+| `get_message_header(conn, message_id) -> Option<MessageHeader>` | One message's header, account email and provider id | step 4 (`message_get`) |
+| `save_body(conn, message_id, &NewBody, &[NewAttachment], fetched_at)` | Store or replace a body and its attachments, one transaction | step 4 (`message_get`) |
+| `get_body(conn, message_id) -> Option<StoredBody>` | The stored body with attachments; `None` if never opened | step 4 (`message_get`) |
+| `sweep_orphans(conn)` | Delete dangling links, bodies and attachments | `sync::sweep_orphans` |
 | `get_state` / `set_state` / `delete_state` | `sync_state` access | `sync.rs`, `folder_infos` |
 
 ### `Membership` and folder queries
@@ -226,7 +279,7 @@ Note: functions that take `&mut Connection` open their own transaction. Composin
 
 ## 7. Migrations
 
-- `migrations()` returns `Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2)])`. V2 only adds the index `messages_by_date_all`; existing data is untouched.
+- `migrations()` returns `Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2), M::up(SCHEMA_V3)])`. V2 only adds the index `messages_by_date_all`. V3 adds `message_bodies`, `attachments` and `attachments_by_message`. Neither touches existing data (test `upgrading_a_version_2_database_keeps_its_messages`).
 - Version lives in `PRAGMA user_version`. `to_latest` runs on every start.
 - Test `migrations_are_valid` calls `validate()`.
 - Add a change: append `M::up("...")`. Never edit an earlier entry. See [how-to.md](how-to.md#add-a-migration).
@@ -236,10 +289,7 @@ Note: functions that take `&mut Connection` open their own transaction. Composin
 | Change | Phase |
 |---|---|
 | `accounts.sync_window_days` | 3 |
-| `messages.body_state` (`none`, `text_only`, `full`) | 3 |
-| `message_bodies` | 3 |
 | `message_search` (FTS5, `unicode61`, diacritics removed, prefix indexes) | 4 |
-| `attachments` (metadata only) | later |
 | `app_settings` (global settings) | later |
 
 ## 9. Performance notes

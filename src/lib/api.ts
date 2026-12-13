@@ -45,6 +45,8 @@ export type MessageRow = {
   snippet: string;
   is_read: boolean;
   is_starred: boolean;
+  /** The body is stored, so the message opens without a connection. */
+  has_body: boolean;
 };
 
 export type MessagePage = { rows: MessageRow[]; next: Cursor | null };

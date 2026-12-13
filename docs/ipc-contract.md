@@ -50,6 +50,7 @@ type MessageRow = {
   subject: string | null; from_name: string | null; from_addr: string | null;
   date: number;                    // ms since epoch
   snippet: string; is_read: boolean; is_starred: boolean;
+  has_body: boolean; // the body is stored: readable offline
 };
 type MessagePage = { rows: MessageRow[]; next: Cursor | null };
 ```

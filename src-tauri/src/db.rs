@@ -89,8 +89,33 @@ const SCHEMA_V2: &str = "
 CREATE INDEX messages_by_date_all ON messages (date DESC, id DESC);
 ";
 
+/// Schema version 3: message bodies and attachment lists, filled when a message is opened.
+/// A message has a body row once it has been opened; that row is what makes it readable offline.
+const SCHEMA_V3: &str = "
+CREATE TABLE message_bodies (
+    message_id INTEGER PRIMARY KEY,       -- messages.id
+    html TEXT,                            -- already sanitized; NULL if the message has no HTML part
+    text TEXT,                            -- plain text; NULL if none
+    had_remote_content INTEGER NOT NULL,  -- the sanitizer blocked remote images
+    truncated INTEGER NOT NULL,           -- part of the message was left out (size or depth caps)
+    fetched_at INTEGER NOT NULL           -- ms since the Unix epoch
+);
+
+CREATE TABLE attachments (
+    id INTEGER PRIMARY KEY,
+    message_id INTEGER NOT NULL,
+    remote_part_id TEXT,                  -- provider attachment id, for a later download
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    content_id TEXT,                      -- for inline images (cid:)
+    is_inline INTEGER NOT NULL
+);
+CREATE INDEX attachments_by_message ON attachments (message_id);
+";
+
 fn migrations() -> Migrations<'static> {
-    Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2)])
+    Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2), M::up(SCHEMA_V3)])
 }
 
 /// Handle to the database. Cheap to clone. All access goes through one connection, which
@@ -161,6 +186,70 @@ pub struct MessageRow {
     pub snippet: String,
     pub is_read: bool,
     pub is_starred: bool,
+    /// The body is stored, so the message opens without a connection.
+    pub has_body: bool,
+}
+
+/// A stored message header with everything the reader needs, plus the ids to fetch its body.
+#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MessageHeader {
+    pub id: i64,
+    pub account_id: i64,
+    pub account_email: String,
+    /// The provider's id for this message.
+    pub remote_id: String,
+    pub subject: Option<String>,
+    pub from_name: Option<String>,
+    pub from_addr: Option<String>,
+    pub to_addrs: Option<String>,
+    pub cc_addrs: Option<String>,
+    pub bcc_addrs: Option<String>,
+    pub date: i64,
+    pub is_read: bool,
+    pub is_starred: bool,
+}
+
+/// A body as the provider module hands it over. `html` is already sanitized.
+#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
+pub struct NewBody {
+    pub html: Option<String>,
+    pub text: Option<String>,
+    pub had_remote_content: bool,
+    pub truncated: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
+pub struct NewAttachment {
+    pub remote_part_id: Option<String>,
+    pub filename: String,
+    pub mime_type: String,
+    pub size: i64,
+    pub content_id: Option<String>,
+    pub is_inline: bool,
+}
+
+/// A stored body with its attachments.
+#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StoredBody {
+    pub html: Option<String>,
+    pub text: Option<String>,
+    pub had_remote_content: bool,
+    pub truncated: bool,
+    /// ms since the Unix epoch.
+    pub fetched_at: i64,
+    pub attachments: Vec<StoredAttachment>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StoredAttachment {
+    pub filename: String,
+    pub mime_type: String,
+    pub size: i64,
+    pub content_id: Option<String>,
+    pub is_inline: bool,
 }
 
 pub struct NewLabel {
@@ -281,10 +370,14 @@ pub fn get_account(conn: &Connection, account_id: i64) -> rusqlite::Result<Optio
 /// The caller also removes the keystore entry.
 pub fn delete_account(conn: &mut Connection, account_id: i64) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    tx.execute(
-        "DELETE FROM message_labels WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)",
-        [account_id],
-    )?;
+    for child in ["message_labels", "message_bodies", "attachments"] {
+        tx.execute(
+            &format!(
+                "DELETE FROM {child} WHERE message_id IN (SELECT id FROM messages WHERE account_id = ?1)"
+            ),
+            [account_id],
+        )?;
+    }
     for table in ["messages", "labels", "sync_state"] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE account_id = ?1"),
@@ -402,7 +495,8 @@ pub fn upsert_messages(
     tx.commit()
 }
 
-/// Removes messages and their label links, in one transaction. Unknown ids are ignored.
+/// Removes messages with their label links, body and attachments, in one transaction. Unknown
+/// ids are ignored.
 pub fn delete_messages(
     conn: &mut Connection,
     account_id: i64,
@@ -413,11 +507,15 @@ pub fn delete_messages(
     }
     let tx = conn.transaction()?;
     for remote_id in remote_ids {
-        tx.execute(
-            "DELETE FROM message_labels WHERE message_id IN
-               (SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2)",
-            params![account_id, remote_id],
-        )?;
+        for child in ["message_labels", "message_bodies", "attachments"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {child} WHERE message_id IN
+                       (SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2)"
+                ),
+                params![account_id, remote_id],
+            )?;
+        }
         tx.execute(
             "DELETE FROM messages WHERE account_id = ?1 AND remote_id = ?2",
             params![account_id, remote_id],
@@ -490,8 +588,9 @@ pub fn list_messages(
     let (filter, mut params) = folder.filter(account);
     let mut sql = format!(
         "SELECT m.id, m.account_id, a.email, m.subject, m.from_name, m.from_addr,
-                m.date, m.snippet, m.is_read, m.is_starred
+                m.date, m.snippet, m.is_read, m.is_starred, b.message_id IS NOT NULL
          FROM messages m JOIN accounts a ON a.id = m.account_id
+              LEFT JOIN message_bodies b ON b.message_id = m.id
          WHERE {filter}"
     );
     if let Some(c) = after {
@@ -523,9 +622,140 @@ pub fn list_messages(
             snippet: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
             is_read: r.get(8)?,
             is_starred: r.get(9)?,
+            has_body: r.get(10)?,
         })
     })?
     .collect()
+}
+
+/// One stored message header, or `None` when there is no such message.
+#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
+pub fn get_message_header(
+    conn: &Connection,
+    message_id: i64,
+) -> rusqlite::Result<Option<MessageHeader>> {
+    conn.query_row(
+        "SELECT m.id, m.account_id, a.email, m.remote_id, m.subject, m.from_name, m.from_addr,
+                m.to_addrs, m.cc_addrs, m.bcc_addrs, m.date, m.is_read, m.is_starred
+         FROM messages m JOIN accounts a ON a.id = m.account_id
+         WHERE m.id = ?1",
+        [message_id],
+        |r| {
+            Ok(MessageHeader {
+                id: r.get(0)?,
+                account_id: r.get(1)?,
+                account_email: r.get(2)?,
+                remote_id: r.get(3)?,
+                subject: r.get(4)?,
+                from_name: r.get(5)?,
+                from_addr: r.get(6)?,
+                to_addrs: r.get(7)?,
+                cc_addrs: r.get(8)?,
+                bcc_addrs: r.get(9)?,
+                date: r.get(10)?,
+                is_read: r.get(11)?,
+                is_starred: r.get(12)?,
+            })
+        },
+    )
+    .optional()
+}
+
+// ---- bodies ---------------------------------------------------------------------------------
+
+/// Stores the body and attachment list of a message, replacing any earlier ones, in one
+/// transaction. Fails with `QueryReturnedNoRows` when the message no longer exists (it was
+/// deleted by a sync while its body was downloading).
+#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
+pub fn save_body(
+    conn: &mut Connection,
+    message_id: i64,
+    body: &NewBody,
+    attachments: &[NewAttachment],
+    fetched_at: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    tx.query_row("SELECT 1 FROM messages WHERE id = ?1", [message_id], |_| {
+        Ok(())
+    })?;
+    tx.execute(
+        "INSERT INTO message_bodies (message_id, html, text, had_remote_content, truncated, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT (message_id) DO UPDATE SET
+            html = excluded.html, text = excluded.text,
+            had_remote_content = excluded.had_remote_content,
+            truncated = excluded.truncated, fetched_at = excluded.fetched_at",
+        params![
+            message_id,
+            body.html,
+            body.text,
+            body.had_remote_content,
+            body.truncated,
+            fetched_at
+        ],
+    )?;
+    tx.execute(
+        "DELETE FROM attachments WHERE message_id = ?1",
+        [message_id],
+    )?;
+    for a in attachments {
+        tx.execute(
+            "INSERT INTO attachments (message_id, remote_part_id, filename, mime_type, size,
+                                      content_id, is_inline)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                message_id,
+                a.remote_part_id,
+                a.filename,
+                a.mime_type,
+                a.size,
+                a.content_id,
+                a.is_inline
+            ],
+        )?;
+    }
+    tx.commit()
+}
+
+/// The stored body of a message with its attachments, or `None` when it was never opened.
+#[cfg_attr(not(test), allow(dead_code))] // TEMPORARY: used from step 4 of the Phase 3 plan
+pub fn get_body(conn: &Connection, message_id: i64) -> rusqlite::Result<Option<StoredBody>> {
+    let stored = conn
+        .query_row(
+            "SELECT html, text, had_remote_content, truncated, fetched_at
+             FROM message_bodies WHERE message_id = ?1",
+            [message_id],
+            |r| {
+                Ok(StoredBody {
+                    html: r.get(0)?,
+                    text: r.get(1)?,
+                    had_remote_content: r.get(2)?,
+                    truncated: r.get(3)?,
+                    fetched_at: r.get(4)?,
+                    attachments: Vec::new(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut body) = stored else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT filename, mime_type, size, content_id, is_inline
+         FROM attachments WHERE message_id = ?1 ORDER BY id",
+    )?;
+    body.attachments = stmt
+        .query_map([message_id], |r| {
+            Ok(StoredAttachment {
+                filename: r.get(0)?,
+                mime_type: r.get(1)?,
+                size: r.get(2)?,
+                content_id: r.get(3)?,
+                is_inline: r.get(4)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(Some(body))
 }
 
 pub fn count_messages(conn: &Connection, account_id: i64) -> rusqlite::Result<i64> {
@@ -536,14 +766,22 @@ pub fn count_messages(conn: &Connection, account_id: i64) -> rusqlite::Result<i6
     )
 }
 
-/// Deletes label links whose message or label no longer exists. Returns how many it removed.
-/// Anything above zero means a delete path skipped its cleanup, which is a bug.
+/// Deletes rows whose message or label no longer exists: label links, bodies and attachments.
+/// Returns how many it removed. Anything above zero means a delete path skipped its cleanup,
+/// which is a bug.
 pub fn sweep_orphans(conn: &Connection) -> rusqlite::Result<usize> {
-    conn.execute(
+    let mut removed = conn.execute(
         "DELETE FROM message_labels
          WHERE message_id NOT IN (SELECT id FROM messages) OR label_id NOT IN (SELECT id FROM labels)",
         [],
-    )
+    )?;
+    for child in ["message_bodies", "attachments"] {
+        removed += conn.execute(
+            &format!("DELETE FROM {child} WHERE message_id NOT IN (SELECT id FROM messages)"),
+            [],
+        )?;
+    }
+    Ok(removed)
 }
 
 // ---- sync_state -----------------------------------------------------------------------------
@@ -954,5 +1192,317 @@ mod tests {
             .unwrap();
         let found = db.run(move |c| get_account(c, id)).await.unwrap().unwrap();
         assert_eq!(found.id, id);
+    }
+
+    // ---- bodies (schema V3) -----------------------------------------------------------------
+
+    fn id_of(conn: &Connection, account: i64, remote_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT id FROM messages WHERE account_id = ?1 AND remote_id = ?2",
+            params![account, remote_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn body(html: Option<&str>, text: Option<&str>) -> NewBody {
+        NewBody {
+            html: html.map(Into::into),
+            text: text.map(Into::into),
+            had_remote_content: false,
+            truncated: false,
+        }
+    }
+
+    fn attachment(name: &str) -> NewAttachment {
+        NewAttachment {
+            remote_part_id: Some(format!("id-{name}")),
+            filename: name.into(),
+            mime_type: "application/pdf".into(),
+            size: 10,
+            content_id: None,
+            is_inline: false,
+        }
+    }
+
+    #[test]
+    fn a_message_never_opened_has_no_body() {
+        let (conn, account) = seeded();
+        assert_eq!(get_body(&conn, id_of(&conn, account, "m1")).unwrap(), None);
+        assert_eq!(get_body(&conn, 9999).unwrap(), None);
+    }
+
+    #[test]
+    fn a_saved_body_comes_back_with_its_attachments_in_order() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        let new_body = NewBody {
+            html: Some("<p>hi</p>".into()),
+            text: Some("hi".into()),
+            had_remote_content: true,
+            truncated: true,
+        };
+        let mut inline = attachment("logo.png");
+        inline.content_id = Some("logo@x".into());
+        inline.is_inline = true;
+        save_body(
+            &mut conn,
+            id,
+            &new_body,
+            &[attachment("b.pdf"), inline, attachment("a.pdf")],
+            1234,
+        )
+        .unwrap();
+
+        let stored = get_body(&conn, id).unwrap().unwrap();
+        assert_eq!(stored.html.as_deref(), Some("<p>hi</p>"));
+        assert_eq!(stored.text.as_deref(), Some("hi"));
+        assert!(stored.had_remote_content && stored.truncated);
+        assert_eq!(stored.fetched_at, 1234);
+        let names: Vec<_> = stored
+            .attachments
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect();
+        assert_eq!(names, ["b.pdf", "logo.png", "a.pdf"]);
+        assert!(stored.attachments[1].is_inline);
+        assert_eq!(stored.attachments[1].content_id.as_deref(), Some("logo@x"));
+        assert_eq!(stored.attachments[0].size, 10);
+    }
+
+    #[test]
+    fn a_body_with_neither_html_nor_text_is_stored_as_empty() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(&mut conn, id, &body(None, None), &[], 1).unwrap();
+        let stored = get_body(&conn, id).unwrap().unwrap();
+        assert_eq!((stored.html, stored.text), (None, None));
+        assert!(stored.attachments.is_empty());
+    }
+
+    #[test]
+    fn saving_again_replaces_the_body_and_the_attachments() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(Some("old"), None),
+            &[attachment("x"), attachment("y")],
+            1,
+        )
+        .unwrap();
+        save_body(
+            &mut conn,
+            id,
+            &body(None, Some("new")),
+            &[attachment("z")],
+            2,
+        )
+        .unwrap();
+
+        let stored = get_body(&conn, id).unwrap().unwrap();
+        assert_eq!(
+            (stored.html.as_deref(), stored.text.as_deref()),
+            (None, Some("new"))
+        );
+        assert_eq!(stored.fetched_at, 2);
+        assert_eq!(stored.attachments.len(), 1);
+        assert_eq!(count(&conn, "message_bodies"), 1);
+        assert_eq!(count(&conn, "attachments"), 1);
+    }
+
+    #[test]
+    fn saving_a_body_for_a_missing_message_fails_and_writes_nothing() {
+        let (mut conn, _) = seeded();
+        let result = save_body(
+            &mut conn,
+            9999,
+            &body(Some("x"), None),
+            &[attachment("a")],
+            1,
+        );
+        assert!(matches!(result, Err(rusqlite::Error::QueryReturnedNoRows)));
+        assert_eq!(count(&conn, "message_bodies"), 0);
+        assert_eq!(count(&conn, "attachments"), 0);
+    }
+
+    #[test]
+    fn updating_a_message_keeps_its_stored_body() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(Some("kept"), None),
+            &[attachment("a")],
+            1,
+        )
+        .unwrap();
+        let mut changed = message("m1", &["INBOX"]);
+        changed.is_read = true;
+        upsert_messages(&mut conn, account, &[changed]).unwrap();
+
+        assert_eq!(
+            id_of(&conn, account, "m1"),
+            id,
+            "the row id must not change"
+        );
+        let stored = get_body(&conn, id).unwrap().unwrap();
+        assert_eq!(stored.html.as_deref(), Some("kept"));
+        assert_eq!(stored.attachments.len(), 1);
+    }
+
+    #[test]
+    fn delete_messages_removes_the_body_and_attachments_of_those_messages_only() {
+        let (mut conn, account) = seeded();
+        let (m1, m2) = (id_of(&conn, account, "m1"), id_of(&conn, account, "m2"));
+        save_body(
+            &mut conn,
+            m1,
+            &body(Some("one"), None),
+            &[attachment("a"), attachment("b")],
+            1,
+        )
+        .unwrap();
+        save_body(
+            &mut conn,
+            m2,
+            &body(Some("two"), None),
+            &[attachment("c")],
+            1,
+        )
+        .unwrap();
+
+        delete_messages(&mut conn, account, &["m1".into()]).unwrap();
+
+        assert_eq!(get_body(&conn, m1).unwrap(), None);
+        assert!(get_body(&conn, m2).unwrap().is_some());
+        assert_eq!(count(&conn, "message_bodies"), 1);
+        assert_eq!(count(&conn, "attachments"), 1);
+        assert_eq!(sweep_orphans(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn delete_account_removes_its_bodies_and_attachments_only() {
+        let (mut conn, account) = seeded();
+        let other = upsert_account(&conn, "gmail", "other@example.com").unwrap();
+        sync_labels(&mut conn, other, &[label("INBOX")]).unwrap();
+        upsert_messages(&mut conn, other, &[message("m1", &["INBOX"])]).unwrap();
+        let mine = id_of(&conn, account, "m1");
+        let theirs = id_of(&conn, other, "m1");
+        save_body(
+            &mut conn,
+            mine,
+            &body(Some("mine"), None),
+            &[attachment("a")],
+            1,
+        )
+        .unwrap();
+        save_body(
+            &mut conn,
+            theirs,
+            &body(Some("theirs"), None),
+            &[attachment("b")],
+            1,
+        )
+        .unwrap();
+
+        delete_account(&mut conn, account).unwrap();
+
+        assert_eq!(count(&conn, "message_bodies"), 1);
+        assert_eq!(count(&conn, "attachments"), 1);
+        assert_eq!(
+            get_body(&conn, theirs).unwrap().unwrap().html.as_deref(),
+            Some("theirs")
+        );
+        assert_eq!(sweep_orphans(&conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn sweep_orphans_removes_dangling_bodies_and_attachments() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(Some("x"), None),
+            &[attachment("a"), attachment("b")],
+            1,
+        )
+        .unwrap();
+        conn.execute("DELETE FROM messages WHERE id = ?1", [id])
+            .unwrap();
+        // One body, two attachments, and m1's two label links.
+        assert_eq!(sweep_orphans(&conn).unwrap(), 5);
+        assert_eq!(count(&conn, "message_bodies"), 0);
+        assert_eq!(count(&conn, "attachments"), 0);
+    }
+
+    #[test]
+    fn lists_say_which_messages_can_be_read_offline() {
+        let (mut conn, account) = seeded();
+        let other = upsert_account(&conn, "gmail", "other@example.com").unwrap();
+        sync_labels(&mut conn, other, &[label("INBOX")]).unwrap();
+        upsert_messages(&mut conn, other, &[message("m3", &["INBOX"])]).unwrap();
+        let (m2, m3) = (id_of(&conn, account, "m2"), id_of(&conn, other, "m3"));
+        save_body(&mut conn, m2, &body(Some("x"), None), &[], 1).unwrap();
+        save_body(&mut conn, m3, &body(None, Some("y")), &[], 1).unwrap();
+
+        let inbox = Membership::HasLabel("INBOX");
+        let has_body =
+            |rows: Vec<MessageRow>| -> Vec<bool> { rows.iter().map(|r| r.has_body).collect() };
+        let single = list_messages(&conn, Some(account), &inbox, None, 10).unwrap();
+        assert_eq!(single.len(), 2, "the join must not add or drop rows");
+        let flags: HashMap<_, _> = single.iter().map(|r| (r.id, r.has_body)).collect();
+        assert!(!flags[&id_of(&conn, account, "m1")]);
+        assert!(flags[&id_of(&conn, account, "m2")]);
+        assert_eq!(
+            has_body(list_messages(&conn, None, &inbox, None, 10).unwrap())
+                .iter()
+                .filter(|b| **b)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn the_header_of_one_message_can_be_read() {
+        let (conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        let header = get_message_header(&conn, id).unwrap().unwrap();
+        assert_eq!(header.id, id);
+        assert_eq!(header.account_id, account);
+        assert_eq!(header.account_email, "me@example.com");
+        assert_eq!(header.remote_id, "m1");
+        assert_eq!(header.subject.as_deref(), Some("hi"));
+        assert_eq!(header.cc_addrs.as_deref(), Some("c@example.com"));
+        assert_eq!(get_message_header(&conn, 9999).unwrap(), None);
+    }
+
+    #[test]
+    fn upgrading_a_version_2_database_keeps_its_messages() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 2).unwrap();
+        let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
+        sync_labels(&mut conn, account, &[label("INBOX")]).unwrap();
+        upsert_messages(&mut conn, account, &[message("m1", &["INBOX"])]).unwrap();
+        let before = conn
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(before, 2);
+
+        migrations().to_latest(&mut conn).unwrap();
+
+        assert_eq!(count_messages(&conn, account).unwrap(), 1);
+        assert_eq!(count(&conn, "message_bodies"), 0);
+        assert_eq!(count(&conn, "attachments"), 0);
+        let rows = list_messages(&conn, None, &Membership::HasLabel("INBOX"), None, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].has_body);
+        let after = conn
+            .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(after, 3);
     }
 }

@@ -41,7 +41,8 @@ Public API and semantics: see [database.md](database.md) section 5. Extra notes:
 | `Db::run` | Generic over the closure's return type. Panics in the closure poison the mutex; poisoning is ignored on next lock (`PoisonError::into_inner`) since SQLite rolled back. `spawn_blocking` join failure panics (`expect`). |
 | Closure type | `FnOnce(&mut Connection) -> rusqlite::Result<T> + Send + 'static`. Hence owned values (`move`) and cloned ids at call sites. |
 | `Membership<'a>` | Borrowed label ids. `filter(Option<i64>)` builds numbered placeholders from `?1` (no account) or `?2` (account). |
-| `Cursor`, `MessageRow` | Serializable list types (`serde`). `Cursor {date, id}` is the last row of the previous page. |
+| `Cursor`, `MessageRow` | Serializable list types (`serde`). `Cursor {date, id}` is the last row of the previous page. `MessageRow.has_body` says the body is stored. |
+| `MessageHeader`, `StoredBody`, `StoredAttachment` | Serializable reader types. `NewBody`, `NewAttachment` are what the provider module hands over (`html` already sanitized). Marked `allow(dead_code)` until step 4 uses them |
 | Key constants | `key::HISTORY_ID`, `key::INBOX_TOTAL`, `key::INBOX_TOTAL_AT`, `key::NEEDS_LOGIN`. Per-folder keys are built in `folder.rs`. |
 | `upsert_account` | Lower-cases the email. |
 | Test hook | `Db::open_in_memory` (`#[cfg(test)]`). |
