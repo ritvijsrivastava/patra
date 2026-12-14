@@ -79,6 +79,7 @@ sync_state(
 - Not in Phase 2, added by a new migration when needed: `accounts.sync_window_days` (sync window setting), `message_search` FTS5 (Phase 4). Done in Phase 3 (schema V3): `message_bodies` and `attachments` (metadata); `messages.body_state` was not needed, a body row is the state.
 - FTS5 tokenizer (Phase 4): changed to `trigram` (substring matching, case and accents ignored) at the user's request; terms under 3 characters are ignored. See ADR-036 (this line used to say `unicode61`, no trigram).
 - Done in Phase 5 (schema V5): `pending_actions`, the outbox of label changes that Gmail has not confirmed yet (one row per message; no foreign keys). See docs/database.md and ADR-039.
+- Done in Phase 6 part A (schema V6): `pending_actions.updated_at_ms`, the time of the last change, so a change is held back from Gmail for 5 seconds and can be undone. See docs/database.md and ADR-042.
 - Attachments are never stored locally. Fetch on demand.
 
 ### Integrity rules (replace foreign keys)
@@ -204,7 +205,7 @@ Header fetching:
 
 5. DONE (tested by the user in the built app, against real Gmail). Actions: archive and move to Inbox, move to Trash and restore, star and unstar, mark read and unread (also on open), mark as spam and not spam, and a Starred section at the top of the list. Needs `gmail.modify`. Works offline: actions apply locally and go through an outbox (`pending_actions`, schema V5) that sends them when online, in batches (`messages.batchModify`) when 10 or more share a change. Not included: permanent delete, multi-select. See docs/plans/phase-5-actions.md. (about 29 hours, 4 days)
 
-6. PLANNED (plan only, no code). Multi-select actions (same actions as for one message, per folder; no keyboard shortcuts yet), a 5-second undo for every action (changes are held back from Gmail for 5 seconds), and attachments: save, Save all, `cid:` inline images. See docs/plans/phase-6-multiselect-attachments.md. (about 44 hours, 5 to 6 days)
+6. IN PROGRESS. Part A is done and tested by the user (multi-select, the 5-second hold, undo; schema V6; `batchModify` with `TRASH` and `SPAM` verified on real Gmail, so they are now batched). Part B (attachments) is not started. Multi-select actions (same actions as for one message, per folder; no keyboard shortcuts yet), a 5-second undo for every action (changes are held back from Gmail for 5 seconds), and attachments: save, Save all, `cid:` inline images. See docs/plans/phase-6-multiselect-attachments.md. (about 44 hours, 5 to 6 days)
 
 Estimates assume one developer working full days.
 

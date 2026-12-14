@@ -15,16 +15,17 @@ Registered in `lib.rs` (`generate_handler!`). All are `async` and return a Promi
 | `messages_starred` | `mail.rs` | `{ accountId: number \| null, folder: string }` | `StarredSection` | **No** (SQLite) | none. The newest 100 starred messages of the folder and scope, and the total. Empty for `TRASH` and `SPAM` |
 | `messages_search` | `mail.rs` | `{ accountId: number \| null, query: string, order: "best" \| "newest" \| "oldest", next?: SearchNext, limit?: number }` | `SearchPage` | **No** (SQLite) | none. The query text is never logged |
 | `message_get` | `mail.rs` | `{ messageId: number }` | `MessageView` | **Only the first time** a message is opened | Downloads the body (`format=full`), sanitizes it, stores it in `message_bodies`/`attachments`. A stored message needs no network. May set the needs-login flag. Takes no account lock, so it works while that account syncs |
-| `message_act` | `mail.rs` | `{ messageId: number, action: Action }` | `MessageRow` (the updated list row) | **No** | Changes the message's labels in SQLite at once and records the change in `pending_actions`; starts a background send to Gmail. Works offline. Never `busy`. Errors: `other` (unknown message) |
+| `messages_act` | `mail.rs` | `{ messageIds: number[], action: Action }` | `ActResult` | **No** | One message or up to 500 (more: `other`). Changes the labels in SQLite at once, **in one transaction** (an unknown id: `other` "unknown message N", nothing changes), and records each real change in `pending_actions`; a send to Gmail is scheduled 5.25 s later, after the undo hold (ADR-042). Only what really changes is applied (a star on a starred message does nothing). `undo` is the token for `message_undo`, or `null` when no message changed. Works offline. Never `busy`. Replaces `message_act` (Phase 6) |
+| `message_undo` | `mail.rs` | `{ id: number }` | `MessageRow[]` (the updated rows) | **No** | Reverses the action that returned token `id`: applies the opposite of what it really changed through the same path, so a change still waiting is cancelled and Gmail never hears of it. A token works once and for 5 seconds (memory only, `UndoStore`). Errors: `expired` ("Too late to undo.": unknown, used, or older than 5 s), `other` |
 | `outbox_status` | `gmail/outbox.rs` | none | `OutboxStatus[]` (one per account) | **No** | none |
-| `outbox_send_now` | `gmail/outbox.rs` | `{ accountIds: number[] }` | `OutboxStatus[]` | Yes | Sends the waiting changes of those accounts and waits. A failure is in the status (`error`), not a rejection. Used by "Send now" and when the browser says the network is back |
+| `outbox_send_now` | `gmail/outbox.rs` | `{ accountIds: number[], skipHold: boolean }` | `OutboxStatus[]` | Yes | Sends the waiting changes of those accounts and waits. A failure is in the status (`error`), not a rejection. `skipHold: true` (the Send now button) also sends changes younger than the 5-second undo hold; `false` (the browser says the network is back) leaves them until they are older |
 | `open_link` | `links.rs` | `{ url: string }` | `void` | No | Opens the link in the system browser (`xdg-open` on Linux). Accepts only `http`, `https` (with a host) and `mailto`; anything else is `other` (HTTP 400 style `BadRequest`). Not supported off Linux yet (returns an error; see KI-10) |
 | `gmail_refresh` | `gmail/mod.rs` | `{ accountId }` | `Account` | Yes | Stores the latest Inbox size; sets or clears the needs-login flag |
 | `gmail_login` | `gmail/mod.rs` | `{ accountId?: number }` | `Account` | Yes | Opens the browser, listens on `127.0.0.1:<port>`, writes account row + keystore entry, caches the session. Emits `gmail-auth-url`. One at a time (`Busy` otherwise). With `accountId` it renews that account: Google preselects it and a different account is rejected with `wrong_account` before anything is saved. |
 | `gmail_sync` | `gmail/mod.rs` | `{ accountIds: number[], folder: string }` | `SyncReport[]` | Yes | Syncs labels and the folder for each account **in parallel**. Emits `gmail-sync-progress`. |
 | `gmail_logout` | `gmail/mod.rs` | `{ accountId }` | `void` | Yes (revoke, best effort) | Revokes the token, clears the keystore entry, deletes the account and all its local data, drops the session. |
 
-Injected parameters (never sent by JS): `app: AppHandle`, `db: State<Db>`, `sessions: State<Sessions>`, `locks: State<AccountLocks>`, `login: State<LoginLock>`, `outbox: State<Outbox>`.
+Injected parameters (never sent by JS): `app: AppHandle`, `db: State<Db>`, `sessions: State<Sessions>`, `locks: State<AccountLocks>`, `login: State<LoginLock>`, `outbox: State<Outbox>`, `undo: State<UndoStore>`.
 
 Removed: `gmail_status` (replaced by `accounts_list` for local state and `gmail_refresh` for network state).
 
@@ -43,6 +44,9 @@ TypeScript (`src/lib/api.ts`), mirroring Rust:
 ```ts
 type Action = "archive" | "move_to_inbox" | "trash" | "restore" | "spam" | "not_spam" | "star" | "unstar" | "mark_read" | "mark_unread";
 
+type UndoToken = { id: number; expires_in_ms: number };   // valid for expires_in_ms (5000)
+type ActResult = { rows: MessageRow[]; undo: UndoToken | null }; // rows in the order asked; undo null when nothing changed
+
 type OutboxStatus = {
   account_id: number;
   pending: number;                 // changes waiting to be sent
@@ -51,7 +55,7 @@ type OutboxStatus = {
   dropped: string[];               // reasons of changes the last send gave up on ("N changes could not be saved")
 };
 
-type AppError = { kind: "offline" | "needs_login" | "needs_scope" | "busy" | "not_found" | "wrong_account" | "other"; message: string };
+type AppError = { kind: "offline" | "needs_login" | "needs_scope" | "busy" | "not_found" | "wrong_account" | "expired" | "other"; message: string };
 
 type Folder = { id: string; name: string; synced: boolean; stored: number };
 type AuthState = "ok" | "needs_login" | "keystore_unavailable";
@@ -156,6 +160,7 @@ A rejection is an object `{ kind, message }` (supersedes plain strings, ADR-029)
 | `needs_scope` | Gmail refused a change because the saved sign-in has only the read-only permission (granted before Phase 5). Message: "Patra needs permission to change mail. Sign in again." | Show "Sign in again" for that account. |
 | `busy` | A sync or sign-out is already running for the account, or a sign-in is already open. | Show the message. |
 | `not_found` | Gmail no longer has the item. Rarely reaches the UI. | Show the message. |
+| `expired` | `message_undo` came too late: the token is unknown, was used, or is older than the 5-second undo hold. Message: "Too late to undo." | Show the message and reload the list. |
 | `wrong_account` | "Sign in again" was completed with a different Google account than the one being renewed. Nothing was saved. | Show the message (it says which account to choose, or to use + Add account). |
 | `other` | Everything else. | Show the message. |
 
@@ -167,6 +172,7 @@ Known messages:
 | `A sync or sign-out is already running for this account.` | `Error::Busy` |
 | `Google rejected the saved sign-in. Sign in again.` | `Error::NeedsLogin` |
 | `Gmail rejected the request (HTTP 400)` | `Error::BadRequest` (rare; page-token case is handled inside sync) |
+| `Too late to undo.` | `Error::Expired` from `message_undo` |
 | `You signed in as <got>, but this account is <expected>. Choose <expected> in the Google sign-in, or use + Add account to add <got>.` | `Error::WrongAccount` from `gmail_login` |
 | `cannot read <path>: ...` / `google_client.json is not valid JSON` / `... has no "installed" section...` | `config.rs` |
 | `Timed out waiting for sign-in in the browser` | `gmail_login`, 5 minutes |

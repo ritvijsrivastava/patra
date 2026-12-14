@@ -47,8 +47,9 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
 | ADR-037 | Search: the whole typed text first, then some of the words; excerpts that show the words together | Accepted |
 | ADR-038 | Scope `gmail.modify`; a token without it is `needs_scope` | Accepted (Phase 5 step 1) |
 | ADR-039 | Outbox: local-first label changes in `pending_actions` | Accepted (Phase 5 step 3) |
-| ADR-040 | Actions: label table, how the outbox sends, failure rules | Accepted (Phase 5 step 4) |
+| ADR-040 | Actions: label table, how the outbox sends, failure rules | Accepted (Phase 5 step 4); point 7 (when a send starts) superseded by ADR-042 |
 | ADR-041 | `rusqlite` pinned to 0.43 (bundled SQLite security fix) | Accepted |
+| ADR-042 | A 5-second hold before a change is sent, and undo | Accepted (Phase 6 part A) |
 
 ---
 
@@ -320,24 +321,34 @@ Source of most of these: `../PLAN.md`. Where the code differs from the plan, the
   4. **Added column `sending` (not in the plan's table).** Without it, a cancel could delete a row whose change is already on its way to Gmail: archive, picked for sending, move to Inbox cancels the row, the send succeeds, and Gmail has the message archived while Patra shows it in the Inbox. With `sending = 1` (set by `claim_pending`, cleared by `finish_pending`, `release_pending`, `fail_pending` and at start), a merge records the undo instead of cancelling, and the row is sent again.
   5. New delete paths join the integrity rules (`docs/database.md` section 4): `finish_pending`, `drop_pending`, and the outbox rows in `delete_account`, `delete_messages`, `sweep_orphans`. `AGENTS.md` lists them (step 8).
 - **Rejected:** deleting a row on cancel even while it is being sent (loses the undo, above); keeping the cancelled row with an empty change (the sender would delete it without telling Gmail about the undo).
-- **Where:** `db.rs` (`SCHEMA_V5`, `LabelChange`, `enqueue_action`, `claim_pending`, `finish_pending`, ...).
+- **Where:** `db.rs` (`SCHEMA_V5`, `LabelChange`, `enqueue_action` (now test-only, see ADR-042), `claim_pending`, `finish_pending`, ...).
 
 ## ADR-040: Actions: label table, how the outbox sends, failure rules
 - **Context:** `docs/plans/phase-5-actions.md` sections 1 and 4. ADR-039 stores the changes; this is how they are sent.
 - **Decision:**
   1. `gmail/action.rs` has one `Action` enum and one pure `Action::labels()`. Trash adds `TRASH` and removes `INBOX` locally, so the message leaves the Inbox at once.
-  2. `outbox::plan_sends` (pure) groups waiting rows by exact change. A group of 10 or more goes in `messages.batchModify` (chunks of 500); smaller groups and lone rows go in single calls. Rows that touch `TRASH` or `SPAM` are **never batched** until a real batch with those labels is checked (UNVERIFIED; `NOT_BATCHED` in `outbox.rs` is the one line to change).
+  2. `outbox::plan_sends` (pure) groups waiting rows by exact change. A group of 10 or more goes in `messages.batchModify` (chunks of 500); smaller groups and lone rows go in single calls. Rows that touch `TRASH` or `SPAM` were **never batched** until a real batch with those labels was checked. **Checked 2026-12-14 (Phase 6 step A7):** real Gmail accepted batches of 10 and 14 Trash changes (no "batch failed" warning in `patra.log`) and, as the user reported, Spam; `NOT_BATCHED` in `outbox.rs` is now empty but kept, so one label can be put back if Gmail ever rejects it.
   3. A single send: a change that adds `TRASH` is `messages.trash` (a removed `INBOX` needs no call of its own), one that removes `TRASH` is `messages.untrash`, and what is left is one `messages.modify`. The labels Gmail reports replace the local ones.
   4. Failure rules: `Offline`, `NeedsLogin`, `NeedsScope` stop the send and keep every row with no failure counted; 404 drops the row; a failed batch is retried one by one; any other error counts an attempt, and 5 in a row drop the row and fetch the message again. A row that failed is not tried again within the same call. Rate limits use the `Api` pacing and backoff.
   5. `NeedsLogin` and `NeedsScope` mark the account `needs_login` (ADR-038), so the existing "Sign in again" renews it. The cost: unified sync skips the account until then.
   6. After a send is confirmed, a message that carries `SPAM` or `TRASH` is deleted locally if that folder was never requested (ADR-033), unless a newer change is waiting for it.
-  7. A send starts after each action, at start, after every sync, from `outbox_send_now`, and from a timer (60 s; 300 s after 5 failed rounds). Two sends of one account never overlap (`Outbox` lock); a trigger that finds a send running is skipped and the timer catches anything it missed.
+  7. A send starts after each action, at start, after every sync, from `outbox_send_now`, and from a timer (60 s; 300 s after 5 failed rounds). Two sends of one account never overlap (`Outbox` lock); a trigger that finds a send running is skipped and the timer catches anything it missed. **Superseded by ADR-042:** a send after an action starts 5 seconds later, and no trigger but Send now sends a change younger than 5 seconds.
   8. `Membership::HasLabelButNone`: Inbox, Sent and Drafts leave out messages that carry `SPAM` or `TRASH`, as Gmail's own listing does. Without it a message trashed from Sent stayed in the Sent list.
 - **Rejected:** one `modify` for every trash (the plan names `messages.trash`); batching trash and spam now (unverified).
-- **Where:** `gmail/action.rs`, `gmail/outbox.rs`, `mail.rs` (`act_on_message`, `message_act`), `gmail/folder.rs`, `db.rs` (`Membership`).
+- **Where:** `gmail/action.rs`, `gmail/outbox.rs`, `mail.rs` (`act_on_message`, `message_act`; now `act_on_messages`, `messages_act`, see ADR-042), `gmail/folder.rs`, `db.rs` (`Membership`).
 
 ## ADR-041: `rusqlite` pinned to 0.43
 - **Context:** `cargo audit` reported RUSTSEC-2026-0459 (`libsqlite3-sys` 0.38, bundled C SQLite CVE-2026-119375), fixed from `libsqlite3-sys` 0.39. `rusqlite` 0.40 uses 0.38.
 - **Decision:** Pin `rusqlite` 0.43 (`libsqlite3-sys` 0.40) and `rusqlite_migration` 2.9. This supersedes the pin in ADR-004; the rest of ADR-004 still holds.
 - **Constraint:** `rusqlite_migration` 2.9 needs `rusqlite` 0.43, so 0.44 cannot be used (two `libsqlite3-sys` copies are not allowed, `links = "sqlite3"`).
 - **Where:** `src-tauri/Cargo.toml`.
+
+## ADR-042: A 5-second hold before a change is sent, and undo
+- **Context:** `docs/plans/phase-6-multiselect-attachments.md` part A. With bulk actions a wrong click changes up to 500 messages. The outbox (ADR-039) already holds every change locally, so a short delay before sending makes an undo cheap: nothing has reached Gmail yet.
+- **Decision:**
+  1. **The hold.** `pending_actions.updated_at_ms` (schema V6, milliseconds, set on creation and on every merge). `db::claim_pending(conn, account, ready_before_ms)` picks only rows with `updated_at_ms <= ready_before_ms`. `outbox::UNDO_HOLD` is 5 seconds; `Hold::Respect` passes `now - UNDO_HOLD`, `Hold::Skip` passes `i64::MAX`. Respect: the delayed send after an action (`send_after_hold`: `UNDO_HOLD` plus a 250 ms margin), the send after a sync, app start, the timer, and `outbox_send_now(skipHold: false)` (the browser `online` event). Skip: the **Send now** button (`skipHold: true`), which also hides the toast. A new action on a message restarts its hold. This supersedes point 7 of ADR-040 (a send "after each action").
+  2. **The token.** `messages_act(ids, action)` (one message or up to 500, one transaction) replaces `message_act` and returns `{ rows, undo }`. `UndoStore` (`undo.rs`) keeps, in memory for `UNDO_HOLD`, the reverse of what each message **really** changed (`LabelChange::really_changing`): a star on a starred message changes nothing, is not recorded, and is not undone.
+  3. **Undo.** `message_undo(id)` applies the reverse through the same merge (`db::enqueue_changes`). A waiting row is cancelled: nothing is sent. If a sender picked the row at the 5-second mark (`sending = 1`), ADR-039 point 4 records the undo instead and it is sent, so Gmail ends up right. An unknown, used or older token is `Error::Expired` (kind `expired`, "Too late to undo."). A token works once.
+  4. **What the user sees.** The list changes at once as in Phase 5; only the sending waits. One toast at a time, 5 seconds, **Undo** and dismiss; a newer action replaces it. Every action shows it, also a single star. The automatic mark read on opening a message does not (it is still held 5 seconds like any change). A change made just before the app closes is saved and sent at the next start; its undo is gone (KI-29).
+- **Rejected:** an undo that sends the opposite change to Gmail (two calls, and quota for nothing); a longer hold (the user waits longer to see the change in Gmail); keeping tokens in SQLite (an undo after a restart is not wanted).
+- **Where:** `db.rs` (`SCHEMA_V6`, `enqueue_actions`, `enqueue_changes`, `claim_pending`, `count_pending_ready`), `gmail/outbox.rs` (`UNDO_HOLD`, `Hold`, `send_after_hold`), `undo.rs`, `mail.rs` (`act_on_messages`, `undo_action`, `messages_act`, `message_undo`), `gmail/mod.rs` (`Error::Expired`), `src/lib/undoToast.ts`, `src/lib/app.svelte.ts`.

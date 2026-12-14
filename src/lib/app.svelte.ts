@@ -3,6 +3,19 @@
 import { idAfter, insertByDate, isNewer, leavesList, marksReadOnOpen } from "./actions";
 import * as api from "./api";
 import { summarizeOutbox } from "./outbox";
+import {
+  bulkButtons,
+  limitText,
+  prune,
+  selectAllLoaded,
+  selectAllText,
+  selectRange,
+  selectedRows,
+  selectionAfter,
+  toggle,
+  type Selection,
+} from "./selection";
+import { UndoToast, toastText, type ToastState } from "./undoToast";
 
 /** What the list shows and what Sync does: every account, or one account by id. */
 export type Scope = "all" | number;
@@ -103,8 +116,22 @@ class App {
   /** Remote images were allowed for the open message. Not saved: reset for every message. */
   loadImages = $state(false);
 
+  /**
+   * The ids of the ticked messages. Never changed in place: every change is a new set. Select mode
+   * is "this is not empty".
+   */
+  selected = $state<ReadonlySet<number>>(new Set());
+  /** What the last selection change says to the user: "Selected 50 loaded messages.", the limit. */
+  selectionNote = $state("");
+
+  /** The undo toast on screen: what it says and the token to undo with, or `null`. */
+  undoToast = $state<ToastState | null>(null);
+  readonly #toast = new UndoToast((toast) => (this.undoToast = toast));
+
   #listSeq = 0;
   #messageSeq = 0;
+  /** The row ticked last: where Shift+click starts a range. */
+  #anchorId: number | null = null;
   /** The list below the Starred section leaves starred messages out. */
   #excludingStarred = false;
 
@@ -128,6 +155,16 @@ class App {
   );
   /** The rows on screen in order, for moving through them: the section (unless folded), then the list. */
   navRows = $derived(this.starredCollapsed ? this.rows : [...this.starred, ...this.rows]);
+  /** Every loaded row, also those in a folded Starred section: what a selection is made from. */
+  loadedRows = $derived([...this.starred, ...this.rows]);
+  /** Ticking a checkbox switches the list to select mode. */
+  selectMode = $derived(this.selected.size > 0);
+  /** The ticked rows, in list order. */
+  selection = $derived(selectedRows(this.loadedRows, this.selected));
+  /** The buttons of the selection bar: what the folder allows, with Star and Mark read resolved. */
+  bulkActions = $derived(
+    bulkButtons({ folderId: this.folderId, searching: this.searchActive }, this.selection),
+  );
   folders = $derived(this.accounts[0]?.folders ?? []);
   folderName = $derived(this.folders.find((f) => f.id === this.folderId)?.name ?? this.folderId);
 
@@ -163,7 +200,7 @@ class App {
     const onOnline = () => {
       this.browserOffline = false;
       void this.refreshAll();
-      void this.sendNow(true); // a hint only: changes that waited for the network can go
+      void this.sendNow(true, false); // a hint only: changes that waited for the network can go
     };
     const onOffline = () => {
       this.browserOffline = true;
@@ -189,6 +226,7 @@ class App {
     return () => {
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
+      this.#toast.dismiss();
       unlisten.forEach((f) => f());
     };
   }
@@ -241,14 +279,16 @@ class App {
 
   /**
    * Sends the changes that wait for Gmail now. Resolves when the sends have finished. Nothing
-   * is lost when it fails: the changes stay and the status says why.
+   * is lost when it fails: the changes stay and the status says why. The Send now button skips
+   * the 5-second undo hold; the `online` event (`skipHold` false) does not.
    */
-  async sendNow(allAccounts = false) {
+  async sendNow(allAccounts = false, skipHold = true) {
+    if (skipHold) this.#toast.dismiss(); // the user asked to send now: there is no undo any more
     const accounts = allAccounts ? this.accounts : this.inScope;
     const ids = accounts.filter((a) => (this.outbox[a.id]?.pending ?? 0) > 0).map((a) => a.id);
     if (ids.length === 0) return;
     try {
-      for (const status of await api.outboxSendNow(ids)) this.#outboxChanged(status);
+      for (const status of await api.outboxSendNow(ids, skipHold)) this.#outboxChanged(status);
     } catch (e) {
       this.fail(e);
     }
@@ -293,6 +333,7 @@ class App {
         this.#excludingStarred = false;
         this.searchNext = page.next;
         this.searchInfo = { coverage: page.coverage, ignored: page.ignored };
+        this.#pruneSelection();
       } else {
         const applies = this.starredApplies;
         const [page, section] = await Promise.all([
@@ -307,6 +348,7 @@ class App {
         this.#excludingStarred = applies;
         this.searchNext = null;
         this.searchInfo = null;
+        this.#pruneSelection();
       }
     } catch (e) {
       if (seq === this.#listSeq) this.fail(e);
@@ -373,6 +415,7 @@ class App {
   setQuery(text: string) {
     const query = text.trim();
     if (query === this.query) return;
+    this.clearSelection(); // a new search is a new list
     this.query = query;
     this.searchNext = null;
     this.searchInfo = null;
@@ -389,6 +432,7 @@ class App {
 
   setScope(scope: Scope) {
     this.closeMessage();
+    this.clearSelection();
     this.scope = scope;
     saveScope(scope);
     this.reports = [];
@@ -397,6 +441,7 @@ class App {
 
   setFolder(id: string) {
     this.closeMessage();
+    this.clearSelection();
     this.folderId = id;
     this.reports = [];
     void this.reloadList();
@@ -421,7 +466,8 @@ class App {
       const row = this.rows.find((r) => r.id === id);
       if (row) row.has_body = true; // it can be read offline from now on
       // Opening a message reads it. Works offline like any action: Gmail hears of it later.
-      if (marksReadOnOpen(view)) void this.act(id, "mark_read");
+      // The user did not take this action, so it offers no undo toast.
+      if (marksReadOnOpen(view)) void this.act(id, "mark_read", false);
     } catch (e) {
       if (seq !== this.#messageSeq) return;
       const error = api.toAppError(e);
@@ -437,11 +483,14 @@ class App {
    * Archives, trashes, stars, ... one message. The change is applied to SQLite at once and sent
    * to Gmail later, so this works offline and never waits for the network. The list shows the
    * result straight away: a message that moved leaves it and the pane shows the next one below.
+   * An undo toast follows (`announce`), except for the automatic mark read on open.
    */
-  async act(messageId: number, action: api.Action) {
+  async act(messageId: number, action: api.Action, announce = true) {
     const order = this.navRows; // before the change: the next message is chosen from it
     try {
-      const row = await api.actOnMessage(messageId, action);
+      const { rows, undo } = await api.actOnMessages([messageId], action);
+      const row = rows[0];
+      if (announce) this.#toast.show(toastText(action, 1), undo);
       const next = idAfter(order, messageId);
       if (leavesList(action, this.searchActive)) {
         this.#remove(row.id);
@@ -453,10 +502,107 @@ class App {
         this.#update(row);
         void this.#refreshOpen(row.id);
       }
+      this.#pruneSelection();
     } catch (e) {
       this.fail(e);
       await this.reloadList(); // show what is really stored
     }
+  }
+
+  /**
+   * Applies an action to every ticked message in one call (at most 500; the backend changes all
+   * of them or none). A move (archive, trash, spam, ...) takes the rows out of the list, clears
+   * the selection and ends select mode. A star or read change keeps the rows and the selection,
+   * so actions can be chained.
+   */
+  async actOnSelection(action: api.Action) {
+    const ids = this.selection.map((r) => r.id);
+    if (ids.length === 0) return;
+    try {
+      const { rows, undo } = await api.actOnMessages(ids, action);
+      this.#toast.show(toastText(action, ids.length), undo);
+      const leaves = leavesList(action, this.searchActive);
+      for (const row of rows) {
+        if (leaves) this.#remove(row.id);
+        else this.#update(row);
+      }
+      this.#setSelection(selectionAfter(this.selected, action, this.searchActive));
+      this.selectionNote = "";
+    } catch (e) {
+      this.fail(e);
+      await this.reloadList(); // nothing changed, or the list is stale: show what is stored
+    }
+  }
+
+  /**
+   * The Undo button of the toast: reverses the action it names. The change was held back from
+   * Gmail, so a change still waiting is cancelled and nothing was sent. Then the list is read
+   * again so the rows return to their place. "Too late to undo." when the 5 seconds were over.
+   */
+  async undo() {
+    const id = this.#toast.take();
+    if (id === null) return;
+    try {
+      await api.undoAction(id);
+      void this.#refreshOpenMessage();
+    } catch (e) {
+      this.fail(e);
+    }
+    await this.reloadList(); // also after a failure: show what is really stored
+  }
+
+  /** Hides the undo toast (the × button). The change is still sent when its 5 seconds are over. */
+  dismissUndo() {
+    this.#toast.dismiss();
+  }
+
+  // ---- selecting many messages ------------------------------------------------------------
+
+  /**
+   * Ticks or unticks a row. With `extend` (Shift+click) it ticks the rows from the last ticked
+   * row to this one. The first tick switches the list to select mode, which closes the reading
+   * pane: selecting many and reading one are separate modes.
+   */
+  toggleSelected(id: number, extend = false) {
+    const result: Selection = extend
+      ? selectRange(this.selected, this.navRows, this.#anchorId, id)
+      : toggle(this.selected, id);
+    this.#anchorId = id;
+    this.#applySelection(result, limitText());
+  }
+
+  /** "Select all loaded": every loaded row, up to 500. It says that only loaded rows count. */
+  selectAllLoaded() {
+    const result = selectAllLoaded(this.loadedRows);
+    this.#anchorId = null;
+    this.#setSelection(result.selected);
+    this.selectionNote = selectAllText(result.selected.size, result.limited);
+  }
+
+  /** Unticks everything and leaves select mode. */
+  clearSelection() {
+    this.#anchorId = null;
+    this.#setSelection(new Set());
+    this.selectionNote = "";
+  }
+
+  #applySelection(result: Selection, limitedNote: string) {
+    this.#setSelection(result.selected);
+    this.selectionNote = result.limited ? limitedNote : "";
+  }
+
+  /** Sets the selection; entering select mode closes the reading pane. */
+  #setSelection(next: ReadonlySet<number>) {
+    const entering = this.selected.size === 0 && next.size > 0;
+    this.selected = next;
+    if (entering) this.closeMessage();
+  }
+
+  /** Forgets ticked rows that are no longer in the loaded list (a sync or reload changed it). */
+  #pruneSelection() {
+    if (this.selected.size === 0) return;
+    const kept = prune(this.selected, [...this.starred, ...this.rows]);
+    if (kept.size !== this.selected.size) this.selected = kept;
   }
 
   /** Takes a row out of the section and the list. */
@@ -499,6 +645,11 @@ class App {
       const shown = this.rows.find((r) => r.id === row.id);
       if (shown) Object.assign(shown, { is_read: row.is_read, is_starred: row.is_starred });
     }
+  }
+
+  /** After an undo: the open message, if any, shows its state again. */
+  async #refreshOpenMessage() {
+    if (this.selectedId !== null) await this.#refreshOpen(this.selectedId);
   }
 
   /** Reads the open message again from SQLite (no network): its buttons follow its new state. */

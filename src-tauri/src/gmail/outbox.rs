@@ -6,9 +6,14 @@
 //! sending logic ([`plan_sends`], [`send_pending`]) does not use Tauri, so it is tested with the
 //! fake Gmail server. The Tauri side (state, events, commands, timer) is at the end.
 //!
-//! A send runs (per account, never two at once) right after an action, when the app starts,
-//! after every sync, when the UI says the network is back or the user presses Send now, and every
-//! 60 seconds while a change waits (every 5 minutes after 5 rounds in a row that failed).
+//! A send runs (per account, never two at once) [`UNDO_HOLD`] after an action, when the app
+//! starts, after every sync, when the UI says the network is back or the user presses Send now,
+//! and every 60 seconds while a change waits (every 5 minutes after 5 rounds in a row that
+//! failed).
+//!
+//! Every change is held back for [`UNDO_HOLD`] after its last change, so the user can undo it
+//! (Phase 6, `docs/plans/phase-6-multiselect-attachments.md`, part A). All triggers honor the
+//! hold except Send now ([`Hold::Skip`]).
 
 use super::{
     Error,
@@ -33,15 +38,46 @@ pub const BATCH_CHUNK: usize = 500;
 const _: () = assert!(BATCH_CHUNK <= BATCH_MODIFY_MAX_IDS);
 /// A change that fails alone this many times in a row is dropped.
 pub const MAX_ATTEMPTS: i64 = 5;
-/// Labels that are never sent in a batch, because it is UNVERIFIED that `messages.batchModify`
-/// accepts them as added labels (`docs/plans/phase-5-actions.md`, sections 6 and 9). Rows that
-/// touch them are sent one by one, Trash with `messages.trash` and `messages.untrash`. Empty this
-/// list once a real batch with these labels has been checked.
-const NOT_BATCHED: [&str; 2] = [TRASH, SPAM];
+/// Labels that are never sent in a batch: rows that touch them are sent one by one, Trash with
+/// `messages.trash` and `messages.untrash`. Empty since 2026-12-14: batches of 10 and 14 Trash
+/// changes and a batch of Spam changes were accepted by real Gmail (step A7 of
+/// `docs/plans/phase-6-multiselect-attachments.md`, KI-24). Add a label here if Gmail ever
+/// rejects it in `messages.batchModify`; `plan_sends` then sends its changes singly again.
+const NOT_BATCHED: [&str; 0] = [];
+/// How long a change waits after its last change before it is sent, so the user can undo it. A
+/// newer change to the same message restarts the wait (`pending_actions.updated_at_ms`).
+pub const UNDO_HOLD: Duration = Duration::from_secs(5);
+/// Added to [`UNDO_HOLD`] before the delayed send that follows an action, so the row is surely
+/// older than the hold when that send looks at it.
+const HOLD_MARGIN: Duration = Duration::from_millis(250);
 /// Time between rounds of the timer, and after [`SLOW_AFTER_ROUNDS`] failed rounds in a row.
 const TIMER_FAST: Duration = Duration::from_secs(60);
 const TIMER_SLOW: Duration = Duration::from_secs(300);
 const SLOW_AFTER_ROUNDS: u32 = 5;
+
+/// Whether a send waits for the undo hold to pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// Send only the changes older than [`UNDO_HOLD`]. Every trigger but Send now.
+    Respect,
+    /// Send every change, held or not. Send now: the user asked for it.
+    Skip,
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// The newest `updated_at_ms` a change may have to be sent now (`db::claim_pending`). Pure.
+pub fn ready_before_ms(now_ms: i64, hold: Hold) -> i64 {
+    match hold {
+        Hold::Respect => now_ms.saturating_sub(UNDO_HOLD.as_millis() as i64),
+        Hold::Skip => i64::MAX,
+    }
+}
 
 /// A message in a send: its Gmail id and the `seq` its row had when it was picked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,7 +188,8 @@ struct Pass<'a> {
     report: SendReport,
 }
 
-/// Sends the account's waiting changes. Picks the rows no other send has picked, sends them
+/// Sends the account's waiting changes. Picks the rows no other send has picked that were last
+/// changed at or before `ready_before_ms` (see [`ready_before_ms`]), sends them
 /// (see [`plan_sends`]), and repeats while that made progress, to catch changes made meanwhile.
 /// Never fails: see [`SendReport`].
 ///
@@ -164,7 +201,7 @@ struct Pass<'a> {
 ///   one. A row that fails [`MAX_ATTEMPTS`] times is dropped and the message is fetched again,
 ///   so it shows Gmail's real labels.
 /// - Rate limits are handled inside `Api` (shared pacing and backoff).
-pub async fn send_pending(db: &Db, api: &Api, account_id: i64) -> SendReport {
+pub async fn send_pending(db: &Db, api: &Api, account_id: i64, ready_before_ms: i64) -> SendReport {
     let mut pass = Pass {
         db,
         api,
@@ -176,7 +213,10 @@ pub async fn send_pending(db: &Db, api: &Api, account_id: i64) -> SendReport {
     // changed it meanwhile.
     let mut tried: HashMap<String, i64> = HashMap::new();
     loop {
-        let picked = match db.run(move |c| db::claim_pending(c, account_id)).await {
+        let picked = match db
+            .run(move |c| db::claim_pending(c, account_id, ready_before_ms))
+            .await
+        {
             Ok(rows) => rows,
             Err(e) => {
                 pass.report.error = Some(e.into());
@@ -511,21 +551,23 @@ async fn publish(app: &tauri::AppHandle, db: &Db, outbox: &Outbox, account_id: i
     let _ = app.emit("gmail-outbox", status(db, outbox, account_id).await);
 }
 
-/// Sends the account's waiting changes now. Does nothing if there are none, or if a send for the
-/// account is already running (that one picks up changes made meanwhile). Emits `gmail-outbox`
-/// when the status changes. Returns the status afterwards.
+/// Sends the account's waiting changes now. Does nothing if none is ready (with [`Hold::Respect`]
+/// a change younger than [`UNDO_HOLD`] is not), or if a send for the account is already running.
+/// Emits `gmail-outbox` when the status changes. Returns the status afterwards.
 pub async fn send_account(
     app: &tauri::AppHandle,
     db: &Db,
     sessions: &Sessions,
     outbox: &Outbox,
     account_id: i64,
+    hold: Hold,
 ) -> OutboxStatus {
     let Ok(_one_at_a_time) = outbox.locks.try_lock(account_id) else {
         return status(db, outbox, account_id).await;
     };
+    let ready_before = ready_before_ms(now_ms(), hold);
     let waiting = db
-        .run(move |c| db::count_pending(c, Some(account_id)))
+        .run(move |c| db::count_pending_ready(c, account_id, ready_before))
         .await
         .unwrap_or(0);
     if waiting == 0 {
@@ -541,7 +583,7 @@ pub async fn send_account(
     });
     publish(app, db, outbox, account_id).await;
 
-    let result = run_send(app, db, sessions, account_id).await;
+    let result = run_send(app, db, sessions, account_id, ready_before).await;
     let (error, dropped) = match result {
         Ok(report) => {
             info!(
@@ -576,6 +618,7 @@ async fn run_send(
     db: &Db,
     sessions: &Sessions,
     account_id: i64,
+    ready_before_ms: i64,
 ) -> Result<SendReport, Error> {
     let account = require_account(db, account_id).await?;
     let flagged = db
@@ -593,14 +636,15 @@ async fn run_send(
             return Err(e);
         }
     };
-    let report = send_pending(db, &api, account_id).await;
+    let report = send_pending(db, &api, account_id, ready_before_ms).await;
     if matches!(report.error, Some(Error::NeedsLogin | Error::NeedsScope)) {
         mark_needs_login(db, sessions, account_id).await;
     }
     Ok(report)
 }
 
-/// Starts a send for the account in the background, for triggers that do not wait for it.
+/// Starts a send for the account in the background, for triggers that do not wait for it. It
+/// honors the undo hold: changes younger than [`UNDO_HOLD`] stay.
 pub fn send_in_background(app: &tauri::AppHandle, account_id: i64) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -609,12 +653,28 @@ pub fn send_in_background(app: &tauri::AppHandle, account_id: i64) {
             app.state::<Sessions>(),
             app.state::<Outbox>(),
         );
-        send_account(&app, &db, &sessions, &outbox, account_id).await;
+        send_account(&app, &db, &sessions, &outbox, account_id, Hold::Respect).await;
     });
 }
 
-/// Sends for every account that has waiting changes. Returns (some account had changes, some
-/// send stopped with an error).
+/// Schedules the send that follows an action: it runs once the action is older than
+/// [`UNDO_HOLD`]. Several actions schedule several sends. One that finds nothing old enough does
+/// nothing, and one that finds a send running is skipped; the timer catches anything missed.
+pub fn send_after_hold(app: &tauri::AppHandle, account_id: i64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(UNDO_HOLD + HOLD_MARGIN).await;
+        let (db, sessions, outbox) = (
+            app.state::<Db>(),
+            app.state::<Sessions>(),
+            app.state::<Outbox>(),
+        );
+        send_account(&app, &db, &sessions, &outbox, account_id, Hold::Respect).await;
+    });
+}
+
+/// Sends for every account that has changes ready to send (older than the undo hold). Returns
+/// (some account had ready changes, some send stopped with an error).
 async fn send_all(app: &tauri::AppHandle) -> (bool, bool) {
     let (db, sessions, outbox) = (
         app.state::<Db>(),
@@ -624,11 +684,12 @@ async fn send_all(app: &tauri::AppHandle) -> (bool, bool) {
     let Ok(accounts) = db.run(|c| db::list_accounts(c)).await else {
         return (false, false);
     };
+    let ready_before = ready_before_ms(now_ms(), Hold::Respect);
     let mut waiting = Vec::new();
     for account in accounts {
         let id = account.id;
         if db
-            .run(move |c| db::count_pending(c, Some(id)))
+            .run(move |c| db::count_pending_ready(c, id, ready_before))
             .await
             .unwrap_or(0)
             > 0
@@ -639,7 +700,7 @@ async fn send_all(app: &tauri::AppHandle) -> (bool, bool) {
     let results = futures_util::future::join_all(
         waiting
             .iter()
-            .map(|id| send_account(app, &db, &sessions, &outbox, *id)),
+            .map(|id| send_account(app, &db, &sessions, &outbox, *id, Hold::Respect)),
     )
     .await;
     (
@@ -696,7 +757,8 @@ pub async fn outbox_status(
 
 /// Sends the waiting changes of these accounts now ("Send now", and the UI saying the network is
 /// back). Waits for the sends to finish and returns each account's status. A failure is in the
-/// status, not an error.
+/// status, not an error. With `skip_hold` (Send now) changes still in the undo hold go too;
+/// without it (the network is back) they stay until they are older than [`UNDO_HOLD`].
 #[tauri::command]
 pub async fn outbox_send_now(
     app: tauri::AppHandle,
@@ -704,13 +766,15 @@ pub async fn outbox_send_now(
     sessions: State<'_, Sessions>,
     outbox: State<'_, Outbox>,
     account_ids: Vec<i64>,
+    skip_hold: bool,
 ) -> Result<Vec<OutboxStatus>, Error> {
+    let hold = if skip_hold { Hold::Skip } else { Hold::Respect };
     let mut ids = account_ids;
     ids.sort_unstable();
     ids.dedup();
     let sends = ids
         .iter()
-        .map(|id| send_account(&app, &db, &sessions, &outbox, *id));
+        .map(|id| send_account(&app, &db, &sessions, &outbox, *id, hold));
     Ok(futures_util::future::join_all(sends).await)
 }
 
@@ -734,6 +798,7 @@ mod tests {
             created_at: 0,
             attempts: 0,
             last_error: None,
+            updated_at_ms: 0,
         }
     }
 
@@ -807,20 +872,17 @@ mod tests {
     }
 
     #[test]
-    fn trash_and_spam_changes_are_never_batched_until_that_is_verified() {
-        assert_eq!(
-            kinds(&plan_sends(&rows(20, &["TRASH"], &["INBOX"]))),
-            (20, 0)
-        );
-        assert_eq!(kinds(&plan_sends(&rows(20, &[], &["TRASH"]))), (20, 0));
-        assert_eq!(
-            kinds(&plan_sends(&rows(20, &["SPAM"], &["INBOX"]))),
-            (20, 0)
-        );
-        assert_eq!(
-            kinds(&plan_sends(&rows(20, &["INBOX"], &["SPAM"]))),
-            (20, 0)
-        );
+    fn trash_and_spam_changes_are_batched_like_any_other_since_real_gmail_accepted_them() {
+        for (add, remove) in [
+            (&["TRASH"][..], &["INBOX"][..]),
+            (&[], &["TRASH"]),
+            (&["SPAM"], &["INBOX"]),
+            (&["INBOX"], &["SPAM"]),
+        ] {
+            assert_eq!(kinds(&plan_sends(&rows(20, add, remove))), (0, 1));
+        }
+        // Still only from 10 identical changes.
+        assert_eq!(kinds(&plan_sends(&rows(9, &["TRASH"], &["INBOX"]))), (9, 0));
     }
 
     #[test]
@@ -864,6 +926,9 @@ mod tests {
 
     // ---- sending, against the fake Gmail ----------------------------------------------------
 
+    /// `ready_before_ms` that lets every row through, held or not.
+    const EVERYTHING: i64 = i64::MAX;
+
     const LABELS: [&str; 5] = ["INBOX", "STARRED", "UNREAD", "TRASH", "SPAM"];
 
     fn label(id: &str) -> NewLabel {
@@ -906,6 +971,17 @@ mod tests {
         add: &'static [&'static str],
         remove: &'static [&'static str],
     ) {
+        act_at(db, remote_id, add, remove, 1000).await;
+    }
+
+    /// Like [`act`], with the time of the action in milliseconds.
+    async fn act_at(
+        db: &Db,
+        remote_id: &str,
+        add: &'static [&'static str],
+        remove: &'static [&'static str],
+        now_ms: i64,
+    ) {
         let remote_id = remote_id.to_string();
         db.run(move |c| {
             let id: i64 = c.query_row(
@@ -913,7 +989,7 @@ mod tests {
                 [&remote_id],
                 |r| r.get(0),
             )?;
-            db::enqueue_action(c, id, add, remove, 1).map(|_| ())
+            db::enqueue_action(c, id, add, remove, now_ms).map(|_| ())
         })
         .await
         .unwrap();
@@ -941,7 +1017,7 @@ mod tests {
         let (db, account) = inbox_of(1).await;
         act(&db, "m0", &[], &["INBOX"]).await;
 
-        let report = send_pending(&db, &mock::api(&server), account).await;
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         assert_eq!((report.sent, report.failed), (1, 0));
         assert!(report.error.is_none());
@@ -959,13 +1035,170 @@ mod tests {
         );
     }
 
+    // ---- the undo hold ----------------------------------------------------------------------
+
+    #[test]
+    fn the_hold_is_five_seconds_and_send_now_skips_it() {
+        assert_eq!(UNDO_HOLD, Duration::from_secs(5));
+        assert_eq!(ready_before_ms(20_000, Hold::Respect), 15_000);
+        assert_eq!(ready_before_ms(20_000, Hold::Skip), i64::MAX);
+        assert_eq!(ready_before_ms(i64::MIN, Hold::Respect), i64::MIN);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_sent_inside_the_hold() {
+        let server = mock::serve(|_| ok_labels("[]")).await;
+        let (db, account) = inbox_of(1).await;
+        act_at(&db, "m0", &[], &["INBOX"], 10_000).await;
+
+        // Four seconds after the action: still held.
+        let ready = ready_before_ms(14_000, Hold::Respect);
+        let report = send_pending(&db, &mock::api(&server), account, ready).await;
+
+        assert_eq!((report.sent, report.failed), (0, 0));
+        assert!(report.error.is_none());
+        assert!(server.calls.lock().unwrap().is_empty(), "no call to Gmail");
+        let rows = waiting(&db, account).await;
+        assert_eq!(rows.len(), 1, "the change waits");
+        assert_eq!(rows[0].attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn a_change_is_sent_in_one_batch_once_the_hold_has_passed() {
+        let server = mock::serve(|_| (200, String::new())).await;
+        let (db, account) = inbox_of(12).await;
+        for i in 0..12 {
+            act_at(&db, &format!("m{i}"), &[], &["INBOX"], 10_000 + i).await;
+        }
+
+        // Inside the hold: nothing. Just after it: all twelve, in one call.
+        let held = ready_before_ms(14_999, Hold::Respect);
+        send_pending(&db, &mock::api(&server), account, held).await;
+        assert!(server.calls.lock().unwrap().is_empty());
+
+        let after = ready_before_ms(15_011, Hold::Respect);
+        let report = send_pending(&db, &mock::api(&server), account, after).await;
+
+        assert_eq!(report.sent, 12);
+        let calls = server.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one batch, not 12 calls");
+        assert_eq!(calls[0].target, "/messages/batchModify");
+        assert!(waiting(&db, account).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_changes_past_the_hold_are_sent() {
+        let server = mock::serve(|_| ok_labels("[]")).await;
+        let (db, account) = inbox_of(2).await;
+        act_at(&db, "m0", &[], &["INBOX"], 1_000).await;
+        act_at(&db, "m1", &[], &["INBOX"], 9_000).await;
+
+        let ready = ready_before_ms(10_000, Hold::Respect);
+        let report = send_pending(&db, &mock::api(&server), account, ready).await;
+
+        assert_eq!(report.sent, 1);
+        let calls = server.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].target.starts_with("/messages/m0/modify"));
+        let rows = waiting(&db, account).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].remote_id, "m1");
+    }
+
+    #[tokio::test]
+    async fn send_now_sends_a_held_change() {
+        let server = mock::serve(|_| ok_labels("[]")).await;
+        let (db, account) = inbox_of(1).await;
+        act_at(&db, "m0", &[], &["INBOX"], 10_000).await;
+
+        // One second after the action, but the user pressed Send now.
+        let ready = ready_before_ms(11_000, Hold::Skip);
+        let report = send_pending(&db, &mock::api(&server), account, ready).await;
+
+        assert_eq!(report.sent, 1);
+        assert_eq!(server.calls.lock().unwrap().len(), 1);
+        assert!(waiting(&db, account).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_actions_inside_the_hold_are_one_row_and_one_call() {
+        let server = mock::serve(|_| ok_labels("[]")).await;
+        let (db, account) = inbox_of(1).await;
+        act_at(&db, "m0", &[], &["INBOX"], 10_000).await;
+        act_at(&db, "m0", &["STARRED"], &[], 12_000).await;
+
+        let rows = waiting(&db, account).await;
+        assert_eq!(rows.len(), 1, "one row per message");
+        assert_eq!(rows[0].updated_at_ms, 12_000);
+
+        // Five seconds after the first action, only three after the second: still held.
+        let early = ready_before_ms(15_000, Hold::Respect);
+        send_pending(&db, &mock::api(&server), account, early).await;
+        assert!(server.calls.lock().unwrap().is_empty());
+
+        // Five seconds after the second action: one call with both changes.
+        let late = ready_before_ms(17_000, Hold::Respect);
+        let report = send_pending(&db, &mock::api(&server), account, late).await;
+        assert_eq!(report.sent, 1);
+        let calls = server.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].body,
+            serde_json::json!({"addLabelIds": ["STARRED"], "removeLabelIds": ["INBOX"]})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_undone_action_makes_no_call_to_gmail() {
+        use crate::{mail, undo::UndoStore};
+        let server = mock::serve(|_| ok_labels("[]")).await;
+        let (db, account) = inbox_of(2).await;
+        let undo = UndoStore::default();
+        let ids: Vec<i64> = db
+            .run(|c| {
+                let mut stmt = c.prepare("SELECT id FROM messages ORDER BY id")?;
+                stmt.query_map([], |r| r.get(0))?.collect()
+            })
+            .await
+            .unwrap();
+
+        let acted = mail::act_on_messages(&db, &undo, ids, crate::gmail::action::Action::Trash)
+            .await
+            .unwrap();
+        mail::undo_action(&db, &undo, acted.undo.unwrap().id)
+            .await
+            .unwrap();
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
+
+        assert_eq!(report.sent, 0);
+        assert!(
+            server.calls.lock().unwrap().is_empty(),
+            "nothing was sent for an undone action"
+        );
+        assert!(waiting(&db, account).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_action_undone_inside_the_hold_sends_nothing() {
+        let server = mock::serve(|_| ok_labels("[]")).await;
+        let (db, account) = inbox_of(1).await;
+        act_at(&db, "m0", &[], &["INBOX"], 10_000).await;
+        act_at(&db, "m0", &["INBOX"], &[], 11_000).await;
+
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
+
+        assert_eq!(report.sent, 0);
+        assert!(server.calls.lock().unwrap().is_empty());
+        assert!(waiting(&db, account).await.is_empty());
+    }
+
     #[tokio::test]
     async fn the_labels_gmail_reports_replace_the_local_ones() {
         let server = mock::serve(|_| ok_labels(r#"["STARRED"]"#)).await;
         let (db, account) = inbox_of(1).await;
         act(&db, "m0", &[], &["INBOX"]).await;
 
-        send_pending(&db, &mock::api(&server), account).await;
+        send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         assert_eq!(
             labels_of(&db, account, "m0").await,
@@ -986,7 +1219,7 @@ mod tests {
         };
         let api = mock::api(&dead).for_test(format!("http://127.0.0.1:{port}"));
 
-        let report = send_pending(&db, &api, account).await;
+        let report = send_pending(&db, &api, account, EVERYTHING).await;
 
         assert!(matches!(report.error, Some(Error::Offline)));
         assert_eq!(report.sent, 0);
@@ -999,7 +1232,7 @@ mod tests {
 
         // Back online: the same rows go out.
         let server = mock::serve(|_| ok_labels("[]")).await;
-        let report = send_pending(&db, &mock::api(&server), account).await;
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
         assert_eq!(report.sent, 3);
         assert!(waiting(&db, account).await.is_empty());
     }
@@ -1015,13 +1248,13 @@ mod tests {
                     c.query_row("SELECT id FROM messages WHERE remote_id = ?1", [&id], |r| {
                         r.get(0)
                     })?;
-                db::enqueue_action(c, row, &[], &["INBOX"], 1).map(|_| ())
+                db::enqueue_action(c, row, &[], &["INBOX"], 1000).map(|_| ())
             })
             .await
             .unwrap();
         }
 
-        let report = send_pending(&db, &mock::api(&server), account).await;
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         assert_eq!(report.sent, 25);
         let calls = server.calls.lock().unwrap().clone();
@@ -1055,7 +1288,7 @@ mod tests {
             act(&db, &format!("m{i}"), &[], &["INBOX"]).await;
         }
 
-        let report = send_pending(&db, &mock::api(&server), account).await;
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         assert_eq!(report.sent, 11, "everything but the bad row");
         assert_eq!(report.failed, 1);
@@ -1089,7 +1322,7 @@ mod tests {
         let api = mock::api(&server);
         let mut last = SendReport::default();
         for round in 1..=MAX_ATTEMPTS {
-            last = send_pending(&db, &api, account).await;
+            last = send_pending(&db, &api, account, EVERYTHING).await;
             if round < MAX_ATTEMPTS {
                 assert_eq!(last.failed, 1, "round {round}");
                 assert_eq!(waiting(&db, account).await[0].attempts, round);
@@ -1114,7 +1347,7 @@ mod tests {
         act(&db, "m0", &[], &["INBOX"]).await;
         act(&db, "m1", &["STARRED"], &[]).await;
 
-        let report = send_pending(&db, &mock::api(&server), account).await;
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         assert_eq!((report.gone, report.sent, report.failed), (2, 0, 0));
         assert!(report.dropped.is_empty(), "not a 'could not be saved' case");
@@ -1131,7 +1364,7 @@ mod tests {
             act(&db, id, &["STARRED"], &[]).await;
         }
 
-        let report = send_pending(&db, &mock::api(&server), account).await;
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         assert!(matches!(report.error, Some(Error::NeedsScope)));
         assert_eq!(
@@ -1144,7 +1377,7 @@ mod tests {
         assert!(rows.iter().all(|r| r.attempts == 0));
         // The rows are free to be picked again after the sign-in is renewed.
         let again = db
-            .run(move |c| db::claim_pending(c, account))
+            .run(move |c| db::claim_pending(c, account, i64::MAX))
             .await
             .unwrap();
         assert_eq!(again.len(), 3);
@@ -1162,7 +1395,7 @@ mod tests {
         .await;
         let (db, account) = inbox_of(1).await;
         act(&db, "m0", &[], &["INBOX"]).await;
-        let report = send_pending(&db, &mock::api(&server), account).await;
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
         assert!(
             matches!(report.error, Some(Error::NeedsLogin)),
             "{:?}",
@@ -1178,7 +1411,7 @@ mod tests {
         let (db, account) = inbox_of(1).await;
         act(&db, "m0", &[], &["INBOX"]).await;
         let picked = db
-            .run(move |c| db::claim_pending(c, account))
+            .run(move |c| db::claim_pending(c, account, i64::MAX))
             .await
             .unwrap();
         act(&db, "m0", &["STARRED"], &[]).await;
@@ -1191,7 +1424,7 @@ mod tests {
 
         assert!(!removed);
         let server = mock::serve(|_| ok_labels(r#"["STARRED"]"#)).await;
-        let report = send_pending(&db, &mock::api(&server), account).await;
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
         assert_eq!(report.sent, 1);
         assert!(waiting(&db, account).await.is_empty());
     }
@@ -1206,8 +1439,8 @@ mod tests {
         let api = mock::api(&server);
 
         let (a, b) = tokio::join!(
-            send_pending(&db, &api, account),
-            send_pending(&db, &api, account)
+            send_pending(&db, &api, account, EVERYTHING),
+            send_pending(&db, &api, account, EVERYTHING)
         );
 
         assert_eq!(a.sent + b.sent, 6);
@@ -1223,7 +1456,7 @@ mod tests {
     async fn an_empty_outbox_makes_no_call() {
         let server = mock::serve(|_| ok_labels("[]")).await;
         let (db, account) = inbox_of(2).await;
-        let report = send_pending(&db, &mock::api(&server), account).await;
+        let report = send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
         assert_eq!(report.sent, 0);
         assert!(server.calls.lock().unwrap().is_empty());
     }
@@ -1236,7 +1469,7 @@ mod tests {
         let (db, account) = inbox_of(1).await;
         act(&db, "m0", &["TRASH"], &["INBOX"]).await;
 
-        send_pending(&db, &mock::api(&server), account).await;
+        send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         let calls = server.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -1255,7 +1488,7 @@ mod tests {
             .unwrap();
         act(&db, "t1", &[], &["TRASH"]).await;
 
-        send_pending(&db, &mock::api(&server), account).await;
+        send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         let calls = server.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1, "{calls:?}");
@@ -1283,7 +1516,7 @@ mod tests {
         act(&db, "m0", &["STARRED"], &[]).await;
         act(&db, "m0", &["TRASH"], &["INBOX"]).await;
 
-        send_pending(&db, &mock::api(&server), account).await;
+        send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         let calls = server.calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 2, "{calls:?}");
@@ -1324,7 +1557,7 @@ mod tests {
             "kept until Gmail confirms"
         );
 
-        send_pending(&db, &mock::api(&server), account).await;
+        send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         assert_eq!(
             labels_of(&db, account, "m0").await,
@@ -1340,7 +1573,7 @@ mod tests {
             let (db, account) = inbox_of(1).await;
             trashed_in(&db, account, Some(state)).await;
 
-            send_pending(&db, &mock::api(&server), account).await;
+            send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
             assert_eq!(
                 labels_of(&db, account, "m0").await,
@@ -1367,7 +1600,7 @@ mod tests {
         .await
         .unwrap();
 
-        send_pending(&db, &mock::api(&server), account).await;
+        send_pending(&db, &mock::api(&server), account, EVERYTHING).await;
 
         assert_eq!(
             labels_of(&db, account, "m0").await,
@@ -1381,7 +1614,7 @@ mod tests {
         let (db, account) = inbox_of(1).await;
         act(&db, "m0", &["TRASH"], &["INBOX"]).await;
         let picked = db
-            .run(move |c| db::claim_pending(c, account))
+            .run(move |c| db::claim_pending(c, account, i64::MAX))
             .await
             .unwrap();
         act(&db, "m0", &["STARRED"], &[]).await; // the user stars it while it is being trashed

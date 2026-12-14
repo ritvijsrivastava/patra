@@ -6,6 +6,7 @@
   import OfflineBanner from "../lib/OfflineBanner.svelte";
   import SearchBox from "../lib/SearchBox.svelte";
   import SyncBar from "../lib/SyncBar.svelte";
+  import UndoToast from "../lib/UndoToast.svelte";
 
   onMount(() => {
     // `start` is async, but onMount needs a plain cleanup function back.
@@ -50,6 +51,8 @@
   {/if}
   {#if app.error}<p class="error">{app.error.message}</p>{/if}
 </main>
+
+<UndoToast />
 
 <style>
   main {

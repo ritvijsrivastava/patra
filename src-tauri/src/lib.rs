@@ -7,6 +7,7 @@ mod sanitize;
 mod sanitize_css;
 mod search_query;
 mod text;
+mod undo;
 
 use tauri::Manager;
 
@@ -38,6 +39,8 @@ pub fn run() {
             app.manage(gmail::session::AccountLocks::default());
             app.manage(gmail::session::LoginLock::default());
             app.manage(gmail::outbox::Outbox::default());
+            // The undo tokens of recent actions: in memory, valid for the 5-second hold.
+            app.manage(undo::UndoStore::default());
             // Sends what an earlier run left, then retries on a timer while changes wait.
             gmail::outbox::start(app.handle());
             Ok(())
@@ -51,7 +54,8 @@ pub fn run() {
             mail::messages_list,
             mail::message_get,
             mail::messages_search,
-            mail::message_act,
+            mail::messages_act,
+            mail::message_undo,
             mail::messages_starred,
             gmail::outbox::outbox_status,
             gmail::outbox::outbox_send_now,

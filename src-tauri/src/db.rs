@@ -184,6 +184,14 @@ CREATE TABLE pending_actions (
 );
 ";
 
+/// Schema version 6: the 5-second hold before a change is sent (Phase 6, part A). `updated_at_ms`
+/// is the time of the last change to the row, in milliseconds since the Unix epoch; a row is sent
+/// only when it is older than the hold (`claim_pending`). Rows from version 5 get 0: they are old
+/// enough to send at once.
+const SCHEMA_V6: &str = "
+ALTER TABLE pending_actions ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0;
+";
+
 fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
         M::up(SCHEMA_V1),
@@ -191,6 +199,7 @@ fn migrations() -> Migrations<'static> {
         M::up(SCHEMA_V3),
         M::up_with_hook(SCHEMA_V4, index_existing_bodies),
         M::up(SCHEMA_V5),
+        M::up(SCHEMA_V6),
     ])
 }
 
@@ -784,10 +793,12 @@ pub struct PendingAction {
     /// Failed sends in a row.
     pub attempts: i64,
     pub last_error: Option<String>,
+    /// When the row was created or last merged, in milliseconds since the Unix epoch. The row is
+    /// held back from sending until it is older than the undo hold.
+    pub updated_at_ms: i64,
 }
 
-const PENDING_COLUMNS: &str =
-    "account_id, remote_id, add_labels, remove_labels, seq, created_at, attempts, last_error";
+const PENDING_COLUMNS: &str = "account_id, remote_id, add_labels, remove_labels, seq, created_at, attempts, last_error, updated_at_ms";
 
 fn pending_from_row(r: &rusqlite::Row) -> rusqlite::Result<PendingAction> {
     let labels = |i: usize| -> rusqlite::Result<Vec<String>> {
@@ -807,6 +818,7 @@ fn pending_from_row(r: &rusqlite::Row) -> rusqlite::Result<PendingAction> {
         created_at: r.get(5)?,
         attempts: r.get(6)?,
         last_error: r.get(7)?,
+        updated_at_ms: r.get(8)?,
     })
 }
 
@@ -901,34 +913,60 @@ fn set_message_labels(
     Ok(())
 }
 
-/// Applies an action to a message and records it for sending, in one transaction.
-///
-/// The labels change locally at once (`message_labels`, `is_read`, `is_starred`). The change is
-/// merged into the message's `pending_actions` row: a change that undoes the waiting one removes
-/// it (the row is deleted when nothing is left), unless a sender has picked the row (`sending`),
-/// in which case the undo is recorded and sent. Returns the updated list row. Fails with
-/// `QueryReturnedNoRows` when the message does not exist.
+/// Applies an action to one message and records it for sending, in one transaction. The
+/// single-message form of [`enqueue_actions`], without its "only what really changes" filter;
+/// the app calls [`enqueue_actions`]. See [`enqueue_within`] for what is recorded.
+/// Fails with `QueryReturnedNoRows` when the message does not exist.
+#[cfg(test)]
 pub fn enqueue_action(
     conn: &mut Connection,
     message_id: i64,
     add: &[&str],
     remove: &[&str],
-    now: i64,
+    now_ms: i64,
 ) -> rusqlite::Result<MessageRow> {
     let tx = conn.transaction()?;
-    let (account_id, remote_id): (i64, String) = tx.query_row(
+    let located = locate(&tx, message_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    let row = enqueue_within(&tx, message_id, &located, add, remove, now_ms)?;
+    tx.commit()?;
+    Ok(row)
+}
+
+/// The account and provider id of a stored message.
+fn locate(tx: &Transaction, message_id: i64) -> rusqlite::Result<Option<(i64, String)>> {
+    tx.query_row(
         "SELECT account_id, remote_id FROM messages WHERE id = ?1",
         [message_id],
         |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    )
+    .optional()
+}
+
+/// Changes the labels of a message at once and merges the change into its `pending_actions` row.
+///
+/// The labels change locally (`message_labels`, `is_read`, `is_starred`). The change is merged
+/// into the message's row: a change that undoes the waiting one removes it (the row is deleted
+/// when nothing is left), unless a sender has picked the row (`sending`), in which case the undo
+/// is recorded and sent. `now_ms` (milliseconds since the Unix epoch) is stored as the row's
+/// `updated_at_ms` on creation and on every merge, which restarts the hold before the row is
+/// sent. Returns the updated list row.
+fn enqueue_within(
+    tx: &Transaction,
+    message_id: i64,
+    located: &(i64, String),
+    add: &[&str],
+    remove: &[&str],
+    now_ms: i64,
+) -> rusqlite::Result<MessageRow> {
+    let (account_id, remote_id) = (located.0, located.1.as_str());
     let action = LabelChange::default().then(add, remove, false);
-    apply_labels(&tx, account_id, message_id, &action)?;
+    apply_labels(tx, account_id, message_id, &action)?;
 
     let waiting: Option<(PendingAction, bool)> = tx
         .query_row(
             &format!("SELECT {PENDING_COLUMNS}, sending FROM pending_actions WHERE account_id = ?1 AND remote_id = ?2"),
             params![account_id, remote_id],
-            |r| Ok((pending_from_row(r)?, r.get(8)?)),
+            |r| Ok((pending_from_row(r)?, r.get(9)?)),
         )
         .optional()?;
     let (before, sending) = match &waiting {
@@ -943,23 +981,148 @@ pub fn enqueue_action(
         )?;
     } else {
         tx.execute(
-            "INSERT INTO pending_actions (account_id, remote_id, add_labels, remove_labels, seq, created_at)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5)
+            "INSERT INTO pending_actions
+                (account_id, remote_id, add_labels, remove_labels, seq, created_at, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)
              ON CONFLICT (account_id, remote_id) DO UPDATE SET
                 add_labels = excluded.add_labels, remove_labels = excluded.remove_labels,
-                seq = seq + 1, attempts = 0, last_error = NULL",
+                seq = seq + 1, attempts = 0, last_error = NULL,
+                updated_at_ms = excluded.updated_at_ms",
             params![
                 account_id,
                 remote_id,
                 labels_json(&merged.add),
                 labels_json(&merged.remove),
-                now
+                now_ms / 1000,
+                now_ms
             ],
         )?;
     }
-    let row = message_row(&tx, message_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    message_row(tx, message_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+/// A label change for one message, by its row id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageChange {
+    pub message_id: i64,
+    pub change: LabelChange,
+}
+
+/// One message after [`enqueue_actions`] or [`enqueue_changes`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Applied {
+    /// The updated list row.
+    pub row: MessageRow,
+    /// What really changed on the message: the labels added that it did not have and the labels
+    /// removed that it had. Empty when the message already was as asked (a star on a starred
+    /// message). The reverse of this is the undo.
+    pub made: LabelChange,
+}
+
+/// A message id that no stored message has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownMessage(pub i64);
+
+impl LabelChange {
+    /// The part of `add` and `remove` that would really change a message with these `labels` and
+    /// flags: labels to add that it lacks, labels to remove that it has. `STARRED` and `UNREAD`
+    /// follow the flags. Pure.
+    fn really_changing(
+        add: &[&str],
+        remove: &[&str],
+        labels: &[String],
+        is_read: bool,
+        is_starred: bool,
+    ) -> LabelChange {
+        let has = |label: &str| match label {
+            "STARRED" => is_starred,
+            "UNREAD" => !is_read,
+            other => labels.iter().any(|l| l == other),
+        };
+        let pick = |wanted: &[&str], keep_if_present: bool| -> Vec<String> {
+            let set: BTreeSet<&str> = wanted
+                .iter()
+                .copied()
+                .filter(|l| has(l) == keep_if_present)
+                .collect();
+            set.into_iter().map(str::to_string).collect()
+        };
+        LabelChange {
+            add: pick(add, false),
+            remove: pick(remove, true),
+        }
+    }
+
+    /// The change that undoes this one.
+    pub fn reversed(&self) -> LabelChange {
+        LabelChange {
+            add: self.remove.clone(),
+            remove: self.add.clone(),
+        }
+    }
+}
+
+/// Applies one action's label change to many messages and records each for sending, in one
+/// transaction: all of them change or none does. Only what really changes is applied and
+/// recorded: a message that already is as asked is left alone and has an empty `made`.
+/// Duplicate ids are applied once. An unknown id changes nothing and is reported.
+/// Returns the messages in the order of `ids`.
+pub fn enqueue_actions(
+    conn: &mut Connection,
+    ids: &[i64],
+    add: &[&str],
+    remove: &[&str],
+    now_ms: i64,
+) -> rusqlite::Result<Result<Vec<Applied>, UnknownMessage>> {
+    let wanted = LabelChange {
+        add: add.iter().map(|s| s.to_string()).collect(),
+        remove: remove.iter().map(|s| s.to_string()).collect(),
+    };
+    let changes: Vec<MessageChange> = ids
+        .iter()
+        .map(|&message_id| MessageChange {
+            message_id,
+            change: wanted.clone(),
+        })
+        .collect();
+    enqueue_changes(conn, &changes, now_ms)
+}
+
+/// [`enqueue_actions`] with a label change of its own for each message (the undo of an action
+/// is one). The same rules: one transaction, only what really changes, duplicates once.
+pub fn enqueue_changes(
+    conn: &mut Connection,
+    changes: &[MessageChange],
+    now_ms: i64,
+) -> rusqlite::Result<Result<Vec<Applied>, UnknownMessage>> {
+    let tx = conn.transaction()?;
+    let mut seen = HashSet::new();
+    let mut applied = Vec::with_capacity(changes.len());
+    for item in changes.iter().filter(|c| seen.insert(c.message_id)) {
+        let message_id = item.message_id;
+        let Some(located) = locate(&tx, message_id)? else {
+            return Ok(Err(UnknownMessage(message_id)));
+        };
+        let (is_read, is_starred): (bool, bool) = tx.query_row(
+            "SELECT is_read, is_starred FROM messages WHERE id = ?1",
+            [message_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let labels = message_label_ids(&tx, located.0, &located.1)?.unwrap_or_default();
+        let add: Vec<&str> = item.change.add.iter().map(String::as_str).collect();
+        let remove: Vec<&str> = item.change.remove.iter().map(String::as_str).collect();
+        let made = LabelChange::really_changing(&add, &remove, &labels, is_read, is_starred);
+        let row = if made.is_empty() {
+            message_row(&tx, message_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?
+        } else {
+            let add: Vec<&str> = made.add.iter().map(String::as_str).collect();
+            let remove: Vec<&str> = made.remove.iter().map(String::as_str).collect();
+            enqueue_within(&tx, message_id, &located, &add, &remove, now_ms)?
+        };
+        applied.push(Applied { row, made });
+    }
     tx.commit()?;
-    Ok(row)
+    Ok(Ok(applied))
 }
 
 /// Every waiting change of the account, oldest first. The UI shows counts only; tests and
@@ -985,25 +1148,45 @@ pub fn count_pending(conn: &Connection, account: Option<i64>) -> rusqlite::Resul
     )
 }
 
+/// How many of the account's changes a send could pick now: not being sent, and last changed at
+/// or before `ready_before_ms` (see [`claim_pending`]).
+pub fn count_pending_ready(
+    conn: &Connection,
+    account_id: i64,
+    ready_before_ms: i64,
+) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT count(*) FROM pending_actions
+         WHERE account_id = ?1 AND sending = 0 AND updated_at_ms <= ?2",
+        params![account_id, ready_before_ms],
+        |r| r.get(0),
+    )
+}
+
 /// Picks the account's changes that no sender has picked yet and marks them as being sent.
-/// Returns them with the `seq` they had. Give them back with [`release_pending`],
-/// [`finish_pending`], [`fail_pending`] or [`drop_pending`].
+/// Only rows last changed at or before `ready_before_ms` are picked: a younger row is still in
+/// the undo hold. Pass `now_ms` minus `UNDO_HOLD` in milliseconds for a normal send and `i64::MAX` to send
+/// everything (Send now). Returns the rows with the `seq` they had. Give them back with
+/// [`release_pending`], [`finish_pending`], [`fail_pending`] or [`drop_pending`].
 pub fn claim_pending(
     conn: &mut Connection,
     account_id: i64,
+    ready_before_ms: i64,
 ) -> rusqlite::Result<Vec<PendingAction>> {
     let tx = conn.transaction()?;
     let rows = {
         let mut stmt = tx.prepare(&format!(
-            "SELECT {PENDING_COLUMNS} FROM pending_actions WHERE account_id = ?1 AND sending = 0
+            "SELECT {PENDING_COLUMNS} FROM pending_actions
+             WHERE account_id = ?1 AND sending = 0 AND updated_at_ms <= ?2
              ORDER BY created_at, remote_id"
         ))?;
-        stmt.query_map([account_id], pending_from_row)?
+        stmt.query_map(params![account_id, ready_before_ms], pending_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
     tx.execute(
-        "UPDATE pending_actions SET sending = 1 WHERE account_id = ?1 AND sending = 0",
-        [account_id],
+        "UPDATE pending_actions SET sending = 1
+         WHERE account_id = ?1 AND sending = 0 AND updated_at_ms <= ?2",
+        params![account_id, ready_before_ms],
     )?;
     tx.commit()?;
     Ok(rows)
@@ -2470,7 +2653,7 @@ mod tests {
         let after = conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap();
-        assert_eq!(after, 5);
+        assert_eq!(after, 6);
     }
 
     // ---- search index (schema V4) -----------------------------------------------------------
@@ -2814,7 +2997,7 @@ mod tests {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            5
+            6
         );
         assert_eq!(
             count(&conn, "message_search"),
@@ -3832,7 +4015,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
+        assert_eq!(version, 6);
         let sql: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE name = 'pending_actions'",
@@ -3861,6 +4044,31 @@ mod tests {
 
         assert_eq!(count_messages(&conn, account).unwrap(), 1);
         assert_eq!(count(&conn, "pending_actions"), 0);
+    }
+
+    #[test]
+    fn upgrading_a_version_5_database_keeps_its_waiting_changes_ready_to_send() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 5).unwrap();
+        let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
+        // The way a version 5 database stored a waiting change: no `updated_at_ms` column yet.
+        conn.execute(
+            "INSERT INTO pending_actions (account_id, remote_id, add_labels, remove_labels, seq, created_at)
+             VALUES (?1, 'm1', '[]', '[\"INBOX\"]', 1, 50)",
+            [account],
+        )
+        .unwrap();
+
+        migrations().to_latest(&mut conn).unwrap();
+
+        let rows = waiting(&conn, account);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].created_at, rows[0].updated_at_ms), (50, 0));
+        assert_eq!(
+            claim_pending(&mut conn, account, 0).unwrap().len(),
+            1,
+            "old rows are past any hold"
+        );
     }
 
     // The merge rules, without a database.
@@ -3949,7 +4157,7 @@ mod tests {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX", "UNREAD"]);
 
-        let row = enqueue_action(&mut conn, id, &["STARRED"], &["UNREAD"], 100).unwrap();
+        let row = enqueue_action(&mut conn, id, &["STARRED"], &["UNREAD"], 100000).unwrap();
 
         assert!(row.is_read && row.is_starred);
         assert_eq!(row.id, id);
@@ -3965,7 +4173,7 @@ mod tests {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
 
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 100).unwrap();
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 100000).unwrap();
 
         let rows = waiting(&conn, account);
         assert_eq!(rows.len(), 1);
@@ -3984,9 +4192,9 @@ mod tests {
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
         let other = stored(&mut conn, account, "m2", &["INBOX"]);
 
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 100).unwrap();
-        enqueue_action(&mut conn, id, &["TRASH"], &[], 200).unwrap();
-        enqueue_action(&mut conn, other, &["STARRED"], &[], 300).unwrap();
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 100000).unwrap();
+        enqueue_action(&mut conn, id, &["TRASH"], &[], 200000).unwrap();
+        enqueue_action(&mut conn, other, &["STARRED"], &[], 300000).unwrap();
 
         let rows = waiting(&conn, account);
         assert_eq!(rows.len(), 2);
@@ -4007,9 +4215,9 @@ mod tests {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
 
-        enqueue_action(&mut conn, id, &["STARRED"], &[], 100).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 100000).unwrap();
         assert_eq!(count_pending(&conn, None).unwrap(), 1);
-        let row = enqueue_action(&mut conn, id, &[], &["STARRED"], 101).unwrap();
+        let row = enqueue_action(&mut conn, id, &[], &["STARRED"], 101000).unwrap();
 
         assert_eq!(count_pending(&conn, None).unwrap(), 0);
         assert!(!row.is_starred);
@@ -4020,13 +4228,13 @@ mod tests {
     fn archive_then_move_to_inbox_and_spam_then_not_spam_cancel_out() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
-        enqueue_action(&mut conn, id, &["INBOX"], &[], 2).unwrap();
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1000).unwrap();
+        enqueue_action(&mut conn, id, &["INBOX"], &[], 2000).unwrap();
         assert_eq!(count_pending(&conn, None).unwrap(), 0);
 
-        enqueue_action(&mut conn, id, &["SPAM"], &["INBOX"], 3).unwrap();
+        enqueue_action(&mut conn, id, &["SPAM"], &["INBOX"], 3000).unwrap();
         assert_eq!(labels_of(&conn, id), ["SPAM"]);
-        enqueue_action(&mut conn, id, &["INBOX"], &["SPAM"], 4).unwrap();
+        enqueue_action(&mut conn, id, &["INBOX"], &["SPAM"], 4000).unwrap();
         assert_eq!(count_pending(&conn, None).unwrap(), 0);
         assert_eq!(labels_of(&conn, id), ["INBOX"]);
     }
@@ -4035,14 +4243,14 @@ mod tests {
     fn an_action_with_no_labels_creates_no_row() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &[], &[], 1).unwrap();
+        enqueue_action(&mut conn, id, &[], &[], 1000).unwrap();
         assert_eq!(count_pending(&conn, None).unwrap(), 0);
     }
 
     #[test]
     fn an_action_on_an_unknown_message_fails_and_writes_nothing() {
         let (mut conn, _) = acting();
-        let result = enqueue_action(&mut conn, 999, &["STARRED"], &[], 1);
+        let result = enqueue_action(&mut conn, 999, &["STARRED"], &[], 1000);
         assert!(matches!(result, Err(rusqlite::Error::QueryReturnedNoRows)));
         assert_eq!(count(&conn, "pending_actions"), 0);
     }
@@ -4055,7 +4263,7 @@ mod tests {
         let id = stored(&mut conn, account, "m1", &["INBOX", "UNREAD"]);
         assert!(!message_row(&conn, id).unwrap().unwrap().is_read);
 
-        let row = enqueue_action(&mut conn, id, &["STARRED"], &["UNREAD"], 1).unwrap();
+        let row = enqueue_action(&mut conn, id, &["STARRED"], &["UNREAD"], 1000).unwrap();
 
         assert!(row.is_read && row.is_starred);
         assert_eq!(labels_of(&conn, id), ["INBOX"], "no STARRED label to link");
@@ -4065,7 +4273,7 @@ mod tests {
     fn a_new_action_resets_the_failure_count() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1000).unwrap();
         assert_eq!(fail_pending(&conn, account, "m1", "boom").unwrap(), 1);
         assert_eq!(fail_pending(&conn, account, "m1", "boom again").unwrap(), 2);
         let row = &waiting(&conn, account)[0];
@@ -4074,11 +4282,98 @@ mod tests {
             (2, Some("boom again"))
         );
 
-        enqueue_action(&mut conn, id, &["STARRED"], &[], 2).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 2000).unwrap();
 
         let row = &waiting(&conn, account)[0];
         assert_eq!((row.attempts, row.last_error.clone()), (0, None));
         assert_eq!(fail_pending(&conn, account, "nobody", "x").unwrap(), 0);
+    }
+
+    // The undo hold.
+
+    #[test]
+    fn an_action_stores_its_time_in_milliseconds() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 12_345).unwrap();
+
+        let row = &waiting(&conn, account)[0];
+        assert_eq!((row.created_at, row.updated_at_ms), (12, 12_345));
+    }
+
+    #[test]
+    fn a_young_change_is_not_picked_and_an_old_one_is() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 10_000).unwrap();
+
+        // Ready means: last changed at or before the given time.
+        assert!(claim_pending(&mut conn, account, 9_999).unwrap().is_empty());
+        assert_eq!(count_pending(&conn, None).unwrap(), 1, "it still waits");
+        assert!(
+            !waiting(&conn, account).is_empty(),
+            "a refused pick marks nothing as sent"
+        );
+        let picked = claim_pending(&mut conn, account, 10_000).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].updated_at_ms, 10_000);
+    }
+
+    #[test]
+    fn the_ready_count_follows_the_hold_and_the_picks() {
+        let (mut conn, account) = acting();
+        let old = stored(&mut conn, account, "old", &["INBOX"]);
+        let young = stored(&mut conn, account, "young", &["INBOX"]);
+        enqueue_action(&mut conn, old, &[], &["INBOX"], 1_000).unwrap();
+        enqueue_action(&mut conn, young, &[], &["INBOX"], 9_000).unwrap();
+
+        assert_eq!(count_pending_ready(&conn, account, 500).unwrap(), 0);
+        assert_eq!(count_pending_ready(&conn, account, 5_000).unwrap(), 1);
+        assert_eq!(count_pending_ready(&conn, account, i64::MAX).unwrap(), 2);
+        assert_eq!(count_pending(&conn, Some(account)).unwrap(), 2, "both wait");
+
+        claim_pending(&mut conn, account, 5_000).unwrap();
+        assert_eq!(
+            count_pending_ready(&conn, account, 5_000).unwrap(),
+            0,
+            "a picked row is being sent"
+        );
+    }
+
+    #[test]
+    fn only_the_old_rows_are_picked_and_marked_as_sent() {
+        let (mut conn, account) = acting();
+        let old = stored(&mut conn, account, "old", &["INBOX"]);
+        let young = stored(&mut conn, account, "young", &["INBOX"]);
+        enqueue_action(&mut conn, old, &[], &["INBOX"], 1_000).unwrap();
+        enqueue_action(&mut conn, young, &[], &["INBOX"], 9_000).unwrap();
+
+        let picked = claim_pending(&mut conn, account, 5_000).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].remote_id, "old");
+
+        // The young row was not marked: it is picked once it is old enough.
+        let later = claim_pending(&mut conn, account, 9_000).unwrap();
+        assert_eq!(later.len(), 1);
+        assert_eq!(later[0].remote_id, "young");
+    }
+
+    #[test]
+    fn a_merge_makes_the_row_young_again() {
+        let (mut conn, account) = acting();
+        let id = stored(&mut conn, account, "m1", &["INBOX"]);
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1_000).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 8_000).unwrap();
+
+        let row = &waiting(&conn, account)[0];
+        assert_eq!((row.seq, row.updated_at_ms), (2, 8_000));
+        assert_eq!(row.created_at, 1, "the row keeps its first time");
+        assert!(
+            claim_pending(&mut conn, account, 5_000).unwrap().is_empty(),
+            "the first change was old enough, the merged row is not"
+        );
+        assert_eq!(claim_pending(&mut conn, account, 8_000).unwrap().len(), 1);
     }
 
     // Sending: picking, finishing, giving back.
@@ -4087,18 +4382,28 @@ mod tests {
     fn a_picked_change_is_not_picked_again_until_it_is_given_back() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1000).unwrap();
 
-        let first = claim_pending(&mut conn, account).unwrap();
+        let first = claim_pending(&mut conn, account, i64::MAX).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!((first[0].remote_id.as_str(), first[0].seq), ("m1", 1));
-        assert!(claim_pending(&mut conn, account).unwrap().is_empty());
+        assert!(
+            claim_pending(&mut conn, account, i64::MAX)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(count_pending(&conn, None).unwrap(), 1, "still waiting");
 
         release_pending(&mut conn, account, &strings(&["m1"])).unwrap();
-        assert_eq!(claim_pending(&mut conn, account).unwrap().len(), 1);
+        assert_eq!(
+            claim_pending(&mut conn, account, i64::MAX).unwrap().len(),
+            1
+        );
         release_all_pending(&conn).unwrap();
-        assert_eq!(claim_pending(&mut conn, account).unwrap().len(), 1);
+        assert_eq!(
+            claim_pending(&mut conn, account, i64::MAX).unwrap().len(),
+            1
+        );
     }
 
     #[test]
@@ -4108,11 +4413,11 @@ mod tests {
         sync_labels(&mut conn, b, &[label("INBOX")]).unwrap();
         let ma = stored(&mut conn, a, "m1", &["INBOX"]);
         let mb = stored(&mut conn, b, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, ma, &[], &["INBOX"], 1).unwrap();
-        enqueue_action(&mut conn, mb, &[], &["INBOX"], 1).unwrap();
+        enqueue_action(&mut conn, ma, &[], &["INBOX"], 1000).unwrap();
+        enqueue_action(&mut conn, mb, &[], &["INBOX"], 1000).unwrap();
 
-        assert_eq!(claim_pending(&mut conn, a).unwrap().len(), 1);
-        assert_eq!(claim_pending(&mut conn, b).unwrap().len(), 1);
+        assert_eq!(claim_pending(&mut conn, a, i64::MAX).unwrap().len(), 1);
+        assert_eq!(claim_pending(&mut conn, b, i64::MAX).unwrap().len(), 1);
         assert_eq!(count_pending(&conn, Some(a)).unwrap(), 1);
         assert_eq!(count_pending(&conn, Some(b)).unwrap(), 1);
     }
@@ -4121,8 +4426,8 @@ mod tests {
     fn finishing_with_the_same_seq_deletes_the_row() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
-        let picked = claim_pending(&mut conn, account).unwrap();
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1000).unwrap();
+        let picked = claim_pending(&mut conn, account, i64::MAX).unwrap();
 
         let removed = finish_pending(&mut conn, account, "m1", picked[0].seq, None).unwrap();
 
@@ -4139,10 +4444,10 @@ mod tests {
     fn finishing_after_a_newer_action_keeps_the_new_row() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
-        let picked = claim_pending(&mut conn, account).unwrap();
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1000).unwrap();
+        let picked = claim_pending(&mut conn, account, i64::MAX).unwrap();
         // The user acts again while the first change is on its way.
-        enqueue_action(&mut conn, id, &["STARRED"], &[], 2).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 2000).unwrap();
 
         let removed = finish_pending(&mut conn, account, "m1", picked[0].seq, None).unwrap();
 
@@ -4152,7 +4457,7 @@ mod tests {
         assert_eq!(rows[0].seq, 2);
         assert_eq!(rows[0].change, change(&["STARRED"], &["INBOX"]));
         assert_eq!(
-            claim_pending(&mut conn, account).unwrap().len(),
+            claim_pending(&mut conn, account, i64::MAX).unwrap().len(),
             1,
             "given back, so it is sent again"
         );
@@ -4162,9 +4467,9 @@ mod tests {
     fn an_undo_while_sending_is_not_lost() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap(); // archive
-        let picked = claim_pending(&mut conn, account).unwrap(); // on its way to Gmail
-        enqueue_action(&mut conn, id, &["INBOX"], &[], 2).unwrap(); // move to Inbox again
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1000).unwrap(); // archive
+        let picked = claim_pending(&mut conn, account, i64::MAX).unwrap(); // on its way to Gmail
+        enqueue_action(&mut conn, id, &["INBOX"], &[], 2000).unwrap(); // move to Inbox again
 
         assert_eq!(
             count_pending(&conn, None).unwrap(),
@@ -4173,7 +4478,7 @@ mod tests {
         );
         assert!(!finish_pending(&mut conn, account, "m1", picked[0].seq, None).unwrap());
 
-        let again = claim_pending(&mut conn, account).unwrap();
+        let again = claim_pending(&mut conn, account, i64::MAX).unwrap();
         assert_eq!(again[0].change, change(&["INBOX"], &[]));
         assert_eq!(labels_of(&conn, id), ["INBOX"]);
     }
@@ -4182,8 +4487,8 @@ mod tests {
     fn finishing_stores_the_labels_gmail_reports() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX", "UNREAD"]);
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
-        let picked = claim_pending(&mut conn, account).unwrap();
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1000).unwrap();
+        let picked = claim_pending(&mut conn, account, i64::MAX).unwrap();
 
         // Gmail says the message also got starred on the web.
         let reported = strings(&["STARRED", "UNREAD"]);
@@ -4199,9 +4504,9 @@ mod tests {
     fn reported_labels_keep_a_newer_waiting_change_on_top() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX", "UNREAD"]);
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
-        let picked = claim_pending(&mut conn, account).unwrap();
-        enqueue_action(&mut conn, id, &["STARRED"], &["UNREAD"], 2).unwrap();
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1000).unwrap();
+        let picked = claim_pending(&mut conn, account, i64::MAX).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &["UNREAD"], 2000).unwrap();
 
         let reported = strings(&["UNREAD"]); // Gmail's answer to the first change
         finish_pending(&mut conn, account, "m1", picked[0].seq, Some(&reported)).unwrap();
@@ -4227,12 +4532,114 @@ mod tests {
     fn a_dropped_change_leaves_the_local_labels_alone() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &[], &["INBOX"], 1).unwrap();
+        enqueue_action(&mut conn, id, &[], &["INBOX"], 1000).unwrap();
 
         drop_pending(&conn, account, "m1").unwrap();
 
         assert_eq!(count_pending(&conn, None).unwrap(), 0);
         assert_eq!(labels_of(&conn, id), Vec::<String>::new());
+    }
+
+    // Many messages at once.
+
+    #[test]
+    fn only_a_real_change_is_made() {
+        let labels = strings(&["INBOX", "STARRED"]);
+        let real = |add: &[&str], remove: &[&str], is_read, is_starred| {
+            LabelChange::really_changing(add, remove, &labels, is_read, is_starred)
+        };
+        assert_eq!(real(&["STARRED"], &[], true, true), change(&[], &[]));
+        assert_eq!(
+            real(&["STARRED"], &[], true, false),
+            change(&["STARRED"], &[])
+        );
+        assert_eq!(real(&[], &["UNREAD"], true, true), change(&[], &[]), "read");
+        assert_eq!(
+            real(&[], &["UNREAD"], false, true),
+            change(&[], &["UNREAD"])
+        );
+        assert_eq!(
+            real(&["TRASH"], &["INBOX"], true, true),
+            change(&["TRASH"], &["INBOX"])
+        );
+        assert_eq!(
+            real(&["TRASH"], &["SPAM"], true, true),
+            change(&["TRASH"], &[]),
+            "SPAM was not there to remove"
+        );
+        assert_eq!(
+            change(&["TRASH"], &["INBOX"]).reversed(),
+            change(&["INBOX"], &["TRASH"])
+        );
+    }
+
+    #[test]
+    fn many_messages_change_in_one_transaction_and_report_what_changed() {
+        let (mut conn, account) = acting();
+        let one = stored(&mut conn, account, "m1", &["INBOX"]);
+        let two = stored(&mut conn, account, "m2", &["INBOX", "STARRED"]);
+
+        let applied = enqueue_actions(&mut conn, &[one, two], &["STARRED"], &[], 5000)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(applied.len(), 2);
+        assert_eq!(applied[0].row.id, one);
+        assert_eq!(applied[0].made, change(&["STARRED"], &[]));
+        assert_eq!(applied[1].made, change(&[], &[]), "already starred");
+        assert!(applied[0].row.is_starred && applied[1].row.is_starred);
+        let rows = waiting(&conn, account);
+        assert_eq!(rows.len(), 1, "only the message that changed has a row");
+        assert_eq!(rows[0].remote_id, "m1");
+    }
+
+    #[test]
+    fn an_unknown_id_rolls_everything_back() {
+        let (mut conn, account) = acting();
+        let one = stored(&mut conn, account, "m1", &["INBOX"]);
+
+        let result = enqueue_actions(&mut conn, &[one, 4242], &[], &["INBOX"], 5000).unwrap();
+
+        assert_eq!(result, Err(UnknownMessage(4242)));
+        assert_eq!(labels_of(&conn, one), ["INBOX"], "m1 kept its label");
+        assert_eq!(count_pending(&conn, None).unwrap(), 0);
+    }
+
+    #[test]
+    fn the_same_id_twice_is_applied_once() {
+        let (mut conn, account) = acting();
+        let one = stored(&mut conn, account, "m1", &["INBOX"]);
+
+        let applied = enqueue_actions(&mut conn, &[one, one], &[], &["INBOX"], 5000)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(applied.len(), 1);
+        assert_eq!(waiting(&conn, account)[0].seq, 1);
+    }
+
+    #[test]
+    fn a_change_per_message_is_applied_through_the_same_path() {
+        let (mut conn, account) = acting();
+        let one = stored(&mut conn, account, "m1", &["INBOX"]);
+        let two = stored(&mut conn, account, "m2", &["INBOX"]);
+        let changes = [
+            MessageChange {
+                message_id: one,
+                change: change(&["STARRED"], &[]),
+            },
+            MessageChange {
+                message_id: two,
+                change: change(&[], &["INBOX"]),
+            },
+        ];
+
+        let applied = enqueue_changes(&mut conn, &changes, 5000).unwrap().unwrap();
+
+        assert_eq!(applied.len(), 2);
+        assert_eq!(labels_of(&conn, one), ["INBOX", "STARRED"]);
+        assert_eq!(labels_of(&conn, two), Vec::<String>::new());
+        assert_eq!(waiting(&conn, account).len(), 2);
     }
 
     // The outbox and sync.
@@ -4246,7 +4653,7 @@ mod tests {
             id,
             &["STARRED", "TRASH"],
             &["INBOX", "UNREAD"],
-            1,
+            1000,
         )
         .unwrap();
 
@@ -4263,7 +4670,7 @@ mod tests {
     fn a_sync_keeps_what_gmail_says_about_labels_the_change_does_not_touch() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1000).unwrap();
 
         // Meanwhile Gmail's web UI marked the message unread.
         upsert_messages(&mut conn, account, &[flagged("m1", &["INBOX", "UNREAD"])]).unwrap();
@@ -4277,8 +4684,8 @@ mod tests {
     fn once_the_change_is_sent_a_sync_is_believed_again() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
-        let picked = claim_pending(&mut conn, account).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1000).unwrap();
+        let picked = claim_pending(&mut conn, account, i64::MAX).unwrap();
         finish_pending(&mut conn, account, "m1", picked[0].seq, None).unwrap();
 
         upsert_messages(&mut conn, account, &[flagged("m1", &["INBOX"])]).unwrap();
@@ -4291,7 +4698,7 @@ mod tests {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
         let other = stored(&mut conn, account, "m2", &["INBOX"]);
-        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1000).unwrap();
 
         upsert_messages(&mut conn, account, &[flagged("m2", &["INBOX"])]).unwrap();
 
@@ -4304,7 +4711,7 @@ mod tests {
         let b = upsert_account(&conn, "gmail", "b@example.com").unwrap();
         sync_labels(&mut conn, b, &["INBOX", "STARRED"].map(label)).unwrap();
         let ma = stored(&mut conn, a, "same", &["INBOX"]);
-        enqueue_action(&mut conn, ma, &["STARRED"], &[], 1).unwrap();
+        enqueue_action(&mut conn, ma, &["STARRED"], &[], 1000).unwrap();
 
         upsert_messages(&mut conn, b, &[flagged("same", &["INBOX"])]).unwrap();
 
@@ -4325,8 +4732,8 @@ mod tests {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
         let other = stored(&mut conn, account, "m2", &["INBOX"]);
-        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
-        enqueue_action(&mut conn, other, &["STARRED"], &[], 1).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1000).unwrap();
+        enqueue_action(&mut conn, other, &["STARRED"], &[], 1000).unwrap();
 
         delete_messages(&mut conn, account, &strings(&["m1"])).unwrap();
 
@@ -4343,8 +4750,8 @@ mod tests {
         sync_labels(&mut conn, b, &["INBOX", "STARRED"].map(label)).unwrap();
         let ma = stored(&mut conn, a, "m1", &["INBOX"]);
         let mb = stored(&mut conn, b, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, ma, &["STARRED"], &[], 1).unwrap();
-        enqueue_action(&mut conn, mb, &["STARRED"], &[], 1).unwrap();
+        enqueue_action(&mut conn, ma, &["STARRED"], &[], 1000).unwrap();
+        enqueue_action(&mut conn, mb, &["STARRED"], &[], 1000).unwrap();
 
         delete_account(&mut conn, a).unwrap();
 
@@ -4357,7 +4764,7 @@ mod tests {
     fn the_sweep_removes_waiting_changes_whose_message_is_gone() {
         let (mut conn, account) = acting();
         let id = stored(&mut conn, account, "m1", &["INBOX"]);
-        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1000).unwrap();
         // A delete path that forgot its cleanup.
         conn.execute("DELETE FROM messages WHERE id = ?1", [id])
             .unwrap();
@@ -4458,14 +4865,14 @@ mod tests {
             })
             .unwrap();
 
-        enqueue_action(&mut conn, id, &["STARRED"], &[], 1).unwrap();
+        enqueue_action(&mut conn, id, &["STARRED"], &[], 1000).unwrap();
         let (starred, total) = list_starred(&conn, None, &inbox, 100).unwrap();
         assert_eq!(
             (subjects(&starred), total),
             (strings(&["m1", "m2", "m3", "m5"]), 4)
         );
 
-        enqueue_action(&mut conn, id, &[], &["STARRED"], 2).unwrap();
+        enqueue_action(&mut conn, id, &[], &["STARRED"], 2000).unwrap();
         let rest =
             list_messages_by_star(&conn, None, &inbox, None, 100, StarFilter::Without).unwrap();
         assert_eq!(subjects(&rest), ["m2", "m4"], "back at its date position");

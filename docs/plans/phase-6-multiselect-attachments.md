@@ -1,6 +1,6 @@
 # Plan: Phase 6, multi-select actions, undo, and attachments
 
-Status: **PLAN ONLY. No code written.** Revised after the user's answers (section 1). All open questions are answered (section 3). Ready for step A1 when the user says start.
+Status: **Part A built, A7 done (checked against real Gmail), and tested by the user. Part B not started.** See "As built, part A" at the end. Revised after the user's answers (section 1). All open questions are answered (section 3).
 
 Builds on: Phase 5 (`Action`, the outbox, `enqueue_action`, `plan_sends`), Phase 3 (bodies, sanitizer, `attachments` table), ADR-035 (rendering mail).
 
@@ -164,3 +164,23 @@ Rules:
 ## 3. Open questions
 
 None. Answered by the user, recorded in section 1 (decisions 9 to 14).
+
+## 4. As built, part A
+
+Done as planned: steps A1 to A6, A7 and A8. **A7 (2026-12-14):** with `NOT_BATCHED` emptied in a dev build, the user trashed 10 and then 14 messages: `outbox sent 10, failed 0` and `outbox sent 14, failed 0`, no "batch failed" warning, and the next sync showed the changes. The user reported that Mark as spam worked too (its log lines were not shown). So `NOT_BATCHED` stays empty (the constant and `batchable` stay, to put one label back if Gmail ever rejects it), the test `trash_and_spam_changes_are_batched_like_any_other_since_real_gmail_accepted_them` replaces the "never batched" test, and KI-24 item 1 is closed. The user also tested the rest of part A in the built app: all working.
+
+Differences from the plan, with the reason:
+
+| Plan | As built | Why |
+|---|---|---|
+| `message_act` stays for one message, `messages_act` for many | `message_act` is gone; `messages_act(messageIds, action)` serves both (the plan says "also used for one message") | One path, one token |
+| `enqueue_action` takes `now_ms` | `enqueue_action` is `#[cfg(test)]`; the app calls `enqueue_actions` and `enqueue_changes` (the undo). `created_at` is `now_ms / 1000` | The merge code is shared (`enqueue_within`); the single-message form kept its Phase 5 tests |
+| `claim_pending(conn, account, ready_before_ms)` | Same, plus `count_pending_ready` | `send_account` must not open a session or touch the network when every change is still held |
+| The `online` event honors the hold, Send now bypasses it | `outbox_send_now(accountIds, skipHold)`, `Hold::{Respect, Skip}` | One command serves both, so it needs the flag |
+| Only the changes actually made are undone | Also only they are **applied and recorded** (`LabelChange::really_changing`): a star on a starred message creates no outbox row | Avoids a useless call to Gmail and makes "Star changes only the messages that need it" true in the outbox |
+| `message_undo(id)` returns "the updated rows" | `MessageRow[]`; the UI reloads the first page | As planned |
+| The toast text names the action and the count | "Archived.", "Archived 3 messages.", "Moved 3 messages to Trash.", ... (`lib/undoToast.ts`); the count is the number of messages asked for | The API does not return how many changed (KI-29) |
+| (not in the plan) | `FOLDER_ACTIONS` is exported from `lib/actions.ts`; `Error::Expired` (kind `expired`); `isEditable` from `lib/shortcuts.ts` guards Escape | Reuse |
+
+Checks run: `cargo test` 506 passed, `cargo clippy --all-targets` and `cargo fmt --check` clean, `npm run check` 0 errors, `npm test` 142 passed, `npm run format:check` clean, and a Chromium run of the real components with a mocked backend (41 checks for selection, 42 for the toast). The real-Gmail check (A7) is done, see above.
+

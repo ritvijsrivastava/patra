@@ -6,7 +6,14 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 /** Rust sends every error as `{ kind, message }`. */
 export type AppError = {
   kind:
-    "offline" | "needs_login" | "needs_scope" | "busy" | "not_found" | "wrong_account" | "other";
+    | "offline"
+    | "needs_login"
+    | "needs_scope"
+    | "busy"
+    | "not_found"
+    | "wrong_account"
+    | "expired"
+    | "other";
   message: string;
 };
 
@@ -163,10 +170,21 @@ export const listMessages = (
 export const listStarred = (accountId: number | null, folder: string) =>
   invoke<StarredSection>("messages_starred", { accountId, folder });
 
+/** Valid for `expires_in_ms` (5 seconds): the time the change is held back from Gmail. */
+export type UndoToken = { id: number; expires_in_ms: number };
+
+/** What an action did. `undo` is null when no message changed, so there is nothing to undo. */
+export type ActResult = { rows: MessageRow[]; undo: UndoToken | null };
+
 // Local only, and never waits for Gmail: the labels change in SQLite at once and the change is
-// sent later. Resolves with the updated list row.
-export const actOnMessage = (messageId: number, action: Action) =>
-  invoke<MessageRow>("message_act", { messageId, action });
+// sent about 5 seconds later. At most 500 messages. All of them change, or none (a message that
+// no longer exists rejects with `{ kind: "other" }`).
+export const actOnMessages = (messageIds: number[], action: Action) =>
+  invoke<ActResult>("messages_act", { messageIds, action });
+
+// Reverses an action with the token it returned. Rejects with `{ kind: "expired" }` ("Too late
+// to undo.") when the 5 seconds are over or the token was used. Resolves with the updated rows.
+export const undoAction = (id: number) => invoke<MessageRow[]>("message_undo", { id });
 
 // Local for a message opened before. The first time it needs the network and can reject with
 // `{ kind: "offline" }` or `{ kind: "needs_login" }`.
@@ -213,10 +231,14 @@ export const syncAccounts = (accountIds: number[], folder: string) =>
 // Local only (SQLite and memory): how many changes wait, and what the last send did.
 export const outboxStatus = () => invoke<OutboxStatus[]>("outbox_status");
 
-// Sends the waiting changes of these accounts now and resolves when the sends have finished.
-// A failure is in the returned status, not a rejection.
-export const outboxSendNow = (accountIds: number[]) =>
-  invoke<OutboxStatus[]>("outbox_send_now", { accountIds });
+/**
+ * Sends the waiting changes of these accounts now and resolves when the sends have finished. A
+ * failure is in the returned status, not a rejection. `skipHold` is for the Send now button:
+ * changes still in the 5-second undo hold go too. Without it they stay until the hold has passed
+ * (the network came back).
+ */
+export const outboxSendNow = (accountIds: number[], skipHold: boolean) =>
+  invoke<OutboxStatus[]>("outbox_send_now", { accountIds, skipHold });
 
 // Deletes the account and its local mail.
 export const logout = (accountId: number) => invoke<void>("gmail_logout", { accountId });

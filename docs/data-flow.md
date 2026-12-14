@@ -261,7 +261,7 @@ Internal control flow also uses errors: `NotFound` from `history` triggers `repa
 | `gmail_refresh` (automatic at start, "Try again") | Rejects with `offline`; banner stays. |
 | Sync | Each account's report has `error.kind = "offline"`; banner shown; no red error. A network that drops packets is detected after the 10 s connect timeout. |
 | Search | Works (SQLite only). Covers header text of every synced message and the body of messages opened before |
-| Archive, trash, star, mark read, spam (`message_act`) | Work: the list changes at once and the change waits in `pending_actions`. `outbox_send_now` and the timer send it when the connection is back. |
+| Archive, trash, star, mark read, spam, one message or a selection (`messages_act`), and their undo (`message_undo`) | Work: the list changes at once and the change waits in `pending_actions`, held back for 5 seconds. The delayed send, the timer and `outbox_send_now` send it when the connection is back. |
 | Open a message | Works if it was opened before (body stored). Otherwise `offline`; the list marks which messages are stored (`has_body`). |
 | Add account | Rejects with `offline` (the token exchange needs Google). |
 | Sign out | Works locally; the Google revoke fails silently. |
@@ -296,7 +296,7 @@ sequenceDiagram
 - Errors: `offline` and `needs_login` (which also sets the needs-login flag) go to the UI as they are. A message deleted while downloading is `not_found`.
 - A stored body is never refetched, and stays until the message is deleted.
 - `MessageView` also carries `folders`, the ids of the folders the message is in, so the UI offers the right actions (Phase 5).
-- After the message shows, the UI marks an unread one read with `message_act("mark_read")` (see 10d), except in Trash and Spam. It works offline like any action.
+- After the message shows, the UI marks an unread one read with `messages_act` (`mark_read`, see 10d), except in Trash and Spam. It works offline like any action and shows no undo toast.
 
 ## 10c. Search (Phase 4)
 
@@ -326,32 +326,46 @@ sequenceDiagram
 - Order: `newest` and `oldest` page with a `(tier, date, id)` cursor; `best` orders by tier, then `bm25` (the whole typed text and runs of neighbouring words are in the query as phrases, so a message with the words in a row scores above one with them apart), pages with an offset and stops at 500 results, partial matches included.
 - Searching waits while a sync batch is being written (one SQLite connection).
 
-## 10d. An action and the outbox (Phase 5)
+## 10d. An action, the undo hold and the outbox (Phase 5 and Phase 6 part A)
 
 ```mermaid
 sequenceDiagram
     participant UI
-    participant M as mail::message_act
+    participant M as mail::act_on_messages
     participant DB as SQLite
+    participant U as UndoStore
     participant O as outbox::send_account
     participant G as Gmail
-    UI->>M: message_act(messageId, action)
-    M->>DB: enqueue_action: change labels and flags, merge into pending_actions (one transaction)
-    M-->>UI: the updated MessageRow (no network wait)
-    M->>O: send_in_background(account)
-    O->>DB: claim_pending (rows marked sending)
-    O->>G: modify / trash / untrash per message, or batchModify for 10+ identical changes
-    alt Gmail accepts
-        O->>DB: finish_pending: delete the row if seq is unchanged, store the labels Gmail reports
-    else offline, sign-in or scope rejected
-        O->>DB: release_pending: rows stay, no failure counted
-    else another error
-        O->>DB: fail_pending (attempts + 1); a batch is retried one by one; 5 failures drop the row and refetch the message
+    UI->>M: messages_act(messageIds, action)  (one message or up to 500)
+    M->>DB: enqueue_actions: only the real changes, merged into pending_actions, updated_at_ms = now (one transaction)
+    M->>U: insert(the reverse of what was made) -> token
+    M-->>UI: { rows, undo: token or null } (no network wait)
+    M->>O: send_after_hold(account): wait 5.25 s, then send_account(Respect)
+    alt Undo inside 5 s
+        UI->>M: message_undo(token.id)
+        M->>U: take(token) (once; Expired when older than 5 s)
+        M->>DB: enqueue_changes(the reverse): the merge cancels the waiting row
+        M-->>UI: the updated rows (UI reloads the first page)
+    else nothing undone
+        O->>DB: claim_pending(now - 5 s): rows older than the hold, marked sending
+        O->>G: modify / trash / untrash per message, or batchModify for 10+ identical changes
+        alt Gmail accepts
+            O->>DB: finish_pending: delete the row if seq is unchanged, store the labels Gmail reports
+        else offline, sign-in or scope rejected
+            O->>DB: release_pending: rows stay, no failure counted
+        else another error
+            O->>DB: fail_pending (attempts + 1); a batch is retried one by one; 5 failures drop the row and refetch the message
+        end
+        O-->>UI: event gmail-outbox (status)
     end
-    O-->>UI: event gmail-outbox (status)
 ```
 
-A send also starts at app start, after every sync, from `outbox_send_now` (Send now, browser `online`), and from a timer every 60 seconds (every 5 minutes after 5 failed rounds) while a change waits. Rules: `docs/plans/phase-5-actions.md` sections 3 and 4, ADR-039 and ADR-040.
+- **The hold.** A change is sent only when its row is older than `UNDO_HOLD` (5 s); every merge restarts it. All triggers honor it (`Hold::Respect`): the delayed send after an action, after every sync, app start, the timer, and `outbox_send_now` without `skipHold` (the browser `online` event). Send now passes `skipHold: true` (`Hold::Skip`) and sends everything, held or not, and the UI hides the toast.
+- **Undo.** The token holds what each message really changed (a star on a starred message is not in it). An undo that arrives while the row is still waiting is cancelled by the merge rules, so Gmail hears nothing. If a sender picked the row at the 5-second mark, the merge records the undo and it is sent (the row is `sending`), so Gmail ends up right. An expired or used token answers `expired` ("Too late to undo.").
+- **After an app close** inside the 5 seconds the change is in SQLite and goes out at the next start (or the timer); the token is memory only, so the undo is gone.
+- **The UI** (`lib/app.svelte.ts`): `act` and `actOnSelection` show the toast (`lib/undoToast.ts`) from the returned token, except the automatic mark read on open; `undo()` calls `message_undo` and reloads the list.
+
+A send also starts at app start, after every sync, from `outbox_send_now` (Send now, browser `online`), 5.25 seconds after each action, and from a timer every 60 seconds (every 5 minutes after 5 failed rounds) while a change is ready. Rules: `docs/plans/phase-5-actions.md` sections 3 and 4, `docs/plans/phase-6-multiselect-attachments.md` part A, ADR-039, ADR-040 and ADR-042.
 
 ## 11. Events (Rust to UI)
 

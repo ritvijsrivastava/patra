@@ -3,14 +3,15 @@
 //! (`gmail/`) for its body, which then writes it to SQLite (PLAN.md, "Architecture").
 
 use crate::db::{
-    self, Cursor, Db, MAX_BEST_MATCHES, MessageHeader, MessageRow, SearchCursor, SearchNext,
-    SearchOrder, StarFilter, StoredBody,
+    self, Cursor, Db, MAX_BEST_MATCHES, MessageChange, MessageHeader, MessageRow, SearchCursor,
+    SearchNext, SearchOrder, StarFilter, StoredBody,
 };
 use crate::excerpt::{self, RowText};
 use crate::gmail::{self, Error, action::Action, folder::Folder, session::Sessions};
 use crate::search_query;
+use crate::undo::{UndoStore, UndoToken};
 use serde::Serialize;
-use std::future::Future;
+use std::{future::Future, time::Instant};
 use tauri::State;
 
 const DEFAULT_LIMIT: i64 = 50;
@@ -188,37 +189,121 @@ pub async fn message_get(
     .await
 }
 
-/// Applies an action to a message: the labels change in SQLite at once, the change is recorded in
-/// the outbox, and a send to Gmail is started in the background. Returns the updated list row.
-/// Works offline and never waits for Gmail: the change reaches Gmail when it can (see
-/// `gmail/outbox.rs`). Takes no account lock, so it is never `busy`.
-pub async fn act_on_message(db: &Db, message_id: i64, action: Action) -> Result<MessageRow, Error> {
-    let labels = action.labels();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    db.run(move |c| db::enqueue_action(c, message_id, labels.add, labels.remove, now))
-        .await
-        .map_err(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => {
-                Error::Other(format!("unknown message {message_id}"))
-            }
-            other => other.into(),
-        })
+/// The most messages one action may change.
+pub const MAX_ACT: usize = 500;
+
+/// What an action did: the updated list rows, and the token that undoes it.
+#[derive(Serialize, Debug)]
+pub struct Acted {
+    /// The messages after the action, in the order asked (a message asked for twice is once).
+    pub rows: Vec<MessageRow>,
+    /// Pass `undo.id` to `message_undo` within `undo.expires_in_ms`. `None` when no message
+    /// changed (they all were as asked already): there is nothing to undo.
+    pub undo: Option<UndoToken>,
 }
 
-/// Archive, trash, star, mark read or unread, spam and their reverses, for one message. See
-/// [`act_on_message`].
+fn unknown_message(id: i64) -> Error {
+    Error::Other(format!("unknown message {id}"))
+}
+
+/// Applies an action to one or many messages: the labels change in SQLite at once, each change is
+/// recorded in the outbox, and the changes that were really made (not those that already were
+/// so) are kept for an undo. All messages change or none does. Works offline and never waits for
+/// Gmail: the change reaches Gmail when it can, after the undo hold (see `gmail/outbox.rs`).
+/// Takes no account lock, so it is never `busy`. At most [`MAX_ACT`] messages.
+pub async fn act_on_messages(
+    db: &Db,
+    undo: &UndoStore,
+    ids: Vec<i64>,
+    action: Action,
+) -> Result<Acted, Error> {
+    if ids.len() > MAX_ACT {
+        return Err(Error::Other(format!(
+            "You can change at most {MAX_ACT} messages at once."
+        )));
+    }
+    let labels = action.labels();
+    let now_ms = gmail::outbox::now_ms();
+    let applied = db
+        .run(move |c| db::enqueue_actions(c, &ids, labels.add, labels.remove, now_ms))
+        .await?
+        .map_err(|db::UnknownMessage(id)| unknown_message(id))?;
+    let reverse: Vec<MessageChange> = applied
+        .iter()
+        .filter(|a| !a.made.is_empty())
+        .map(|a| MessageChange {
+            message_id: a.row.id,
+            change: a.made.reversed(),
+        })
+        .collect();
+    let undo = (!reverse.is_empty()).then(|| undo.insert(reverse, Instant::now()));
+    Ok(Acted {
+        rows: applied.into_iter().map(|a| a.row).collect(),
+        undo,
+    })
+}
+
+/// One message, for the tests of the single-message path.
+#[cfg(test)]
+pub async fn act_on_message(db: &Db, message_id: i64, action: Action) -> Result<MessageRow, Error> {
+    let acted = act_on_messages(db, &UndoStore::default(), vec![message_id], action).await?;
+    Ok(acted.rows.into_iter().next().expect("one message asked"))
+}
+
+/// Reverses an action: applies the opposite of what it really changed, through the same path as
+/// any action. A change still waiting in the outbox is cancelled by the merge, so nothing was
+/// sent and nothing will be; one a sender has just picked is sent with its undo. Fails with
+/// `Error::Expired` when the token is unknown, was used, or is older than the undo hold. Returns
+/// the updated rows.
+pub async fn undo_action(db: &Db, undo: &UndoStore, id: u64) -> Result<Vec<MessageRow>, Error> {
+    let changes = undo.take(id, Instant::now()).ok_or(Error::Expired)?;
+    let now_ms = gmail::outbox::now_ms();
+    let applied = db
+        .run(move |c| db::enqueue_changes(c, &changes, now_ms))
+        .await?
+        .map_err(|db::UnknownMessage(id)| unknown_message(id))?;
+    Ok(applied.into_iter().map(|a| a.row).collect())
+}
+
+/// The accounts of these rows, each once.
+fn accounts_of(rows: &[MessageRow]) -> Vec<i64> {
+    let mut ids: Vec<i64> = rows.iter().map(|r| r.account_id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Archive, trash, star, mark read or unread, spam and their reverses, for one message or many.
+/// See [`act_on_messages`]. Schedules a send to Gmail for after the undo hold.
 #[tauri::command]
-pub async fn message_act(
+pub async fn messages_act(
     app: tauri::AppHandle,
     db: State<'_, Db>,
-    message_id: i64,
+    undo: State<'_, UndoStore>,
+    message_ids: Vec<i64>,
     action: Action,
-) -> Result<MessageRow, Error> {
-    let row = act_on_message(&db, message_id, action).await?;
-    gmail::outbox::send_in_background(&app, row.account_id);
-    Ok(row)
+) -> Result<Acted, Error> {
+    let acted = act_on_messages(&db, &undo, message_ids, action).await?;
+    for account_id in accounts_of(&acted.rows) {
+        gmail::outbox::send_after_hold(&app, account_id);
+    }
+    Ok(acted)
+}
+
+/// Undoes the action that returned this token. See [`undo_action`]. Schedules a send after the
+/// hold, for the case where an undo reached a change that was just picked for sending.
+#[tauri::command]
+pub async fn message_undo(
+    app: tauri::AppHandle,
+    db: State<'_, Db>,
+    undo: State<'_, UndoStore>,
+    id: u64,
+) -> Result<Vec<MessageRow>, Error> {
+    let rows = undo_action(&db, &undo, id).await?;
+    for account_id in accounts_of(&rows) {
+        gmail::outbox::send_after_hold(&app, account_id);
+    }
+    Ok(rows)
 }
 
 /// One search result: the list row and the excerpt to show under it.
@@ -1799,5 +1884,326 @@ mod tests {
         assert_eq!(opened(&db).await.folders, ["SPAM"]);
         let json = serde_json::to_value(opened(&db).await).unwrap();
         assert_eq!(json["folders"], serde_json::json!(["SPAM"]));
+    }
+
+    // ---- many messages and undo (Phase 6, part A) ---------------------------------------------
+
+    async fn act_many(
+        db: &Db,
+        undo: &UndoStore,
+        remote_ids: &[&'static str],
+        action: Action,
+    ) -> Result<Acted, Error> {
+        let mut ids = Vec::new();
+        for remote_id in remote_ids {
+            ids.push(id_of(db, remote_id).await);
+        }
+        act_on_messages(db, undo, ids, action).await
+    }
+
+    async fn waiting_of(db: &Db, account: i64) -> Vec<db::PendingAction> {
+        db.run(move |c| db::pending_for_account(c, account))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_action_on_many_messages_changes_all_of_them_in_one_go() {
+        let (db, a) = with_action_labels().await;
+        let undo = UndoStore::default();
+
+        let acted = act_many(&db, &undo, &["a5", "a4", "a3"], Action::Archive)
+            .await
+            .unwrap();
+
+        assert_eq!(acted.rows.len(), 3);
+        assert_eq!(
+            acted.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
+            [
+                id_of(&db, "a5").await,
+                id_of(&db, "a4").await,
+                id_of(&db, "a3").await
+            ],
+            "in the order asked"
+        );
+        let inbox = list_page(&db, Some(a), &Folder::inbox(), None, 10)
+            .await
+            .unwrap();
+        assert!(inbox.rows.is_empty());
+        let rows = waiting_of(&db, a).await;
+        assert_eq!(rows.len(), 3, "one outbox row per message");
+        assert!(rows.iter().all(|r| r.change.remove == ["INBOX"]));
+        assert!(acted.undo.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_unknown_id_changes_nothing_at_all() {
+        let (db, a) = with_action_labels().await;
+        let undo = UndoStore::default();
+        let good = id_of(&db, "a5").await;
+
+        let result = act_on_messages(&db, &undo, vec![good, 9999], Action::Archive).await;
+
+        assert!(matches!(result, Err(Error::Other(m)) if m.contains("9999")));
+        let inbox = list_page(&db, Some(a), &Folder::inbox(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(inbox.rows.len(), 3, "a5 stayed in the Inbox");
+        assert!(waiting_of(&db, a).await.is_empty());
+        assert_eq!(undo.take(1, Instant::now()), None, "no token was made");
+    }
+
+    #[tokio::test]
+    async fn at_most_five_hundred_messages_per_action() {
+        let (db, a) = with_action_labels().await;
+        let undo = UndoStore::default();
+        let real = id_of(&db, "a5").await;
+
+        // 501 ids are refused before anything changes.
+        let mut too_many = vec![real];
+        too_many.extend(10_000..10_500);
+        let result = act_on_messages(&db, &undo, too_many, Action::Archive).await;
+        assert!(matches!(result, Err(Error::Other(m)) if m.contains("500")));
+        assert!(waiting_of(&db, a).await.is_empty());
+
+        // 500 are fine: the same message repeated is one change.
+        let acted = act_on_messages(&db, &undo, vec![real; MAX_ACT], Action::Archive)
+            .await
+            .unwrap();
+        assert_eq!(acted.rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn five_hundred_real_messages_change_in_one_call() {
+        let db = Db::open_in_memory();
+        let (account, ids) = db
+            .run(|c| {
+                let account = db::upsert_account(c, "gmail", "a@example.com")?;
+                db::sync_labels(
+                    c,
+                    account,
+                    &[NewLabel {
+                        remote_id: "INBOX".into(),
+                        name: "INBOX".into(),
+                        role: Some("inbox".into()),
+                    }],
+                )?;
+                let all: Vec<_> = (0..MAX_ACT as i64)
+                    .map(|i| message(&format!("m{i}"), i + 1))
+                    .collect();
+                db::upsert_messages(c, account, &all)?;
+                let ids = (0..MAX_ACT)
+                    .map(|i| {
+                        c.query_row(
+                            "SELECT id FROM messages WHERE remote_id = ?1",
+                            [format!("m{i}")],
+                            |r| r.get(0),
+                        )
+                    })
+                    .collect::<rusqlite::Result<Vec<i64>>>()?;
+                Ok((account, ids))
+            })
+            .await
+            .unwrap();
+
+        let acted = act_on_messages(&db, &UndoStore::default(), ids, Action::Archive)
+            .await
+            .unwrap();
+
+        assert_eq!(acted.rows.len(), MAX_ACT);
+        assert_eq!(waiting_of(&db, account).await.len(), MAX_ACT);
+    }
+
+    #[tokio::test]
+    async fn messages_of_two_accounts_change_together() {
+        let (db, a, b) = {
+            let (db, a) = with_action_labels().await;
+            let b = db
+                .run(|c| {
+                    c.query_row(
+                        "SELECT id FROM accounts WHERE email = 'b@example.com'",
+                        [],
+                        |r| r.get::<_, i64>(0),
+                    )
+                })
+                .await
+                .unwrap();
+            (db, a, b)
+        };
+        let undo = UndoStore::default();
+
+        let acted = act_many(&db, &undo, &["a5", "b6", "b2"], Action::Archive)
+            .await
+            .unwrap();
+
+        assert_eq!(acted.rows.len(), 3);
+        assert_eq!(waiting_of(&db, a).await.len(), 1);
+        assert_eq!(waiting_of(&db, b).await.len(), 2);
+        assert_eq!(accounts_of(&acted.rows), [a, b]);
+        let token = acted.undo.expect("something changed");
+
+        // One undo reverses the messages of both accounts.
+        undo_action(&db, &undo, token.id).await.unwrap();
+        assert!(waiting_of(&db, a).await.is_empty());
+        assert!(waiting_of(&db, b).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_star_changes_only_the_messages_that_need_it() {
+        let (db, a) = with_action_labels().await;
+        let undo = UndoStore::default();
+        act_many(&db, &undo, &["a5"], Action::Star).await.unwrap();
+
+        let acted = act_many(&db, &undo, &["a5", "a4"], Action::Star)
+            .await
+            .unwrap();
+
+        assert!(acted.rows.iter().all(|r| r.is_starred));
+        let rows = waiting_of(&db, a).await;
+        assert_eq!(rows.len(), 2);
+        // Undo of the second star reverses a4 only: a5 was starred by the first action.
+        undo_action(&db, &undo, acted.undo.unwrap().id)
+            .await
+            .unwrap();
+        let state = |remote_id: &'static str| {
+            let db = db.clone();
+            async move {
+                let id = id_of(&db, remote_id).await;
+                db.run(move |c| db::message_row(c, id))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_starred
+            }
+        };
+        assert!(state("a5").await, "still starred");
+        assert!(!state("a4").await, "star undone");
+    }
+
+    #[tokio::test]
+    async fn an_action_that_changes_nothing_offers_no_undo() {
+        let (db, a) = with_action_labels().await;
+        let undo = UndoStore::default();
+        act_many(&db, &undo, &["a5"], Action::Star).await.unwrap();
+        let before = waiting_of(&db, a).await;
+
+        let acted = act_many(&db, &undo, &["a5"], Action::Star).await.unwrap();
+
+        assert!(acted.undo.is_none(), "nothing changed, nothing to undo");
+        assert_eq!(acted.rows.len(), 1, "the row is still returned");
+        assert_eq!(waiting_of(&db, a).await, before, "and nothing was recorded");
+    }
+
+    #[tokio::test]
+    async fn trashing_an_archived_message_undoes_to_the_archive_not_the_inbox() {
+        let (db, _) = with_action_labels().await;
+        let undo = UndoStore::default();
+        act_many(&db, &undo, &["a4"], Action::Archive)
+            .await
+            .unwrap();
+        let trashed = act_many(&db, &undo, &["a4"], Action::Trash).await.unwrap();
+
+        undo_action(&db, &undo, trashed.undo.unwrap().id)
+            .await
+            .unwrap();
+
+        let archive = list_page(&db, None, &Folder::Archive, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(subjects(&archive), ["a4"], "it was not in the Inbox before");
+    }
+
+    #[tokio::test]
+    async fn undo_brings_the_rows_back_and_cancels_the_waiting_change() {
+        let (db, a) = with_action_labels().await;
+        let undo = UndoStore::default();
+        let acted = act_many(&db, &undo, &["a5", "a4"], Action::Archive)
+            .await
+            .unwrap();
+        assert_eq!(waiting_of(&db, a).await.len(), 2);
+
+        let rows = undo_action(&db, &undo, acted.undo.unwrap().id)
+            .await
+            .unwrap();
+
+        assert_eq!(rows.len(), 2);
+        let inbox = list_page(&db, Some(a), &Folder::inbox(), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(subjects(&inbox), ["a5", "a4", "a3"]);
+        assert!(
+            waiting_of(&db, a).await.is_empty(),
+            "nothing waits, so nothing is sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn undo_keeps_the_changes_made_before_it() {
+        let (db, a) = with_action_labels().await;
+        let undo = UndoStore::default();
+        act_many(&db, &undo, &["a5"], Action::Archive)
+            .await
+            .unwrap();
+        let starred = act_many(&db, &undo, &["a5"], Action::Star).await.unwrap();
+
+        undo_action(&db, &undo, starred.undo.unwrap().id)
+            .await
+            .unwrap();
+
+        let rows = waiting_of(&db, a).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].change.remove, ["INBOX"], "the archive still waits");
+        assert!(rows[0].change.add.is_empty(), "the star is gone");
+    }
+
+    #[tokio::test]
+    async fn an_undo_works_once_and_an_unknown_token_is_too_late() {
+        let (db, _) = with_action_labels().await;
+        let undo = UndoStore::default();
+        let acted = act_many(&db, &undo, &["a5"], Action::Archive)
+            .await
+            .unwrap();
+        let token = acted.undo.unwrap();
+
+        undo_action(&db, &undo, token.id).await.unwrap();
+        let again = undo_action(&db, &undo, token.id).await;
+        assert!(matches!(again, Err(Error::Expired)));
+        assert_eq!(again.err().map(|e| e.kind()), Some("expired"));
+        assert!(matches!(
+            undo_action(&db, &undo, 424_242).await,
+            Err(Error::Expired)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_undo_after_the_change_was_just_picked_for_sending_is_sent_too() {
+        let (db, a) = with_action_labels().await;
+        let undo = UndoStore::default();
+        let acted = act_many(&db, &undo, &["a5"], Action::Archive)
+            .await
+            .unwrap();
+        // The 5-second mark: a sender picks the row just before the undo arrives.
+        let picked = db
+            .run(move |c| db::claim_pending(c, a, i64::MAX))
+            .await
+            .unwrap();
+        assert_eq!(picked.len(), 1);
+
+        undo_action(&db, &undo, acted.undo.unwrap().id)
+            .await
+            .unwrap();
+
+        // Gmail may already have the archive, so the undo is recorded and sent.
+        let rows = waiting_of(&db, a).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].change.add, ["INBOX"]);
+        assert!(rows[0].change.remove.is_empty());
+        let (seq, remote_id) = (picked[0].seq, picked[0].remote_id.clone());
+        let finished = db
+            .run(move |c| db::finish_pending(c, a, &remote_id, seq, None))
+            .await
+            .unwrap();
+        assert!(!finished, "the row stays for the next send");
+        assert_eq!(waiting_of(&db, a).await.len(), 1);
     }
 }

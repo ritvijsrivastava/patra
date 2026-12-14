@@ -124,7 +124,7 @@ A `400` from Gmail becomes `Error::BadRequest` (logged with Gmail's message). It
 3. A message's links in `message_labels` always reflect its latest fetched labels (replaced wholesale).
 4. `sync.rs` writes to SQLite only through `db` functions.
 5. Re-running any sync is safe (idempotent upserts, deletes of missing rows are no-ops).
-6. A change waiting in `pending_actions` is applied on top of the labels a sync stores (`upsert_messages`), so a sync cannot undo an action Gmail has not confirmed yet. A successful sync triggers a send of the waiting changes (`outbox::send_in_background`). The outbox is described in `docs/plans/phase-5-actions.md` section 4 and ADR-039.
+6. A change waiting in `pending_actions` is applied on top of the labels a sync stores (`upsert_messages`), so a sync cannot undo an action Gmail has not confirmed yet. A successful sync triggers a send of the waiting changes (`outbox::send_in_background`), which skips changes younger than the 5-second undo hold (`UNDO_HOLD`, ADR-042): they stay in `pending_actions` until a later send, and a sync never sends them early. The outbox is described in `docs/plans/phase-5-actions.md` section 4 and ADR-039.
 
 ## 7. Limits and future work
 

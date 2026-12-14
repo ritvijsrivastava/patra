@@ -193,8 +193,8 @@ The full-text search index (Phase 4): an FTS5 virtual table with the **trigram**
 - Written by `upsert_messages` (header columns), `save_body` (body and attachments), the migration (both, for existing data). Removed by `delete_messages`, `delete_account` and `sweep_orphans`.
 - Verified in SQLite 3.53.2: `INSERT OR REPLACE` works on the rowid but replaces the whole row, so the code does not use it: it reads the stored header columns and updates or inserts, and does nothing when nothing changed (an `UPDATE` re-indexes the whole row, body included).
 
-### `pending_actions` (migration V5)
-The outbox (Phase 5, `docs/plans/phase-5-actions.md`): label changes that Gmail has not confirmed yet. One row per message, never several. `PRIMARY KEY (account_id, remote_id)`. No foreign key: the row names the message by its Gmail id.
+### `pending_actions` (migration V5, column `updated_at_ms` added by V6)
+The outbox (Phase 5, `docs/plans/phase-5-actions.md`; the hold in Phase 6, `docs/plans/phase-6-multiselect-attachments.md` part A): label changes that Gmail has not confirmed yet. One row per message, never several. `PRIMARY KEY (account_id, remote_id)`. No foreign key: the row names the message by its Gmail id.
 
 | Column | Meaning |
 |---|---|
@@ -204,8 +204,9 @@ The outbox (Phase 5, `docs/plans/phase-5-actions.md`): label changes that Gmail 
 | `created_at` | Seconds since the Unix epoch, of the first action; kept on merges |
 | `attempts`, `last_error` | Failed sends in a row and the reason. A new action resets both |
 | `sending` | 1 while a sender has picked the row (`claim_pending`). Added to the plan's columns, see ADR-039 |
+| `updated_at_ms` | Milliseconds since the Unix epoch, set when the row is created and on every merge (V6, `NOT NULL DEFAULT 0`). `claim_pending` picks only rows with `updated_at_ms <= ready_before_ms`, so a row younger than the 5-second undo hold is not sent (ADR-042). Rows that V5 left get 0: ready at once |
 
-- Written by `enqueue_action` (insert or merge, or delete when the merge leaves nothing), `claim_pending`, `release_pending`, `release_all_pending`, `fail_pending`, `finish_pending`. Removed by `enqueue_action` (a merge that cancels), `finish_pending` (seq unchanged), `drop_pending`, `delete_messages`, `delete_account` and `sweep_orphans`.
+- Written by `enqueue_actions` and `enqueue_changes` (insert or merge, or delete when the merge leaves nothing; `enqueue_action` is the test-only single-message form), `claim_pending`, `release_pending`, `release_all_pending`, `fail_pending`, `finish_pending`. Removed by `enqueue_actions` and `enqueue_changes` (a merge that cancels), `finish_pending` (seq unchanged), `drop_pending`, `delete_messages`, `delete_account` and `sweep_orphans`.
 - Merge rule: a new action that undoes a label the waiting change set removes that label from the change (star then unstar: nothing left, row deleted). If the row is `sending`, the undo is recorded instead, because Gmail is about to have the first change.
 - `upsert_messages` applies the waiting change on top of the labels and flags it is given (`LabelChange::applied_to`), so a sync cannot undo it.
 
@@ -252,7 +253,7 @@ Because there are no foreign keys:
 
 | # | Rule | Implemented in |
 |---|---|---|
-| 1 | Every delete goes through one function in `db.rs`. | `delete_account`, `delete_messages`, `delete_labels`, and for the outbox `finish_pending`, `drop_pending`. `upsert_messages`, `enqueue_action` and `finish_pending` also replace or remove `message_labels` links of one message |
+| 1 | Every delete goes through one function in `db.rs`. | `delete_account`, `delete_messages`, `delete_labels`, and for the outbox `finish_pending`, `drop_pending`. `upsert_messages`, `enqueue_actions`, `enqueue_changes` and `finish_pending` also replace or remove `message_labels` links of one message |
 | 2 | `delete_messages` removes `message_labels`, `message_bodies`, `attachments`, the `message_search` row and the `pending_actions` row of the message first, then `messages`, in one transaction. | `db::delete_messages` |
 | 3 | `delete_labels` removes links for those labels, then the labels, in one transaction (inside the caller's). | `db::delete_labels`, called by `sync_labels` |
 | 4 | `delete_account` removes `message_labels`, `message_bodies`, `attachments`, the `message_search` rows, `messages`, `labels`, `sync_state`, `pending_actions`, then the account, in one transaction. The caller also clears the keystore entry. | `db::delete_account`, `gmail_logout` |
@@ -289,14 +290,17 @@ Everything `db.rs` exposes, and who calls it.
 | `save_body(conn, message_id, &NewBody, &[NewAttachment], fetched_at)` | Store or replace a body and its attachments, one transaction | step 4 (`message_get`) |
 | `get_body(conn, message_id) -> Option<StoredBody>` | The stored body with attachments; `None` if never opened | step 4 (`message_get`) |
 | `sweep_orphans(conn)` | Delete dangling links, bodies, attachments, search index rows and waiting changes | `sync::sweep_orphans` |
-| `enqueue_action(conn, message_id, add, remove, now) -> MessageRow` | Apply a label change locally (`message_labels`, `is_read`, `is_starred`) and merge it into the message's `pending_actions` row, one transaction. Returns the updated list row | step 4 (`message_act`) |
+| `enqueue_actions(conn, ids, add, remove, now_ms) -> Result<Vec<Applied>, UnknownMessage>` | Apply one action's label change to many messages and merge each into its `pending_actions` row, **in one transaction** (an unknown id rolls everything back and is returned). Only what really changes is applied and recorded (a star on a starred message does nothing); `Applied { row, made }` carries the updated list row and the `made` change, whose `reversed()` is the undo. Duplicate ids count once. `now_ms` is stored as `updated_at_ms` | `mail::act_on_messages` (`messages_act`) |
+| `enqueue_changes(conn, &[MessageChange], now_ms)` | The same with a label change of its own per message: the undo of an action | `mail::undo_action` (`message_undo`) |
+| `enqueue_action(conn, message_id, add, remove, now_ms) -> MessageRow` | Test only (`#[cfg(test)]`): one message, without the "only what changes" filter. Same merge (`enqueue_within`) | tests |
 | `pending_for_account(conn, account)`, `count_pending(conn, account?)` | The waiting changes, oldest first; how many wait | steps 4 and 6 |
-| `claim_pending(conn, account) -> Vec<PendingAction>` | Pick the rows nobody is sending and mark them `sending` | step 4 (sender) |
+| `claim_pending(conn, account, ready_before_ms) -> Vec<PendingAction>` | Pick the rows nobody is sending whose `updated_at_ms <= ready_before_ms` and mark them `sending`. `now - UNDO_HOLD` for a normal send, `i64::MAX` for Send now | `outbox::send_pending` |
+| `count_pending_ready(conn, account, ready_before_ms)` | How many rows a send could pick now; `send_account` skips the session and the network when it is 0 | `outbox::send_account`, `send_all` |
 | `release_pending(conn, account, ids)`, `release_all_pending(conn)` | Give picked rows back without counting a failure (offline; app start) | step 4 |
 | `fail_pending(conn, account, id, error) -> attempts` | Count a failed send, keep the reason, give the row back | step 4 |
 | `finish_pending(conn, account, id, seq, labels?) -> bool` | Gmail accepted the change picked at `seq`: delete the row if `seq` is unchanged (else keep it, no longer `sending`); optionally store the labels Gmail reported, with a newer waiting change on top | step 4 |
 | `drop_pending(conn, account, id)` | Delete a row without sending it (message gone, or too many failures) | step 4 |
-| `message_row(conn, id) -> Option<MessageRow>` | One list row by id | `enqueue_action`, step 4 |
+| `message_row(conn, id) -> Option<MessageRow>` | One list row by id | `enqueue_within`, step 4 |
 | `list_messages_by_star(conn, account?, &Membership, after?, limit, StarFilter)` | `list_messages` with `AND m.is_starred = 1` (`Only`) or `= 0` (`Without`). The cursor does not depend on the filter | step 4 |
 | `list_starred(conn, account?, &Membership, limit) -> (rows, total)` | The Starred section: the newest `limit` starred messages of the folder, and how many there are | step 4 |
 | `get_state` / `set_state` / `delete_state` | `sync_state` access | `sync.rs`, `folder_infos` |
@@ -337,7 +341,7 @@ Note: functions that take `&mut Connection` open their own transaction. Composin
 
 ## 7. Migrations
 
-- `migrations()` returns `Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2), M::up(SCHEMA_V3), M::up_with_hook(SCHEMA_V4, index_existing_bodies), M::up(SCHEMA_V5)])`. V5 only creates `pending_actions` (test `upgrading_a_version_4_database_adds_the_outbox_and_keeps_its_messages`). V4 creates `message_search`, fills the header and attachment columns with SQL, then the hook fills `body` from the bodies already stored (Rust extracts the text; tested by `upgrading_a_version_3_database_indexes_headers_attachments_and_bodies`). V2 only adds the index `messages_by_date_all`. V3 adds `message_bodies`, `attachments` and `attachments_by_message`. Neither touches existing data (test `upgrading_a_version_2_database_keeps_its_messages`).
+- `migrations()` returns `Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2), M::up(SCHEMA_V3), M::up_with_hook(SCHEMA_V4, index_existing_bodies), M::up(SCHEMA_V5), M::up(SCHEMA_V6)])`. V6 adds `pending_actions.updated_at_ms` (tests `upgrading_a_version_5_database_keeps_its_waiting_changes_ready_to_send`). V5 only creates `pending_actions` (test `upgrading_a_version_4_database_adds_the_outbox_and_keeps_its_messages`). V4 creates `message_search`, fills the header and attachment columns with SQL, then the hook fills `body` from the bodies already stored (Rust extracts the text; tested by `upgrading_a_version_3_database_indexes_headers_attachments_and_bodies`). V2 only adds the index `messages_by_date_all`. V3 adds `message_bodies`, `attachments` and `attachments_by_message`. Neither touches existing data (test `upgrading_a_version_2_database_keeps_its_messages`).
 - Version lives in `PRAGMA user_version`. `to_latest` runs on every start.
 - Test `migrations_are_valid` calls `validate()`.
 - Add a change: append `M::up("...")`. Never edit an earlier entry. See [how-to.md](how-to.md#add-a-migration).

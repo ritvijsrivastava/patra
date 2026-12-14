@@ -59,6 +59,8 @@ pub enum Error {
         expected: String,
         got: String,
     },
+    /// The undo token is unknown or older than the undo hold (`undo.rs`): too late to undo.
+    Expired,
     Other(String),
 }
 
@@ -72,6 +74,7 @@ impl Error {
             Error::Busy => "busy",
             Error::NeedsScope => "needs_scope",
             Error::WrongAccount { .. } => "wrong_account",
+            Error::Expired => "expired",
             Error::BadRequest | Error::InvalidPageToken | Error::Other(_) => "other",
         }
     }
@@ -92,6 +95,7 @@ impl fmt::Display for Error {
             Error::NeedsScope => {
                 f.write_str("Patra needs permission to change mail. Sign in again.")
             }
+            Error::Expired => f.write_str("Too late to undo."),
             Error::BadRequest => f.write_str("Gmail rejected the request (HTTP 400)"),
             Error::InvalidPageToken => f.write_str("Gmail rejected the saved page token"),
             Error::WrongAccount { expected, got } => write!(

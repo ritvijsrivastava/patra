@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import { app } from "./app.svelte";
   import MessageList from "./MessageList.svelte";
   import MessagePane from "./MessagePane.svelte";
@@ -19,7 +19,8 @@
       void tick().then(() => {
         if (listPanel && getComputedStyle(listPanel).display === "none") panePanel?.focus();
       });
-    } else if (before !== null) {
+    } else if (before !== null && !untrack(() => app.selectMode)) {
+      // Not when select mode closed the pane: focus stays on the checkbox that was ticked.
       void tick().then(() =>
         document.querySelector<HTMLElement>(`[data-message-id="${before}"]`)?.focus(),
       );

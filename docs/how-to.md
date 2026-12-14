@@ -41,7 +41,7 @@ Forgot step 2: JS gets "command not found". Two commands with the same function 
 
 1. `gmail/action.rs`: add a variant to `Action` and its label change in `Action::labels()`. Add the inverse if it has one.
 2. `lib/api.ts`: add the name to the `Action` type. `lib/actions.ts`: add it to `FOLDER_ACTIONS`, `LABELS` and (if the row leaves the list) `leavesList`.
-3. Tests: `action.rs` (the table and the inverse pair), `actions.test.ts`. Nothing else changes: `message_act`, the outbox and the merge rules work on label changes.
+3. Tests: `action.rs` (the table and the inverse pair), `actions.test.ts`. Nothing else changes: `messages_act`, the outbox and the merge rules work on label changes.
 4. If it needs a Gmail endpoint other than `modify`, add it to `gmail/api.rs` and teach `outbox::send_one` and `plan_sends` about it.
 5. Docs: `ipc-contract.md` (the `Action` type), `phase-5-actions.md` section 1, `CHANGELOG.md`.
 

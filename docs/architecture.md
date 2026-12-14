@@ -114,8 +114,10 @@ flowchart TB
 | `gmail/mime.rs` | Read Gmail's part tree into bodies and attachments. Pure | `base64`, `encoding_rs` |
 | `lib/messageDocument.ts`, `lib/Mailbox.svelte`, `lib/MessagePane.svelte` | The reading pane: layout, sandboxed iframe, link and image handling | `app`, `api` |
 | `gmail/action.rs` | The ten mail actions and the label change each one is (pure) | nothing |
-| `gmail/outbox.rs` | Sends the label changes waiting in `pending_actions` to Gmail: `plan_sends` (single calls or batches), failure rules, the timer, `outbox_status`, `outbox_send_now`, event `gmail-outbox`. The sending logic is not Tauri | `Api`, `Db`, `sync::folder_requested`, `Sessions` |
+| `gmail/outbox.rs` | Sends the label changes waiting in `pending_actions` to Gmail: `plan_sends` (single calls or batches), failure rules, the 5-second undo hold (`UNDO_HOLD`, `Hold`), the delayed send after an action, the timer, `outbox_status`, `outbox_send_now`, event `gmail-outbox`. The sending logic is not Tauri | `Api`, `Db`, `sync::folder_requested`, `Sessions` |
+| `undo.rs` | The undo tokens of recent actions, in memory for 5 seconds (`UndoStore`). Pure: the clock is passed in | `db::MessageChange`, `outbox::UNDO_HOLD` |
 | `lib/actions.ts`, `lib/outbox.ts` | Which buttons a message gets, what an action does to the list, the outbox lines in the sync bar (pure) | `api` types |
+| `lib/selection.ts`, `lib/undoToast.ts`, `lib/SelectionBar.svelte`, `lib/UndoToast.svelte` | Selecting many messages (the actions a selection allows, range, limit), the undo toast (text, 5-second life), and the two components | `actions`, `api`, `app` |
 | `gmail/session.rs` | One `Api` per account, per-account locks, login lock | `Api`, `Error` |
 | `gmail/sync.rs` | Decide what to fetch and store for one account; resume and repair | `Api`, `Db`, `Folder`. **Not Tauri.** |
 | `gmail/api.rs` | The only code that knows Gmail's wire format and HTTP behaviour | `reqwest`, `rate_limit`, `oauth` (token refresh), `db` types |

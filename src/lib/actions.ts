@@ -8,7 +8,7 @@ export type ActionButton = { action: Action; label: string };
 const FOLDER_ORDER = ["INBOX", "ARCHIVE", "SENT", "DRAFT", "SPAM", "TRASH"];
 
 /** The buttons of each folder, in order. */
-const FOLDER_ACTIONS: Record<string, Action[]> = {
+export const FOLDER_ACTIONS: Record<string, Action[]> = {
   INBOX: ["archive", "trash", "spam", "star", "mark_unread"],
   ARCHIVE: ["move_to_inbox", "trash", "spam", "star", "mark_unread"],
   SENT: ["trash", "star", "mark_unread"],

@@ -2,6 +2,7 @@
   import { app, STARRED_SHOWN } from "./app.svelte";
   import { splitExcerpt } from "./excerpt";
   import { everythingIgnored } from "./searchStatus";
+  import SelectionBar from "./SelectionBar.svelte";
 
   /** Time for today's mail, date for older mail. `ms` is milliseconds since the epoch. */
   function when(ms: number): string {
@@ -26,6 +27,19 @@
     return app.navRows[0]?.id ?? null;
   });
 
+  /** A click on a row opens it; in select mode it ticks or unticks the row instead. */
+  function clickRow(id: number) {
+    if (app.selectMode) app.toggleSelected(id);
+    else void app.openMessage(id);
+  }
+
+  /** The checkbox of a row. Shift+click ticks the range from the last ticked row. */
+  function tick(event: MouseEvent, id: number) {
+    const box = event.currentTarget as HTMLInputElement;
+    app.toggleSelected(id, event.shiftKey);
+    box.checked = app.selected.has(id); // the limit may have refused the tick
+  }
+
   function moveFocus(event: KeyboardEvent) {
     const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
     if (!keys.includes(event.key)) return;
@@ -45,10 +59,19 @@
 
 {#snippet item(row: (typeof app.rows)[number], index: number)}
   {@const selected = row.id === app.selectedId}
+  {@const ticked = app.selected.has(row.id)}
   {#if app.searchActive && row.partial && index > 0 && !app.rows[index - 1].partial}
     <li class="group">Only some of the words match</li>
   {/if}
-  <li class:unread={!row.is_read} class:selected>
+  <li class:unread={!row.is_read} class:selected class:ticked>
+    <input
+      type="checkbox"
+      class="pick"
+      checked={ticked}
+      aria-label={`Select ${row.subject ?? "(no subject)"}`}
+      tabindex={row.id === tabStopId ? 0 : -1}
+      onclick={(e) => tick(e, row.id)}
+    />
     <button
       type="button"
       class="star-toggle"
@@ -66,7 +89,7 @@
       data-message-id={row.id}
       aria-current={selected ? "true" : undefined}
       tabindex={row.id === tabStopId ? 0 : -1}
-      onclick={() => app.openMessage(row.id)}
+      onclick={() => clickRow(row.id)}
       onfocus={() => (focusedId = row.id)}
       onkeydown={moveFocus}
     >
@@ -87,6 +110,7 @@
 {/snippet}
 
 <section>
+  <SelectionBar />
   {#if app.rows.length === 0 && app.starred.length === 0 && !app.listLoading}
     <p class="empty">
       {#if app.searchActive}
@@ -151,8 +175,21 @@
     align-items: stretch;
     border-bottom: 1px solid #ddd;
   }
-  li.selected {
+  li.selected,
+  li.ticked {
     background: #eef3fd;
+  }
+  .pick {
+    flex: none;
+    align-self: center;
+    inline-size: 1.15rem;
+    block-size: 1.15rem;
+    margin: 0 0.45rem 0 0.6rem;
+    cursor: pointer;
+  }
+  .pick:focus-visible {
+    outline: 3px solid #0b57d0;
+    outline-offset: 2px;
   }
   .row {
     display: block;
