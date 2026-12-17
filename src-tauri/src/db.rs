@@ -192,6 +192,17 @@ const SCHEMA_V6: &str = "
 ALTER TABLE pending_actions ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// Schema version 7: what attachments need (Phase 6, part B). `part_id` is Gmail's `partId`, the
+/// place of the part in the message tree: it finds an attachment again when its `attachmentId`
+/// (`remote_part_id`) is missing or no longer works. `data` holds the bytes of an inline raster
+/// image that a `cid:` reference shows in the body; it is NULL for every other attachment, which
+/// is downloaded when the user saves it. One table, not two: `save_body` replaces the rows of a
+/// message, and the bytes go with them. Rows from before V7 have NULL in both.
+const SCHEMA_V7: &str = "
+ALTER TABLE attachments ADD COLUMN part_id TEXT;
+ALTER TABLE attachments ADD COLUMN data BLOB;
+";
+
 fn migrations() -> Migrations<'static> {
     Migrations::new(vec![
         M::up(SCHEMA_V1),
@@ -200,6 +211,7 @@ fn migrations() -> Migrations<'static> {
         M::up_with_hook(SCHEMA_V4, index_existing_bodies),
         M::up(SCHEMA_V5),
         M::up(SCHEMA_V6),
+        M::up(SCHEMA_V7),
     ])
 }
 
@@ -361,12 +373,17 @@ pub struct NewBody {
 }
 
 pub struct NewAttachment {
+    /// Gmail's `attachmentId`.
     pub remote_part_id: Option<String>,
+    /// Gmail's `partId`.
+    pub part_id: Option<String>,
     pub filename: String,
     pub mime_type: String,
     pub size: i64,
     pub content_id: Option<String>,
     pub is_inline: bool,
+    /// The bytes of an inline raster image (see `SCHEMA_V7`). Not sent to the UI.
+    pub data: Option<Vec<u8>>,
 }
 
 /// A stored body with its attachments.
@@ -383,6 +400,9 @@ pub struct StoredBody {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StoredAttachment {
+    /// The row id. `save_body` replaces a message's rows, so after a new save an old id is gone or
+    /// (when the table was emptied) names a different attachment: a view must be read again.
+    pub id: i64,
     pub filename: String,
     pub mime_type: String,
     pub size: i64,
@@ -1567,17 +1587,19 @@ pub fn save_body(
     )?;
     for a in attachments {
         tx.execute(
-            "INSERT INTO attachments (message_id, remote_part_id, filename, mime_type, size,
-                                      content_id, is_inline)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO attachments (message_id, remote_part_id, part_id, filename, mime_type,
+                                      size, content_id, is_inline, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 message_id,
                 a.remote_part_id,
+                a.part_id,
                 a.filename,
                 a.mime_type,
                 a.size,
                 a.content_id,
-                a.is_inline
+                a.is_inline,
+                a.data
             ],
         )?;
     }
@@ -1614,21 +1636,129 @@ pub fn get_body(conn: &Connection, message_id: i64) -> rusqlite::Result<Option<S
         return Ok(None);
     };
     let mut stmt = conn.prepare(
-        "SELECT filename, mime_type, size, content_id, is_inline
+        "SELECT id, filename, mime_type, size, content_id, is_inline
          FROM attachments WHERE message_id = ?1 ORDER BY id",
     )?;
     body.attachments = stmt
         .query_map([message_id], |r| {
             Ok(StoredAttachment {
-                filename: r.get(0)?,
-                mime_type: r.get(1)?,
-                size: r.get(2)?,
-                content_id: r.get(3)?,
-                is_inline: r.get(4)?,
+                id: r.get(0)?,
+                filename: r.get(1)?,
+                mime_type: r.get(2)?,
+                size: r.get(3)?,
+                content_id: r.get(4)?,
+                is_inline: r.get(5)?,
             })
         })?
         .collect::<Result<_, _>>()?;
     Ok(Some(body))
+}
+
+/// An attachment with what is needed to download it again from the provider. Never carries the
+/// stored bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentRef {
+    pub id: i64,
+    pub message_id: i64,
+    pub account_id: i64,
+    /// The provider's id of the message the attachment belongs to.
+    pub message_remote_id: String,
+    /// Gmail's `attachmentId`, if the part has one.
+    pub remote_part_id: Option<String>,
+    /// Gmail's `partId`. `None` for rows saved before schema V7.
+    pub part_id: Option<String>,
+    pub filename: String,
+    pub mime_type: String,
+    pub size: i64,
+    pub content_id: Option<String>,
+    pub is_inline: bool,
+}
+
+const ATTACHMENT_REF_COLUMNS: &str =
+    "a.id, a.message_id, m.account_id, m.remote_id, a.remote_part_id, a.part_id,
+     a.filename, a.mime_type, a.size, a.content_id, a.is_inline";
+
+fn attachment_ref_from_row(r: &rusqlite::Row) -> rusqlite::Result<AttachmentRef> {
+    Ok(AttachmentRef {
+        id: r.get(0)?,
+        message_id: r.get(1)?,
+        account_id: r.get(2)?,
+        message_remote_id: r.get(3)?,
+        remote_part_id: r.get(4)?,
+        part_id: r.get(5)?,
+        filename: r.get(6)?,
+        mime_type: r.get(7)?,
+        size: r.get(8)?,
+        content_id: r.get(9)?,
+        is_inline: r.get(10)?,
+    })
+}
+
+/// One attachment by row id, or `None` when it is gone (the message was deleted, or its body was
+/// saved again and the rows got new ids).
+pub fn get_attachment(conn: &Connection, id: i64) -> rusqlite::Result<Option<AttachmentRef>> {
+    conn.query_row(
+        &format!(
+            "SELECT {ATTACHMENT_REF_COLUMNS}
+             FROM attachments a JOIN messages m ON m.id = a.message_id WHERE a.id = ?1"
+        ),
+        [id],
+        attachment_ref_from_row,
+    )
+    .optional()
+}
+
+/// Every attachment of a message, in the order they were listed. Empty when the message has no
+/// stored body.
+pub fn list_attachments(
+    conn: &Connection,
+    message_id: i64,
+) -> rusqlite::Result<Vec<AttachmentRef>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ATTACHMENT_REF_COLUMNS}
+         FROM attachments a JOIN messages m ON m.id = a.message_id
+         WHERE a.message_id = ?1 ORDER BY a.id"
+    ))?;
+    stmt.query_map([message_id], attachment_ref_from_row)?
+        .collect()
+}
+
+/// Whether a stored body is older than the inline images and should be downloaded once more
+/// when the message is opened online: it lists an image with a Content-ID (a `cid:` picture
+/// may be in the message) that has no `part_id`, which every body saved since schema V7 has.
+/// After the new download the `part_id` is there, so this is true only once.
+pub fn needs_inline_refresh(conn: &Connection, message_id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM attachments
+            WHERE message_id = ?1 AND part_id IS NULL AND content_id IS NOT NULL
+              AND lower(mime_type) IN ('image/png', 'image/jpeg', 'image/gif', 'image/webp'))",
+        [message_id],
+        |r| r.get(0),
+    )
+}
+
+/// The bytes of an inline image a `cid:` reference can name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    /// `Content-ID` without the angle brackets.
+    pub content_id: String,
+    pub data: Vec<u8>,
+}
+
+/// The inline images stored for a message. This is the only read of `attachments.data`.
+pub fn inline_images(conn: &Connection, message_id: i64) -> rusqlite::Result<Vec<InlineImage>> {
+    let mut stmt = conn.prepare(
+        "SELECT content_id, data FROM attachments
+         WHERE message_id = ?1 AND content_id IS NOT NULL AND data IS NOT NULL ORDER BY id",
+    )?;
+    stmt.query_map([message_id], |r| {
+        Ok(InlineImage {
+            content_id: r.get(0)?,
+            data: r.get(1)?,
+        })
+    })?
+    .collect()
 }
 
 /// One page of messages found by the plan (see `search_query::MatchPlan`), in the folder and
@@ -2367,12 +2497,362 @@ mod tests {
     fn attachment(name: &str) -> NewAttachment {
         NewAttachment {
             remote_part_id: Some(format!("id-{name}")),
+            part_id: Some("1".into()),
             filename: name.into(),
             mime_type: "application/pdf".into(),
             size: 10,
             content_id: None,
             is_inline: false,
+            data: None,
         }
+    }
+
+    // ---- attachments: part_id and inline image bytes (schema V7) ---------------------------
+
+    fn inline_image(cid: &str, bytes: &[u8]) -> NewAttachment {
+        NewAttachment {
+            remote_part_id: None,
+            part_id: Some("2".into()),
+            filename: format!("{cid}.png"),
+            mime_type: "image/png".into(),
+            size: bytes.len() as i64,
+            content_id: Some(cid.into()),
+            is_inline: true,
+            data: Some(bytes.to_vec()),
+        }
+    }
+
+    fn attachment_ids(conn: &Connection, message_id: i64) -> Vec<i64> {
+        get_body(conn, message_id)
+            .unwrap()
+            .unwrap()
+            .attachments
+            .iter()
+            .map(|a| a.id)
+            .collect()
+    }
+
+    #[test]
+    fn upgrading_a_version_6_database_keeps_its_attachments_with_empty_new_columns() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrations().to_version(&mut conn, 6).unwrap();
+        let account = upsert_account(&conn, "gmail", "me@example.com").unwrap();
+        conn.execute(
+            "INSERT INTO messages (account_id, remote_id, thread_id, date, is_read, is_starred)
+             VALUES (?1, 'm1', 't', 1, 1, 0)",
+            [account],
+        )
+        .unwrap();
+        // The way a version 6 database stored an attachment: no `part_id` and no `data` column.
+        conn.execute(
+            "INSERT INTO attachments (message_id, remote_part_id, filename, mime_type, size, content_id, is_inline)
+             VALUES (1, 'ATT', 'a.pdf', 'application/pdf', 7, NULL, 0)",
+            [],
+        )
+        .unwrap();
+
+        migrations().to_latest(&mut conn).unwrap();
+
+        let (part_id, data, remote): (Option<String>, Option<Vec<u8>>, Option<String>) = conn
+            .query_row(
+                "SELECT part_id, data, remote_part_id FROM attachments WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (part_id, data, remote.as_deref()),
+            (None, None, Some("ATT"))
+        );
+        assert_eq!(get_attachment(&conn, 1).unwrap().unwrap().part_id, None);
+    }
+
+    #[test]
+    fn save_body_stores_the_part_id_and_the_bytes_of_an_inline_image() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        let png = [0x89, b'P', b'N', b'G', 0, 1, 2];
+        let files = [attachment("a.pdf"), inline_image("logo@x", &png)];
+        save_body(&mut conn, id, &body(Some("<p>x</p>"), None), &files, 5).unwrap();
+
+        let images = inline_images(&conn, id).unwrap();
+        assert_eq!(
+            images,
+            [InlineImage {
+                content_id: "logo@x".into(),
+                data: png.to_vec()
+            }]
+        );
+        let stored = get_body(&conn, id).unwrap().unwrap();
+        assert_eq!(stored.attachments.len(), 2, "the image is also listed");
+        let found = get_attachment(&conn, stored.attachments[1].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.part_id.as_deref(), Some("2"));
+        assert_eq!(found.content_id.as_deref(), Some("logo@x"));
+    }
+
+    #[test]
+    fn saving_the_body_again_replaces_the_rows_and_the_bytes_together() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(None, Some("t")),
+            &[inline_image("a@x", b"one")],
+            5,
+        )
+        .unwrap();
+        let first = attachment_ids(&conn, id);
+
+        save_body(
+            &mut conn,
+            id,
+            &body(None, Some("t")),
+            &[inline_image("b@x", b"two")],
+            6,
+        )
+        .unwrap();
+
+        let second = attachment_ids(&conn, id);
+        assert_eq!(second.len(), 1);
+        let images = inline_images(&conn, id).unwrap();
+        assert_eq!(images.len(), 1, "no bytes are left behind");
+        assert_eq!(
+            (images[0].content_id.as_str(), images[0].data.as_slice()),
+            ("b@x", &b"two"[..])
+        );
+        // An old id is not kept for the old attachment: if it is still used, it is the new row.
+        if let Some(row) = get_attachment(&conn, first[0]).unwrap() {
+            assert_eq!(row.content_id.as_deref(), Some("b@x"));
+        }
+
+        save_body(
+            &mut conn,
+            id,
+            &body(None, Some("t")),
+            &[attachment("c.pdf")],
+            7,
+        )
+        .unwrap();
+        assert!(inline_images(&conn, id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_rows_with_bytes_and_a_content_id_are_inline_images() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        let mut no_cid = inline_image("x@x", b"bytes");
+        no_cid.content_id = None;
+        let mut no_data = inline_image("y@x", b"bytes");
+        no_data.data = None;
+        let files = [
+            attachment("a.pdf"),
+            no_cid,
+            no_data,
+            inline_image("z@x", b"ok"),
+        ];
+        save_body(&mut conn, id, &body(None, Some("t")), &files, 5).unwrap();
+
+        let images = inline_images(&conn, id).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].content_id, "z@x");
+        assert!(inline_images(&conn, 9999).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_attachment_is_looked_up_with_what_is_needed_to_download_it() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(None, Some("t")),
+            &[attachment("a.pdf")],
+            5,
+        )
+        .unwrap();
+        let attachment_id = attachment_ids(&conn, id)[0];
+
+        let found = get_attachment(&conn, attachment_id).unwrap().unwrap();
+
+        assert_eq!(
+            found,
+            AttachmentRef {
+                id: attachment_id,
+                message_id: id,
+                account_id: account,
+                message_remote_id: "m1".into(),
+                remote_part_id: Some("id-a.pdf".into()),
+                part_id: Some("1".into()),
+                filename: "a.pdf".into(),
+                mime_type: "application/pdf".into(),
+                size: 10,
+                content_id: None,
+                is_inline: false,
+            }
+        );
+        assert_eq!(get_attachment(&conn, 424242).unwrap(), None);
+    }
+
+    #[test]
+    fn the_attachments_of_a_message_are_listed_in_order_with_their_download_details() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        let files = [
+            attachment("a.pdf"),
+            inline_image("logo@x", b"png"),
+            attachment("b.pdf"),
+        ];
+        save_body(&mut conn, id, &body(None, Some("t")), &files, 5).unwrap();
+
+        let listed = list_attachments(&conn, id).unwrap();
+
+        let names: Vec<_> = listed.iter().map(|a| a.filename.as_str()).collect();
+        assert_eq!(names, ["a.pdf", "logo@x.png", "b.pdf"]);
+        assert!(
+            listed
+                .iter()
+                .all(|a| a.message_id == id && a.message_remote_id == "m1")
+        );
+        assert!(listed[1].is_inline);
+        assert_eq!(
+            listed[0],
+            get_attachment(&conn, listed[0].id).unwrap().unwrap()
+        );
+        assert!(list_attachments(&conn, 9999).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_body_with_a_picture_and_no_part_id_needs_a_refresh() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        let refresh = |conn: &Connection| needs_inline_refresh(conn, id).unwrap();
+        let old = |mime: &str, cid: Option<&str>, part_id: Option<&str>| NewAttachment {
+            remote_part_id: Some("A".into()),
+            part_id: part_id.map(Into::into),
+            filename: "f".into(),
+            mime_type: mime.into(),
+            size: 5,
+            content_id: cid.map(Into::into),
+            is_inline: true,
+            data: None,
+        };
+        let save = |conn: &mut Connection, file: NewAttachment| {
+            save_body(conn, id, &body(None, Some("t")), &[file], 5).unwrap();
+        };
+
+        assert!(!refresh(&conn), "no body at all");
+        save(&mut conn, old("image/png", Some("a@x"), None));
+        assert!(refresh(&conn), "a picture saved before V7");
+        save(&mut conn, old("IMAGE/JPEG", Some("a@x"), None));
+        assert!(refresh(&conn), "the type is compared without case");
+        save(&mut conn, old("image/png", Some("a@x"), Some("2")));
+        assert!(!refresh(&conn), "saved since V7: the part id is there");
+        save(&mut conn, old("image/svg+xml", Some("a@x"), None));
+        assert!(!refresh(&conn), "SVG is never shown");
+        save(&mut conn, old("application/pdf", Some("a@x"), None));
+        assert!(!refresh(&conn), "not a picture");
+        save(&mut conn, old("image/png", None, None));
+        assert!(
+            !refresh(&conn),
+            "no Content-ID: no cid reference can name it"
+        );
+    }
+
+    #[test]
+    fn deleting_a_message_deletes_its_inline_image_bytes() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(None, Some("t")),
+            &[inline_image("a@x", b"bytes")],
+            5,
+        )
+        .unwrap();
+        assert_eq!(count(&conn, "attachments"), 1);
+
+        delete_messages(&mut conn, account, &["m1".to_string()]).unwrap();
+
+        assert_eq!(
+            count(&conn, "attachments"),
+            0,
+            "the bytes went with the row"
+        );
+        assert!(inline_images(&conn, id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_an_account_deletes_its_inline_image_bytes() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(None, Some("t")),
+            &[inline_image("a@x", b"bytes")],
+            5,
+        )
+        .unwrap();
+
+        delete_account(&mut conn, account).unwrap();
+
+        assert_eq!(count(&conn, "attachments"), 0);
+    }
+
+    #[test]
+    fn the_sweep_removes_the_bytes_of_a_message_that_is_gone() {
+        let (mut conn, account) = seeded();
+        let id = id_of(&conn, account, "m1");
+        save_body(
+            &mut conn,
+            id,
+            &body(None, Some("t")),
+            &[inline_image("a@x", b"bytes")],
+            5,
+        )
+        .unwrap();
+        // A message row that vanished without `delete_messages`: the sweep cleans up after it.
+        conn.execute("DELETE FROM messages WHERE id = ?1", [id])
+            .unwrap();
+
+        sweep_orphans(&conn).unwrap();
+
+        assert_eq!(count(&conn, "attachments"), 0);
+    }
+
+    #[test]
+    fn no_sql_reads_the_bytes_of_attachments_by_accident() {
+        // `data` can be a megabyte per row. Production code names the columns it needs and
+        // reads `data` only in `inline_images`, so a list of attachments stays cheap.
+        let source = include_str!("db.rs");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let star = ["SELECT", " *"].concat();
+        let alias_star = ["a", ".*"].concat();
+        for (at, _) in production.match_indices("attachments") {
+            let start = at.saturating_sub(200);
+            let nearby = &production[start..(at + 100).min(production.len())];
+            assert!(
+                !nearby.contains(&alias_star),
+                "attachments.* near: {nearby}"
+            );
+            if let Some(select) = nearby.rfind("SELECT") {
+                let statement = &nearby[select..];
+                assert!(!statement.starts_with(&star), "SELECT * near: {nearby}");
+            }
+        }
+        let reads_data: Vec<_> = production
+            .lines()
+            .filter(|l| l.contains("SELECT") && l.contains(" data"))
+            .collect();
+        assert_eq!(
+            reads_data.len(),
+            1,
+            "only inline_images reads data: {reads_data:?}"
+        );
     }
 
     #[test]
@@ -2653,7 +3133,7 @@ mod tests {
         let after = conn
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap();
-        assert_eq!(after, 6);
+        assert_eq!(after, 7);
     }
 
     // ---- search index (schema V4) -----------------------------------------------------------
@@ -2997,7 +3477,7 @@ mod tests {
         assert_eq!(
             conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            6
+            7
         );
         assert_eq!(
             count(&conn, "message_search"),
@@ -4015,7 +4495,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         let sql: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE name = 'pending_actions'",

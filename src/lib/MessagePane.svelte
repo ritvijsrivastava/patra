@@ -1,6 +1,7 @@
 <script lang="ts">
   import { buttonsFor } from "./actions";
   import { app } from "./app.svelte";
+  import { saveAllLabel, savedText, showSaveAll } from "./attachments";
   import { formatSize } from "./format";
   import { buildDocument, parseLinkMessage } from "./messageDocument";
   import PlainText from "./PlainText.svelte";
@@ -91,12 +92,56 @@
       {/if}
 
       {#if view.body.attachments.length > 0}
-        <h3 class="attachments-title">Attachments</h3>
+        <div class="attachments-head">
+          <h3 class="attachments-title">Attachments</h3>
+          {#if showSaveAll(view.body.attachments)}
+            <button
+              type="button"
+              onclick={() => app.saveAllAttachments()}
+              disabled={app.saveAllState?.kind === "saving"}
+            >
+              {app.saveAllState?.kind === "saving"
+                ? "Saving…"
+                : saveAllLabel(view.body.attachments)}
+            </button>
+          {/if}
+        </div>
+        <div class="save-all-status" role="status">
+          {#if app.saveAllState?.kind === "done"}
+            {app.saveAllState.text}
+            {#if app.saveAllState.folder}
+              {@const folder = app.saveAllState.folder}
+              <span class="where">{folder}</span>
+              <button type="button" onclick={() => app.showFolder(folder)}>Show folder</button>
+            {/if}
+          {:else if app.saveAllState?.kind === "failed"}
+            <span class="failed">{app.saveAllState.message}</span>
+          {/if}
+        </div>
         <ul class="attachments">
-          {#each view.body.attachments as file}
+          {#each view.body.attachments as file (file.id)}
+            {@const save = app.saves[file.id]}
             <li>
-              {file.filename}
+              <span class="file-name">{file.filename}</span>
               <span class="size">{formatSize(file.size)}{file.is_inline ? ", inline" : ""}</span>
+              <button
+                type="button"
+                aria-label={`Save ${file.filename}`}
+                onclick={() => app.saveAttachment(file.id)}
+                disabled={save?.kind === "saving"}
+              >
+                {save?.kind === "saving" ? "Saving…" : "Save"}
+              </button>
+              <span class="save-status" role="status">
+                {#if save?.kind === "saved"}
+                  {savedText(save.file)}
+                  <button type="button" onclick={() => app.showFolder(save.file.path)}>
+                    Show folder
+                  </button>
+                {:else if save?.kind === "failed"}
+                  <span class="failed">{save.message}</span>
+                {/if}
+              </span>
             </li>
           {/each}
         </ul>
@@ -197,6 +242,12 @@
   .actions button {
     min-block-size: 2rem;
   }
+  .attachments-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+  }
   .attachments-title {
     margin: 0;
     font-size: 0.9rem;
@@ -205,6 +256,35 @@
     margin: 0;
     padding-inline-start: 1.2rem;
     font-size: 0.85rem;
+  }
+  .attachments li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem 0.4rem;
+    margin-block-end: 0.25rem;
+  }
+  .attachments button,
+  .save-all-status button,
+  .attachments-head button {
+    min-block-size: 1.75rem;
+  }
+  .file-name {
+    overflow-wrap: anywhere;
+  }
+  .save-all-status,
+  .save-status {
+    font-size: 0.8rem;
+  }
+  .save-all-status:empty {
+    display: none;
+  }
+  .where {
+    color: #555;
+    overflow-wrap: anywhere;
+  }
+  .failed {
+    color: #b00020;
   }
   .size {
     color: #666;

@@ -47,6 +47,16 @@ How secrets and mail data are handled today, and what is planned. Reasons: [deci
 - The outbox logs counts and error kinds (`outbox sent N, gone N, failed N, dropped N`), never message ids, subjects, tokens or request URLs. A failed change keeps its error text in `last_error` (Gmail's status and path, as in the existing API errors).
 - The app can change labels and trash mail, which can hide mail from the user, but it cannot delete mail permanently or send it (scope `gmail.modify`, ADR-038). Trash is undone with Restore within Gmail's 30 days.
 
+## 4c. Saving attachments (Phase 6 part B, ADR-043)
+
+- **File names are untrusted** (they come from mail). `downloads::clean_file_name` keeps only a base name: everything before the last `/` or `\\` goes, as do control characters, characters other systems refuse (`: * ? " < > |`) and direction/invisible characters (U+202A to U+202E, U+2066 to U+2069, U+200B to U+200F, U+FEFF, which can fake an extension); leading dots (no hidden files), trailing dots and spaces are removed; the name is at most 200 bytes, cut at a character boundary with a short extension kept; an empty result is `attachment`. The folder Save all makes is named after the subject the same way (`message` when empty).
+- **Never overwrites.** The name is claimed with `create_new` (atomic, so two saves never pick one name), the bytes go to a hidden temporary file in the same folder, and the temporary file is renamed over the claimed one. A file or folder that exists is never touched: the new one is `name (1).ext`. A failure removes both files.
+- **Never opened, run or made executable.** Files are written with mode `0o644`. The app has no button that opens a file.
+- **Show folder** (`show_folder`) accepts only a folder inside the Downloads folder, or the folder of a file inside it. The path must be absolute and is resolved first (`canonicalize`), so `..` and symbolic links cannot lead out; `Downloads-old` is not inside `Downloads` (paths are compared by component). The result is absolute, so `xdg-open` can never read it as an option.
+- **Limits.** 50 MB per attachment, 100 MB per Save all (checked on the sizes Gmail announced before anything is downloaded, and again on the bytes that arrive). An id from Gmail is put into a request URL only if it is made of letters, digits and `- _ . =`.
+- **Logging.** Counts and sizes only (`saved an attachment, N bytes`, `Save all saved N of M`): a file name can be private.
+- The Downloads folder comes from Tauri's path API in Rust; no capability or file dialog plugin is needed.
+
 ## 5. Known gaps
 
 | Gap | Impact | Plan |
@@ -67,7 +77,8 @@ Layers, outermost first. Each one alone would stop most attacks; all of them are
 4. **App CSP** (`tauri.conf.json`): `default-src 'self'`, `script-src 'self'` plus the one hash, no `unsafe-eval`, `object-src 'none'`, `frame-src about:`, IPC only. `img-src` allows `http:` and `https:` because the iframe inherits it (needed for **Load images**).
 5. **Links.** In plain text, `linkify` makes links from `http`/`https` addresses only and the click is cancelled and sent to `open_link`. In HTML, the pinned script posts `{type, url}` to the parent; the app checks `event.source` and the message shape; Rust `open_link` re-checks the scheme and length. Nothing in the iframe can navigate.
 6. **Remote images** are blocked by default (tracking pixels). **Load images** is per message, in memory, and tells the user the sender can see the message was opened. Disabled offline.
-7. Not done: `cid:` images (shown as blocked/missing), a per-sender allow list, showing the real URL when it differs from the link text.
+7. **`cid:` images** (Phase 6 part B, ADR-043). The sanitizer turns `src="cid:<id>"` into a marker `data-patra-cid="<id>"` and keeps no source. A Content-ID is kept only if it is at most 256 bytes of letters, digits and `@ . _ - + = ~ %` (so it cannot end the attribute) and a valid percent-encoding; anything else loses the picture. Ammonia removes a `data-patra-cid` that mail brings itself, so only the sanitizer writes it. When a message is opened, a marker becomes a `data:` image only after the stored bytes are read as a PNG, JPEG, GIF or WebP **from the bytes**, not from the declared type: an SVG, or a web page labelled `image/png`, is refused. Only raster images of at most 1 MB, 20 per message, are fetched and stored. They are part of the message, so they need no **Load images** click and make no request to anyone's server.
+8. Not done: a per-sender allow list, showing the real URL when it differs from the link text.
 
 Checked in a real browser (Chromium 158, throwaway harness, not in the repo): hostile markup that bypasses the sanitizer (script, `onerror`, `@import`, CSS `url()`) did not run or load anything while images were blocked; a link click reached the app as a message from the iframe; inline colours applied under the inherited CSP. Not checked: WebKitGTK, the engine Tauri uses on Linux.
 

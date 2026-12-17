@@ -44,7 +44,7 @@ Public API and semantics: see [database.md](database.md) section 5. Extra notes:
 | `Membership<'a>` | Borrowed label ids. `filter(Option<i64>)` builds numbered placeholders from `?1` (no account) or `?2` (account). |
 | Search index helpers | `header_columns(&NewMessage)`, `join_trimmed`, `index_headers(tx, id, &HeaderColumns)` (insert, update, or nothing when unchanged), `index_body(tx, id, text, names)` (creates the row from `messages` when missing). The migration and `index_body` share one SQL text through the `index_headers_sql!` macro, so migrated rows and live rows are built the same way |
 | `Cursor`, `MessageRow` | Serializable list types (`serde`). `Cursor {date, id}` is the last row of the previous page. `MessageRow.has_body` says the body is stored. |
-| `MessageHeader`, `StoredBody`, `StoredAttachment` | Serializable reader types. `NewBody`, `NewAttachment` are what the provider module hands over (`html` already sanitized). Marked `allow(dead_code)` until step 4 uses them |
+| `MessageHeader`, `StoredBody`, `StoredAttachment` (with the row `id`; never the bytes) | Serializable reader types. `AttachmentRef`, `InlineImage`, `MessageChange`, `Applied` are internal. `NewAttachment` also has `part_id` and `data`. `NewBody`, `NewAttachment` are what the provider module hands over (`html` already sanitized). Marked `allow(dead_code)` until step 4 uses them |
 | Key constants | `key::HISTORY_ID`, `key::INBOX_TOTAL`, `key::INBOX_TOTAL_AT`, `key::NEEDS_LOGIN`. Per-folder keys are built in `folder.rs`. |
 | `upsert_account` | Lower-cases the email. |
 | Test hook | `Db::open_in_memory` (`#[cfg(test)]`). |
@@ -55,8 +55,8 @@ Public API and semantics: see [database.md](database.md) section 5. Extra notes:
 |---|---|
 | `list_page(db, account_id?, &Folder, cursor?, limit)` | Clamps `limit` to 1..200, asks `db::list_messages` for `limit + 1` rows, trims to `limit`, and returns `next` (the last kept row's `(date, id)`) only if the extra row existed. |
 | `messages_list` (command) | `Folder::parse` then `list_page`. Default limit 50. `account_id: null` merges all accounts. |
-| `open_message(db, id, download) -> MessageView` | Reads header and body. A stored body is returned and `download` is never called. Otherwise `download(header)` runs, then the body is read back (`NotFound` if it is still missing). Unknown id is `Other("unknown message N")`. Generic over `download` so tests need no Tauri |
-| `message_get` (command) | `open_message` with `gmail::download_body` |
+| `open_message(db, id, can_refresh, download) -> MessageView` | Reads header, body and `db::needs_inline_refresh`. A stored body is returned and `download` is not called, except for a body saved before V7 that lists a picture with a Content-ID: when `can_refresh(&header)` is true (the app has a session for the account) it is downloaded once more, and any failure keeps the stored body. Otherwise `download(header)` runs, then the body is read back (`NotFound` if it is still missing). Then `with_inline_images` puts the stored pictures into the HTML (`db::inline_images`, `sanitize::image_data_uri`, `sanitize::fill_inline_images`; nothing is read when the HTML has no marker). Unknown id is `Other("unknown message N")`. Generic over `download` so tests need no Tauri |
+| `message_get` (command) | `open_message` with `gmail::download_body`; `can_refresh` is `sessions.get(account).is_some()` |
 | `search_page(db, account?, query, order, next?, limit) -> SearchPage` | Builds the plan (`build_plan`). Rows carry `partial`. For the date orders the next cursor is `After { tier, date, id }` of the last row. Refuses a `next` that does not fit the order (`Error::Other`). Clamps `limit` to 1..200. `parse_query`, `build_match`, then in one `db.run`: `db::search_messages` (only when there is a query) and `db::search_coverage`, always over "everything except Spam and Trash" (`Membership::HasNoneOf`). Reads one extra row to know whether there is a next page; the excerpt of each row comes from `excerpt::make`. `next` is `After(last date, id)` for the date orders and `Offset(offset + rows)` for best match, `None` at 500 |
 | `messages_search` (command) | `search_page` with the default limit 50 |
 | `SearchRow`, `Coverage`, `SearchPage` | Serializable. `SearchRow` flattens `MessageRow` next to `excerpt` |
@@ -159,7 +159,9 @@ Pure logic, no I/O. API and numbers: [sync-design.md](sync-design.md) section 5.
 | `profile`, `label_total`, `labels` | Small typed wrappers. |
 | `list_message_ids(folder, token)` | Builds the query per `Folder`; page size 500. A 400 with a token → `InvalidPageToken`. |
 | `history(start, token)` | Flattens `messagesAdded`, `labelsAdded`, `labelsRemoved` into `changed`; `messagesDeleted` into `deleted`. |
-| `fetch_full(remote_id) -> ParsedBody` | One `GET messages/{id}?format=full&fields=id,payload`, then `mime::parse_body`. `NotFound` when Gmail no longer has it. No payload gives an empty body. Uses the same `get` loop (pacing, 401 refresh, retries) |
+| `fetch_full(remote_id) -> ParsedBody` | One `GET messages/{id}?format=full&fields=id,payload`, then `mime::parse_body`. `NotFound` when Gmail no longer has it. No payload gives an empty body. Uses the same `get` loop (pacing, 401 refresh, retries). Built on the private `fetch_payload` (the raw part tree) |
+| `attachment_bytes(message_remote_id, attachment_id) -> Vec<u8>` (Phase 6 B) | `GET messages/{id}/attachments/{attachmentId}?fields=size,data` (5 units). Refuses by the announced `size` before decoding, decodes base64url (padded or not) up to `MAX_ATTACHMENT_BYTES` (50 MB), `NotFound` on 404, `Other` for too large or unreadable data |
+| `download_attachment(&AttachmentRef) -> Vec<u8>` (Phase 6 B) | Tries the stored `attachmentId` (only if it is made of letters, digits and `- _ . =`); on a 404, or when there is none, fetches the message again and finds the part by `part_id` (rows from before V7: by file name and size, `mime::find_part_by_id` and `find_part_by_name_and_size`), then takes its inline bytes or its fresh `attachmentId` (never the one just refused). `NotFound` when the message or part is gone. Other errors pass on without a second look |
 | `fetch_metadata(ids) -> Fetched` | `buffer_unordered(concurrency)` over `fetch_one`. Never fails as a whole: stops at the first non-404 error and returns it in `Fetched.error` together with what was fetched. A message that cannot be converted is logged and skipped. Results are unordered. |
 | Wire types | `WireMessage`, `Payload`, `Header` are private; only `NewMessage`/`NewLabel` leave the module. |
 | Helpers | `parse_address`, `role_for`, `quota_limit_note`, `error_message`. |
@@ -206,9 +208,12 @@ Constraints worth knowing:
 
 | Item | Detail |
 |---|---|
-| `sanitize_html(untrusted) -> Sanitized { html, had_remote_content }` | Stage 1: `ammonia` allow-list. Removed with content: `script style iframe object embed form noscript template title`. Schemes: `http https mailto data`; relative URLs denied; `rel="noopener noreferrer"` on links; comments stripped. Stage 2: `mark_remote_images` |
-| Attribute filter | `a href` only `http://`, `https://`, `mailto:`. `img src` only `http(s)` (blocked in stage 2) or `data:image/{png,jpeg,gif,webp}`; SVG, `cid:`, relative and everything else removed |
-| `mark_remote_images(clean)` | Scans ammonia's output. Safe because ammonia always writes `name="value"` and escapes `<` in text. Renames `src` to `data-patra-src` on `<img>` with an `http(s)` source and reports it. `srcset` and `data-*` input attributes never survive ammonia |
+| `sanitize_html(untrusted) -> Sanitized { html, had_remote_content }` | Stage 1: `ammonia` allow-list. Removed with content: `script style iframe object embed form noscript template title`. Schemes: `http https mailto data cid` (`cid` only gets through for `img src`; `cite` with `cid:` is dropped); relative URLs denied; `rel="noopener noreferrer"` on links; comments stripped. Stage 2: `mark_images` |
+| Attribute filter | `a href` only `http://`, `https://`, `mailto:`. `img src` only `http(s)` (blocked in stage 2), `data:image/{png,jpeg,gif,webp}` or `cid:` (turned into a marker in stage 2); SVG, relative and everything else removed |
+| `mark_images(clean)` | Scans ammonia's output. Safe because ammonia always writes `name="value"` and escapes `<` in text. Renames `src` to `data-patra-src` on `<img>` with an `http(s)` source and reports it; renames `src="cid:<id>"` to `data-patra-cid="<id>"`, or removes it when the id is not kept (`cid_marker_value`: at most 256 bytes of letters, digits and `@ . _ - + = ~ %`, valid percent-encoding). `srcset` and `data-*` input attributes never survive ammonia, so only the sanitizer writes the marker. All of it goes through one attribute walker, `rewrite_images(html, edit)` with `Edit::{Keep, Rename, Set, Remove}` |
+| `cid_references(html) -> Vec<String>` (Phase 6 B) | The Content-IDs the markers name, decoded (`decode_content_id`: `%40` becomes `@`), in order, each once. Decides which picture bytes are fetched and stored |
+| `fill_inline_images(html, find) -> String` (Phase 6 B) | Run when a message is opened: each marker becomes `src=<find(id)>`; an id `find` does not know keeps no source; the marker is always removed |
+| `image_data_uri(bytes) -> Option<String>` (Phase 6 B) | `data:image/<type>;base64,...` for bytes that start like a PNG, JPEG, GIF or WebP, whatever the mail called them; `None` for anything else (SVG, HTML, truncated headers) |
 | Why a scan and not a DOM walk | ammonia's DOM type is private (`ammonia_unstable` cfg only). Adding a second HTML parser only for one rename was worse |
 | `style` attributes | Allowed on every element and passed through `sanitize_css::filter_style`; removed when nothing safe is left |
 | `class`, `id` attributes | Kept (generic attributes), so the selectors of `<style>` blocks match. They only affect styling inside the iframe |
@@ -220,13 +225,14 @@ Constraints worth knowing:
 
 ## 13c. `gmail/mime.rs` (used by `Api::fetch_full`)
 
-Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`, `filename`, `headers`, `body{attachmentId,size,data}`, `parts`). Output is `ParsedBody { html, text, attachments, truncated }` from `parse_body`. HTML is not sanitized here.
+Pure: no network, no database. Input is Gmail's `payload` as `Part` (`mimeType`, `filename`, `headers`, `body{attachmentId,size,data}`, `parts`). Output is `ParsedBody { html, text, attachments, truncated }` from `parse_body`. HTML is not sanitized here. `find_part_by_id` and `find_part_by_name_and_size` find one part again in a fresh tree (Phase 6 B).
 
 | Rule | Detail |
 |---|---|
 | Body parts | Leaf `text/html` or `text/plain` with no filename and inline `data`. All of each kind are joined in order (HTML by `\n`, text by a blank line). `multipart/alternative` therefore keeps both |
 | Attachments | Any other leaf, or any leaf with a filename. `message/rfc822` is one attachment and is not entered. Empty leaf with no name, data or id is ignored. Name falls back to `attachment` |
 | Inline | `Content-Disposition: inline` and a `Content-ID` (angle brackets removed) |
+| Part id (Phase 6 B) | `Attachment.part_id` is Gmail's `partId` (`None` when empty). `Attachment.data` holds the decoded bytes of a part Gmail sent inline when it is a raster image (`is_raster_image`: png, jpeg, gif, webp; never SVG) with a `Content-ID`, at most `MAX_INLINE_IMAGE_BYTES` (1 MB, a cut image is not kept) and `MAX_INLINE_IMAGES` (20) per message. Other inline data is dropped |
 | Body without inline data | A text part with an `attachmentId` and no filename (too large for Gmail to inline) sets `truncated`; nothing is fetched for it |
 | Charset | `charset` from the part's `Content-Type`, via `encoding_rs`; unknown or missing means UTF-8; invalid bytes become U+FFFD; BOM removed. Gmail already removed the transfer encoding |
 | Caps | Depth 20, body 5 MB decoded (shared by all body parts, only what fits is decoded), 500 attachments. Hitting any, or invalid base64, sets `truncated` |
@@ -281,14 +287,30 @@ Pure. `make(&RowText, &[Term]) -> Option<String>` builds the text shown under a 
 | `validate(link) -> Url` | Trims, parses with `url`, accepts `http`/`https` with a host and `mailto`; refuses everything else and links over 4096 bytes (`Error::BadRequest`) |
 | `open_external(url)` | `xdg-open` on Linux, spawned and not awaited; elsewhere an error. `gmail::open_browser` (sign-in page) calls it and ignores the result |
 | `open_link` (command) | `validate` then `open_external` with the normalized URL (never starts with `-`) |
+| `show_folder(path)` (command, Phase 6 B) | `downloads::downloads_dir`, `downloads::folder_to_show` (absolute, resolved, inside Downloads), then `open_external` with the folder. Never opens a file |
 
 ## 13d. `gmail/mod.rs`: reading a message
 
 | Item | Detail |
 |---|---|
 | `download_body(app, db, sessions, &header)` | `open_session`, then `fetch_and_store_body`. Takes no account lock. `NeedsLogin` also calls `mark_needs_login` |
-| `fetch_and_store_body(db, api, header)` | `api.fetch_full`; sanitizes the HTML on a blocking thread; HTML that sanitizes to nothing counts as no HTML (the text is shown); `save_body`. A message gone from SQLite meanwhile is `NotFound` |
+| `fetch_and_store_body(db, api, header)` | `api.fetch_full`; sanitizes the HTML on a blocking thread; HTML that sanitizes to nothing counts as no HTML (the text is shown); `sanitize::cid_references`, then `inline::collect` (below) fills `NewAttachment.data`; `save_body`. Logs `N inline images stored` when there are any. A message gone from SQLite meanwhile is `NotFound` |
+| `inline::collect(api, message_remote_id, &mut [NewAttachment], referenced) -> kept` (`gmail/inline.rs`, Phase 6 B) | Clears `data` of attachments the HTML does not show; fetches the shown raster images that have an `attachmentId` and no bytes (declared size 1 byte to 1 MB, 4 at a time, only up to the 20 minus those already kept); keeps fetched bytes only if non-empty and at most 1 MB. `Error::stops_a_run` errors (`offline`, `needs_login`, `needs_scope`) are returned so the body is not stored half done; other failures lose that one picture |
+| `Error::stops_a_run()` | True for `Offline`, `NeedsLogin`, `NeedsScope`: errors that would repeat for every call that follows. Used by Save all and `inline::collect` |
 | `now_ms()` | Milliseconds since the epoch, for `fetched_at` (`now()` is seconds) |
+
+## 13i. Saving attachments (Phase 6 part B): `downloads.rs`, `gmail/attachments.rs`
+
+| Item | Detail |
+|---|---|
+| `downloads::downloads_dir(app)` | The Downloads folder from Tauri's path API, created if missing. The only function here that needs Tauri |
+| `clean_file_name(name) -> String` | A base name only; no control, direction or `: * ? " < > \| ` characters; no leading dot; at most 200 bytes cut at a character boundary with an extension of up to 20 bytes kept (a longer "extension" is cut with the name); `attachment` when nothing is left. Idempotent |
+| `save_new_file(dir, name, bytes) -> PathBuf` | Cleans the name, claims the first free name (`name`, `name (1).ext`, ... up to 1000) with `create_new`, writes `.patra-<pid>-<n>.part`, `sync_all`, renames it over the claimed file; on any failure removes both. Mode `0o644` on Unix |
+| `create_unique_dir(parent, name, fallback)` | `fs::create_dir` under the cleaned name or `name (1)`, ... (a dot in a folder name is not an extension) |
+| `folder_to_show(downloads, path) -> PathBuf` | Absolute paths only; both are resolved with `canonicalize`; a file gives its folder; accepted when the folder is `downloads` or under it (component-wise). Anything else is `other` |
+| `gmail::attachments::attachment_save(attachmentId)` (command) | `get_attachment`, `require_account`, `open_session`, `save_from_gmail(api, attachment, dir)` (download, then `save_new_file` on a blocking thread), `note_rejected_sign_in` (a rejected sign-in marks the account like `download_body` does). Returns `SavedFile` |
+| `attachments_save_all(messageId)` (command) | `get_message_header`, `list_attachments`, `saveable` (drops `is_inline`), then `save_all_from_gmail(api, list, parent, subject, max_bytes)`: refuses an empty list and announced sizes over the cap before any call; `stream::iter(...).map(download).buffered(2)` keeps the order; the folder is made when the first file arrives; a file that would push the written total over the cap is a failure; `Error::stops_a_run` ends the run (nothing saved: that error and no folder; else the untried files are failed); a folder left empty is removed. Returns `SavedAll` |
+| `reason(error)` | The words the UI shows for a failed file: `NotFound` is "Gmail no longer has it.", `Offline` is "There is no connection.", others their message |
 
 ## 14. Concurrency map
 
@@ -310,7 +332,7 @@ Pure. `make(&RowText, &[Term]) -> Option<String>` builds the text shown under a 
 
 ## 15. Logging
 
-`log` macros, `tauri-plugin-log` at Info. Notable lines: sync start/resume/refresh, "N messages stored", incremental summary, rate-limit pause (warn, once per pause), pace change (warn), orphan sweep (warn), unknown label (warn), rejected page token (warn), skipped message (warn), needs-login flag write failure (warn), sign-in rejected and flagged (warn), Google's `invalid_grant` reason text (warn, from `oauth::post_token`), sign-in failure with its error kind (warn), new sign-in saved to the keystore (info), refresh failure (info), sync failure per account (warn). Never logged: tokens, client secret, full URLs from reqwest errors. Gmail error bodies are logged (they may name the cause) but not returned to the UI.
+`log` macros, `tauri-plugin-log` at Info. Notable lines: sync start/resume/refresh, "N messages stored", incremental summary, rate-limit pause (warn, once per pause), pace change (warn), orphan sweep (warn), unknown label (warn), rejected page token (warn), skipped message (warn), needs-login flag write failure (warn), sign-in rejected and flagged (warn), Google's `invalid_grant` reason text (warn, from `oauth::post_token`), sign-in failure with its error kind (warn), new sign-in saved to the keystore (info), refresh failure (info), sync failure per account (warn), `N inline images stored` (info), a skipped inline image (warn, kind only), a stored picture that is not an image (warn), an old body downloaded again for its pictures and why it was not (info), `saved an attachment, N bytes` and `Save all saved N of M, N bytes, N failed` (info, counts and sizes only), a refused attachment id (warn). Never logged: file names, attachment ids, tokens, client secret, full URLs from reqwest errors. Gmail error bodies are logged (they may name the cause) but not returned to the UI.
 
 ## 16. Frontend
 
@@ -334,7 +356,9 @@ Pure. `make(&RowText, &[Term]) -> Option<String>` builds the text shown under a 
 | `lib/Mailbox.svelte` | Layout. A container query on its own width: at 56rem and up the list (left, 18 to 24rem, scrolls on its own) and the reading pane sit side by side; narrower, one column that shows the list or, when a message is open, the pane with a Back button. In the narrow layout focus moves to the pane when a message opens and back to its row on Back |
 | `lib/MessagePane.svelte` (actions) | A toolbar (`role="toolbar"`) between the header and the attachments with the buttons from `buttonsFor(view.folders, view.header)` |
 | `lib/MessageList.svelte` (Phase 5 and 6) | Each row has a checkbox (always visible, `aria-label` "Select <subject>", roving tab stop like the star; a click ticks it, Shift+click ticks a range) and a star button before the row button (click toggles, `aria-pressed`; only the tab-stop row's button is tabbable). The **Starred (N)** section above the list folds with a button (`aria-expanded`), shows "Showing 100 of N starred. Search to find others." past the cap, and is left out when nothing is starred |
-| `lib/MessagePane.svelte` | The reading pane: header (subject, from, to, cc, date, account in the unified view), attachment names and sizes, "Remote images are blocked" bar with **Load images** (disabled offline; says the sender will see the message was opened), the body, the "very large" note when truncated. HTML goes in a sandboxed iframe; plain text in `PlainText` (with links); neither: the snippet. Errors say what to do (offline: open it once while online; sign-in: sign in again) with Try again. Receives link reports from the iframe |
+| `lib/attachments.ts` (Phase 6 B) | Pure. `saveable` (drops inline images), `showSaveAll` (two or more), `saveAllLabel` ("Save all (N)"), `saveErrorText` (offline: "Saving needs a connection."; sign-in kinds: "Sign in again to save attachments."; `not_found`; others their message), `savedText` ("Saved to <path>"), `saveAllText` ("Saved 2 of 3. 1 failed: Gmail no longer has it." with "(and others)"); the `SaveState` and `SaveAllState` types |
+| `lib/app.svelte.ts` (attachments) | `saves` (by attachment id) and `saveAllState`, cleared when a message opens or closes. `saveAttachment(id)` (ignores a click while saving, drops an answer that arrives after another message opened), `saveAllAttachments()`, `showFolder(path)`; an `offline` error sets the offline banner, a sign-in error reloads the accounts |
+| `lib/MessagePane.svelte` | The reading pane: header (subject, from, to, cc, date, account in the unified view), attachments with a **Save** button each (`aria-label="Save <file>"`, "Saving…", then "Saved to <path>" with **Show folder**, or the error; per-row `role="status"`), **Save all (N)** from two files with its own status line and **Show folder**, "Remote images are blocked" bar with **Load images** (disabled offline; says the sender will see the message was opened), the body, the "very large" note when truncated. HTML goes in a sandboxed iframe; plain text in `PlainText` (with links); neither: the snippet. Errors say what to do (offline: open it once while online; sign-in: sign in again) with Try again. Receives link reports from the iframe |
 | `lib/messageDocument.ts` | Pure functions: `buildDocument(html, loadImages)` makes the iframe page (own CSP before the mail, one hash-pinned script, base styles); `restoreRemoteImages` turns `data-patra-src` into `src` for http(s) only; `documentCsp`; `parseLinkMessage`. `LINK_SCRIPT` and its hash `LINK_SCRIPT_HASH` must stay equal (test) |
 | `lib/linkify.ts` | `linkify(text)` splits plain text into pieces and `http`/`https` links (joined back gives the input exactly). Trims sentence punctuation and unbalanced closing brackets, refuses addresses with a name or password, over 4096 bytes, or beyond 1000 links per message |
 | `lib/PlainText.svelte` | Plain-text body in a `<pre>`; links are real `<a>` elements whose click and middle-click are cancelled and sent to `app.openLink` (the app page must never navigate) |

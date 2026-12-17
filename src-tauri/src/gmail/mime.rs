@@ -19,6 +19,10 @@ pub const MAX_DEPTH: usize = 20;
 pub const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 /// Most attachments listed per message.
 pub const MAX_ATTACHMENTS: usize = 500;
+/// Largest inline image kept from a message, in bytes. Bigger images are not shown in the body.
+pub const MAX_INLINE_IMAGE_BYTES: usize = 1024 * 1024;
+/// Most inline images kept per message.
+pub const MAX_INLINE_IMAGES: usize = 20;
 /// Name shown for an attachment that has none.
 const UNNAMED_ATTACHMENT: &str = "attachment";
 
@@ -26,6 +30,10 @@ const UNNAMED_ATTACHMENT: &str = "attachment";
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Part {
+    /// Gmail's id of the part inside the message, such as `"0"` or `"1.2"`. Stable for the
+    /// message, so it finds an attachment again when its `attachmentId` no longer works.
+    #[serde(default)]
+    pub part_id: String,
     #[serde(default)]
     pub mime_type: String,
     /// Empty for parts that are not attachments.
@@ -74,6 +82,8 @@ pub struct ParsedBody {
 pub struct Attachment {
     /// Gmail's `attachmentId`, needed for a later download.
     pub remote_part_id: Option<String>,
+    /// Gmail's `partId`: the place of the part in the message tree.
+    pub part_id: Option<String>,
     pub filename: String,
     pub mime_type: String,
     pub size: u64,
@@ -81,6 +91,19 @@ pub struct Attachment {
     pub content_id: Option<String>,
     /// Shown inside the body (`Content-Disposition: inline` with a `Content-ID`).
     pub is_inline: bool,
+    /// The decoded bytes of a raster image that Gmail sent inline in the message and that a
+    /// `cid:` reference can name (it has a `Content-ID`). Kept only up to
+    /// [`MAX_INLINE_IMAGE_BYTES`] each and [`MAX_INLINE_IMAGES`] per message. Other inline data
+    /// is dropped: an attachment is downloaded when the user saves it.
+    pub data: Option<Vec<u8>>,
+}
+
+/// The image types a mail client shows. SVG can carry script and is never one of them.
+pub fn is_raster_image(mime: &str) -> bool {
+    matches!(
+        mime.to_ascii_lowercase().as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
 }
 
 /// Walks the part tree of `payload` and collects bodies and attachments.
@@ -98,6 +121,8 @@ struct Walk {
     truncated: bool,
     /// Decoded body bytes accepted so far, checked against [`MAX_BODY_BYTES`].
     body_bytes: usize,
+    /// Inline images kept so far, checked against [`MAX_INLINE_IMAGES`].
+    inline_images: usize,
 }
 
 impl Walk {
@@ -172,8 +197,14 @@ impl Walk {
             .filter(|id| !id.is_empty());
         let inline = header(&part.headers, "content-disposition")
             .is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("inline"));
+        let data = if content_id.is_some() && is_raster_image(mime) {
+            self.inline_image_data(part)
+        } else {
+            None
+        };
         self.attachments.push(Attachment {
             remote_part_id: part.body.attachment_id.clone(),
+            part_id: Some(part.part_id.clone()).filter(|id| !id.is_empty()),
             filename: if part.filename.is_empty() {
                 UNNAMED_ATTACHMENT.to_string()
             } else {
@@ -187,8 +218,57 @@ impl Walk {
             size: part.body.size,
             is_inline: inline && content_id.is_some(),
             content_id,
+            data,
         });
     }
+
+    /// The bytes of an image part that Gmail sent inline, if they fit the limits. An image cut
+    /// at the limit is not kept (half an image is not an image).
+    fn inline_image_data(&mut self, part: &Part) -> Option<Vec<u8>> {
+        let data = part.body.data.as_deref()?;
+        if self.inline_images >= MAX_INLINE_IMAGES {
+            return None;
+        }
+        let (bytes, cut) = decode_limited(data, MAX_INLINE_IMAGE_BYTES)?;
+        if cut || bytes.is_empty() {
+            return None;
+        }
+        self.inline_images += 1;
+        Some(bytes)
+    }
+}
+
+/// The part with this `partId`, anywhere in the tree (parts deeper than [`MAX_DEPTH`] are not
+/// searched, as in [`parse_body`]).
+pub fn find_part_by_id<'a>(payload: &'a Part, part_id: &str) -> Option<&'a Part> {
+    if part_id.is_empty() {
+        return None; // parts without an id (the root) are not addressable
+    }
+    find_part(payload, 0, &|part| part.part_id == part_id)
+}
+
+/// The first part that has this file name and size. For attachments saved before `part_id` was
+/// stored: it can pick the wrong one when two attachments share both.
+pub fn find_part_by_name_and_size<'a>(
+    payload: &'a Part,
+    filename: &str,
+    size: u64,
+) -> Option<&'a Part> {
+    find_part(payload, 0, &|part| {
+        !part.filename.is_empty() && part.filename == filename && part.body.size == size
+    })
+}
+
+fn find_part<'a>(part: &'a Part, depth: usize, wanted: &dyn Fn(&Part) -> bool) -> Option<&'a Part> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    if wanted(part) {
+        return Some(part);
+    }
+    part.parts
+        .iter()
+        .find_map(|child| find_part(child, depth + 1, wanted))
 }
 
 fn join(parts: Vec<String>, separator: &str) -> Option<String> {
@@ -233,7 +313,7 @@ fn decode_charset(bytes: &[u8], charset: Option<&str>) -> String {
 /// cut at the limit, or `None` when the data is not valid base64.
 ///
 /// Only the part of `data` that can fit is decoded, so a huge part costs no more than the cap.
-fn decode_limited(data: &str, limit: usize) -> Option<(Vec<u8>, bool)> {
+pub(super) fn decode_limited(data: &str, limit: usize) -> Option<(Vec<u8>, bool)> {
     // Four base64 characters hold three bytes. One spare group lets the cut be detected.
     let fitting_chars = limit.div_ceil(3) * 4 + 4;
     let (slice, over_limit) = if data.len() > fitting_chars {
@@ -329,11 +409,13 @@ mod tests {
             parsed.attachments,
             vec![Attachment {
                 remote_part_id: Some("ATT1".into()),
+                part_id: None,
                 filename: "report.pdf".into(),
                 mime_type: "application/pdf".into(),
                 size: 12345,
                 content_id: None,
                 is_inline: false,
+                data: None,
             }]
         );
     }
@@ -591,6 +673,190 @@ mod tests {
         let parsed = parse(text_part("text/plain", &exact));
         assert!(!parsed.truncated);
         assert_eq!(parsed.text.unwrap().len(), MAX_BODY_BYTES);
+    }
+
+    /// An image part with its bytes inline in the message and a `Content-ID`.
+    fn inline_data_image(mime: &str, cid: &str, bytes: &[u8]) -> Value {
+        json!({
+            "partId": "1",
+            "mimeType": mime,
+            "filename": "pic",
+            "headers": [
+                {"name": "Content-Disposition", "value": "inline"},
+                {"name": "Content-ID", "value": format!("<{cid}>")},
+            ],
+            "body": {"size": bytes.len(), "data": URL_SAFE_NO_PAD.encode(bytes)},
+        })
+    }
+
+    fn mixed(parts: Vec<Value>) -> ParsedBody {
+        parse(multipart("multipart/related", parts))
+    }
+
+    #[test]
+    fn the_part_id_of_an_attachment_is_kept() {
+        let mut file = file_part("report.pdf", "application/pdf", "ATT1", 5);
+        file["partId"] = json!("1.2");
+        let parsed = mixed(vec![text_part("text/plain", "x"), file]);
+        assert_eq!(parsed.attachments[0].part_id.as_deref(), Some("1.2"));
+        assert_eq!(
+            parsed.attachments[0].remote_part_id.as_deref(),
+            Some("ATT1")
+        );
+    }
+
+    #[test]
+    fn an_attachment_without_a_part_id_has_none() {
+        let parsed = mixed(vec![file_part("a.bin", "application/octet-stream", "X", 1)]);
+        assert_eq!(parsed.attachments[0].part_id, None);
+    }
+
+    #[test]
+    fn the_bytes_of_an_inline_image_with_a_content_id_are_kept() {
+        let png = [0x89, b'P', b'N', b'G', 1, 2, 3];
+        let parsed = mixed(vec![inline_data_image("image/png", "logo@x", &png)]);
+        let attachment = &parsed.attachments[0];
+        assert_eq!(attachment.data.as_deref(), Some(&png[..]));
+        assert_eq!(attachment.content_id.as_deref(), Some("logo@x"));
+        assert!(attachment.is_inline);
+    }
+
+    #[test]
+    fn all_four_raster_types_are_kept_and_svg_and_others_are_not() {
+        for mime in [
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+            "IMAGE/PNG",
+        ] {
+            let parsed = mixed(vec![inline_data_image(mime, "a@x", b"bytes")]);
+            assert!(parsed.attachments[0].data.is_some(), "{mime}");
+        }
+        for mime in [
+            "image/svg+xml",
+            "application/pdf",
+            "text/plain; x",
+            "image/bmp",
+        ] {
+            let parsed = mixed(vec![inline_data_image(mime, "a@x", b"bytes")]);
+            assert!(parsed.attachments[0].data.is_none(), "{mime}");
+        }
+    }
+
+    #[test]
+    fn an_image_without_a_content_id_or_without_inline_data_keeps_no_bytes() {
+        let mut no_cid = inline_data_image("image/png", "a@x", b"bytes");
+        no_cid["headers"] = json!([]);
+        assert!(mixed(vec![no_cid]).attachments[0].data.is_none());
+
+        // Gmail left the bytes out (an `attachmentId` instead): they are fetched when needed.
+        let mut by_id = file_part("pic.png", "image/png", "ATT", 100);
+        by_id["headers"] = json!([{"name": "Content-ID", "value": "<a@x>"}]);
+        let attachment = &mixed(vec![by_id]).attachments[0];
+        assert!(attachment.data.is_none());
+        assert_eq!(attachment.remote_part_id.as_deref(), Some("ATT"));
+    }
+
+    #[test]
+    fn an_image_over_one_megabyte_is_not_kept_but_one_at_the_limit_is() {
+        let at_limit = vec![7u8; MAX_INLINE_IMAGE_BYTES];
+        let parsed = mixed(vec![inline_data_image("image/png", "a@x", &at_limit)]);
+        assert_eq!(
+            parsed.attachments[0].data.as_ref().map(Vec::len),
+            Some(MAX_INLINE_IMAGE_BYTES)
+        );
+
+        let over = vec![7u8; MAX_INLINE_IMAGE_BYTES + 1];
+        let parsed = mixed(vec![inline_data_image("image/png", "a@x", &over)]);
+        assert!(
+            parsed.attachments[0].data.is_none(),
+            "half an image is not kept"
+        );
+        assert_eq!(parsed.attachments.len(), 1, "but it is still listed");
+    }
+
+    #[test]
+    fn at_most_twenty_inline_images_are_kept_per_message() {
+        let images = (0..MAX_INLINE_IMAGES + 3)
+            .map(|i| inline_data_image("image/png", &format!("c{i}@x"), b"bytes"))
+            .collect();
+        let parsed = mixed(images);
+        let kept = parsed
+            .attachments
+            .iter()
+            .filter(|a| a.data.is_some())
+            .count();
+        assert_eq!(kept, MAX_INLINE_IMAGES);
+        assert_eq!(
+            parsed.attachments.len(),
+            MAX_INLINE_IMAGES + 3,
+            "all are listed"
+        );
+        assert!(parsed.attachments[MAX_INLINE_IMAGES].data.is_none());
+    }
+
+    #[test]
+    fn invalid_image_data_keeps_no_bytes_and_does_not_panic() {
+        let mut bad = inline_data_image("image/png", "a@x", b"x");
+        bad["body"]["data"] = json!("!!not base64!!");
+        assert!(mixed(vec![bad]).attachments[0].data.is_none());
+        let empty = inline_data_image("image/png", "a@x", b"");
+        assert!(mixed(vec![empty]).attachments[0].data.is_none());
+    }
+
+    #[test]
+    fn a_part_is_found_by_its_part_id_anywhere_in_the_tree() {
+        let mut deep = file_part("deep.pdf", "application/pdf", "A2", 7);
+        deep["partId"] = json!("1.2");
+        let mut top = file_part("top.pdf", "application/pdf", "A1", 5);
+        top["partId"] = json!("2");
+        let mut inner = multipart("multipart/related", vec![deep]);
+        inner["partId"] = json!("1");
+        let payload = multipart("multipart/mixed", vec![inner, top]);
+        let payload: Part = serde_json::from_value(payload).unwrap();
+
+        let found = find_part_by_id(&payload, "1.2").unwrap();
+        assert_eq!(found.filename, "deep.pdf");
+        assert_eq!(find_part_by_id(&payload, "2").unwrap().filename, "top.pdf");
+        assert!(find_part_by_id(&payload, "9").is_none());
+        assert!(
+            find_part_by_id(&payload, "").is_none(),
+            "the root has no id"
+        );
+    }
+
+    #[test]
+    fn a_part_is_found_by_file_name_and_size() {
+        let payload = multipart(
+            "multipart/mixed",
+            vec![
+                file_part("a.pdf", "application/pdf", "A1", 5),
+                file_part("a.pdf", "application/pdf", "A2", 9),
+                file_part("b.pdf", "application/pdf", "A3", 9),
+            ],
+        );
+        let payload: Part = serde_json::from_value(payload).unwrap();
+
+        let found = find_part_by_name_and_size(&payload, "a.pdf", 9).unwrap();
+        assert_eq!(found.body.attachment_id.as_deref(), Some("A2"));
+        assert!(find_part_by_name_and_size(&payload, "a.pdf", 1).is_none());
+        assert!(
+            find_part_by_name_and_size(&payload, "", 0).is_none(),
+            "an unnamed part never matches"
+        );
+    }
+
+    #[test]
+    fn finding_a_part_stops_at_the_depth_limit() {
+        let mut deep = file_part("x.bin", "application/octet-stream", "X", 1);
+        deep["partId"] = json!("deep");
+        let mut part = deep;
+        for _ in 0..=MAX_DEPTH {
+            part = multipart("multipart/mixed", vec![part]);
+        }
+        let payload: Part = serde_json::from_value(part).unwrap();
+        assert!(find_part_by_id(&payload, "deep").is_none());
     }
 
     #[test]

@@ -15,6 +15,13 @@ import {
   toggle,
   type Selection,
 } from "./selection";
+import {
+  saveAllText,
+  saveErrorText,
+  saveable,
+  type SaveAllState,
+  type SaveState,
+} from "./attachments";
 import { UndoToast, toastText, type ToastState } from "./undoToast";
 
 /** What the list shows and what Sync does: every account, or one account by id. */
@@ -115,6 +122,10 @@ class App {
   messageError = $state<api.AppError | null>(null);
   /** Remote images were allowed for the open message. Not saved: reset for every message. */
   loadImages = $state(false);
+  /** What each attachment's Save button did, by attachment id. Cleared for every message. */
+  saves = $state<Record<number, SaveState>>({});
+  /** What Save all did for the open message, or `null`. Cleared for every message. */
+  saveAllState = $state<SaveAllState | null>(null);
 
   /**
    * The ids of the ticked messages. Never changed in place: every change is a new set. Select mode
@@ -458,6 +469,7 @@ class App {
     this.current = null;
     this.messageError = null;
     this.loadImages = false;
+    this.#clearSaves();
     this.messageLoading = true;
     try {
       const view = await api.getMessage(id);
@@ -671,6 +683,70 @@ class App {
     this.messageError = null;
     this.messageLoading = false;
     this.loadImages = false;
+    this.#clearSaves();
+  }
+
+  // ---- attachments ------------------------------------------------------------------------
+
+  #clearSaves() {
+    this.saves = {};
+    this.saveAllState = null;
+  }
+
+  /**
+   * Saves one attachment of the open message in the Downloads folder. It needs the network, so
+   * offline it says so instead of failing silently. A result that arrives after the user opened
+   * another message is dropped (attachment ids are only meaningful for their own message).
+   */
+  async saveAttachment(attachmentId: number) {
+    if (this.saves[attachmentId]?.kind === "saving") return;
+    const messageId = this.selectedId;
+    const set = (state: SaveState) => {
+      if (this.selectedId === messageId) this.saves = { ...this.saves, [attachmentId]: state };
+    };
+    set({ kind: "saving" });
+    try {
+      set({ kind: "saved", file: await api.saveAttachment(attachmentId) });
+    } catch (e) {
+      const error = this.#saveProblem(e);
+      set({ kind: "failed", message: saveErrorText(error) });
+    }
+  }
+
+  /** Saves every attachment of the open message except its inline images, into one new folder. */
+  async saveAllAttachments() {
+    const view = this.current;
+    if (!view || this.saveAllState?.kind === "saving") return;
+    const messageId = view.header.id;
+    const total = saveable(view.body.attachments).length;
+    const set = (state: SaveAllState) => {
+      if (this.selectedId === messageId) this.saveAllState = state;
+    };
+    set({ kind: "saving" });
+    try {
+      const result = await api.saveAllAttachments(messageId);
+      const partial = result.failed.length > 0;
+      set({ kind: "done", text: saveAllText(result, total), folder: result.folder, partial });
+    } catch (e) {
+      set({ kind: "failed", message: saveErrorText(this.#saveProblem(e)) });
+    }
+  }
+
+  /** Opens a saved file's folder in the file manager. */
+  async showFolder(path: string) {
+    try {
+      await api.showFolder(path);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  /** A failed save as an `AppError`, with what it says about the connection and the sign-in. */
+  #saveProblem(e: unknown): api.AppError {
+    const error = api.toAppError(e);
+    if (error.kind === "offline") this.offline = true;
+    if (error.kind === "needs_login" || error.kind === "needs_scope") void this.loadAccounts();
+    return error;
   }
 
   /** Opens a link from the message in the system browser. */

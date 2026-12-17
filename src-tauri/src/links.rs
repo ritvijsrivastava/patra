@@ -4,6 +4,7 @@
 //! mail, so it is untrusted: only `http`, `https` and `mailto` links are opened, and the check
 //! happens here, not in the page.
 
+use crate::downloads;
 use crate::gmail::Error;
 use url::Url;
 
@@ -23,7 +24,7 @@ fn validate(link: &str) -> Result<Url, Error> {
     }
 }
 
-/// Starts the system's handler for `url` and does not wait for it.
+/// Starts the system's handler for `url` (a link, or the path of a folder) and does not wait for it.
 pub fn open_external(url: &str) -> Result<(), Error> {
     #[cfg(target_os = "linux")]
     {
@@ -31,7 +32,7 @@ pub fn open_external(url: &str) -> Result<(), Error> {
             .arg(url)
             .spawn()
             .map(drop)
-            .map_err(|e| Error::Other(format!("cannot open the link: {e}")))
+            .map_err(|e| Error::Other(format!("cannot open it: {e}")))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -47,6 +48,19 @@ pub fn open_external(url: &str) -> Result<(), Error> {
 pub fn open_link(url: String) -> Result<(), Error> {
     let url = validate(&url)?;
     open_external(url.as_str())
+}
+
+/// Opens a folder in the system's file manager. Only a folder inside the Downloads folder, or the
+/// folder of a file inside it, is accepted (see `downloads::folder_to_show`); a file is never
+/// opened.
+#[tauri::command]
+pub fn show_folder(app: tauri::AppHandle, path: String) -> Result<(), Error> {
+    let downloads = downloads::downloads_dir(&app)?;
+    let folder = downloads::folder_to_show(&downloads, std::path::Path::new(&path))?;
+    let folder = folder
+        .to_str()
+        .ok_or_else(|| Error::Other("That folder name cannot be opened.".into()))?;
+    open_external(folder)
 }
 
 #[cfg(test)]

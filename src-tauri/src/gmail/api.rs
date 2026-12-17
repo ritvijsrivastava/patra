@@ -12,7 +12,7 @@ use super::{
     oauth,
     rate_limit::{self, MAX_RETRIES, Pacing},
 };
-use crate::db::{NewLabel, NewMessage};
+use crate::db::{AttachmentRef, NewLabel, NewMessage};
 use futures_util::{StreamExt, stream};
 use log::{trace, warn};
 use reqwest::Method;
@@ -40,6 +40,8 @@ const HEADERS: [&str; 5] = ["From", "To", "Cc", "Bcc", "Subject"];
 const MESSAGE_FIELDS: &str = "id,threadId,labelIds,snippet,internalDate,payload/headers";
 /// Trims the `format=full` response to the part tree; labels and snippet are already stored.
 const FULL_FIELDS: &str = "id,payload";
+/// Largest attachment downloaded. Gmail's own limit for a message is 25 MB.
+pub const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -427,17 +429,114 @@ impl Api {
     /// Fetches one message with its whole part tree (`format=full`) and reads its bodies and
     /// attachment list. One request. `Error::NotFound` when Gmail no longer has the message.
     pub async fn fetch_full(&self, remote_id: &str) -> Result<ParsedBody, Error> {
+        Ok(self
+            .fetch_payload(remote_id)
+            .await?
+            .as_ref()
+            .map(mime::parse_body)
+            .unwrap_or_default())
+    }
+
+    /// The whole part tree of a message (`format=full`), as Gmail sends it. One request.
+    /// `Error::NotFound` when Gmail no longer has the message.
+    async fn fetch_payload(&self, remote_id: &str) -> Result<Option<mime::Part>, Error> {
         #[derive(Deserialize)]
         struct Wire {
             payload: Option<mime::Part>,
         }
         let query = [("format", "full"), ("fields", FULL_FIELDS)];
         let wire: Wire = self.get(&format!("messages/{remote_id}"), &query).await?;
-        Ok(wire
-            .payload
-            .as_ref()
-            .map(mime::parse_body)
-            .unwrap_or_default())
+        Ok(wire.payload)
+    }
+
+    /// Downloads one attachment by its `attachmentId` (`messages.attachments.get`, 5 quota
+    /// units). Fails with `Error::NotFound` when Gmail no longer knows the id, and with
+    /// `Error::Other` for one over [`MAX_ATTACHMENT_BYTES`] or data that cannot be decoded.
+    pub async fn attachment_bytes(
+        &self,
+        message_remote_id: &str,
+        attachment_id: &str,
+    ) -> Result<Vec<u8>, Error> {
+        self.attachment_bytes_up_to(message_remote_id, attachment_id, MAX_ATTACHMENT_BYTES)
+            .await
+    }
+
+    async fn attachment_bytes_up_to(
+        &self,
+        message_remote_id: &str,
+        attachment_id: &str,
+        max: usize,
+    ) -> Result<Vec<u8>, Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            size: Option<u64>,
+            data: Option<String>,
+        }
+        let path = format!("messages/{message_remote_id}/attachments/{attachment_id}");
+        let wire: Wire = self.get(&path, &[("fields", "size,data")]).await?;
+        // Gmail says how big it is before we decode a byte of it.
+        if wire.size.is_some_and(|size| size > max as u64) {
+            return Err(too_large(max));
+        }
+        let data = wire.data.unwrap_or_default();
+        match mime::decode_limited(&data, max) {
+            Some((_, true)) => Err(too_large(max)),
+            Some((bytes, false)) => Ok(bytes),
+            None => Err(Error::Other(
+                "Gmail sent an attachment that could not be read.".into(),
+            )),
+        }
+    }
+
+    /// Downloads the bytes of a stored attachment.
+    ///
+    /// 1. With an `attachmentId` (`remote_part_id`), ask for it. Gmail's docs say an id may
+    ///    change between fetches (UNVERIFIED), so a 404 is not the end.
+    /// 2. Without one, or after a 404, fetch the message again and find the part: by `part_id`,
+    ///    or for rows saved before `part_id` existed by file name and size. The part has its
+    ///    bytes inline (small attachments) or a fresh `attachmentId`.
+    ///
+    /// `Error::NotFound` when Gmail no longer has the message or the part.
+    pub async fn download_attachment(&self, attachment: &AttachmentRef) -> Result<Vec<u8>, Error> {
+        let message = attachment.message_remote_id.as_str();
+        let tried = attachment
+            .remote_part_id
+            .as_deref()
+            .filter(|id| is_plain_id(id));
+        if let Some(id) = tried {
+            match self.attachment_bytes(message, id).await {
+                Err(Error::NotFound) => {
+                    warn!("an attachment id was refused, finding the part again")
+                }
+                other => return other,
+            }
+        }
+        let payload = self.fetch_payload(message).await?.ok_or(Error::NotFound)?;
+        let part = match attachment.part_id.as_deref() {
+            Some(part_id) => mime::find_part_by_id(&payload, part_id),
+            None => mime::find_part_by_name_and_size(
+                &payload,
+                &attachment.filename,
+                u64::try_from(attachment.size).unwrap_or(0),
+            ),
+        }
+        .ok_or(Error::NotFound)?;
+        if let Some(data) = part.body.data.as_deref() {
+            return match mime::decode_limited(data, MAX_ATTACHMENT_BYTES) {
+                Some((_, true)) => Err(too_large(MAX_ATTACHMENT_BYTES)),
+                Some((bytes, false)) => Ok(bytes),
+                None => Err(Error::Other(
+                    "Gmail sent an attachment that could not be read.".into(),
+                )),
+            };
+        }
+        match part.body.attachment_id.as_deref() {
+            // The same id that was just refused would fail again.
+            Some(id) if Some(id) != tried && is_plain_id(id) => {
+                self.attachment_bytes(message, id).await
+            }
+            _ => Err(Error::NotFound),
+        }
     }
 
     /// Fetches headers, labels and snippet for `ids`, [`CONCURRENCY`] requests at a time.
@@ -693,6 +792,21 @@ fn quota_limit_note(body: &str) -> String {
         })
 }
 
+/// An id that is safe to put in a URL path as it is: Gmail's ids use letters, digits, `-` and `_`.
+fn is_plain_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '='))
+}
+
+fn too_large(max: usize) -> Error {
+    Error::Other(format!(
+        "This attachment is larger than {} MB and is not downloaded.",
+        max / (1024 * 1024)
+    ))
+}
+
 /// True when a 403 body says the token lacks the scope for the call. UNVERIFIED against real
 /// Gmail: Google's usual body has `errors[].reason = "insufficientPermissions"` and
 /// `details[].reason = "ACCESS_TOKEN_SCOPE_INSUFFICIENT"`; either one counts.
@@ -940,6 +1054,318 @@ mod tests {
         let server = mock::serve(|_| (200, r#"{"id":"m1"}"#.into())).await;
         let parsed = mock::api(&server).fetch_full("m1").await.unwrap();
         assert_eq!(parsed, ParsedBody::default());
+    }
+
+    // ---- attachments (Phase 6, part B) ------------------------------------------------------
+
+    fn stored_attachment(remote_part_id: Option<&str>, part_id: Option<&str>) -> AttachmentRef {
+        AttachmentRef {
+            id: 1,
+            message_id: 1,
+            account_id: 1,
+            message_remote_id: "m1".into(),
+            remote_part_id: remote_part_id.map(Into::into),
+            part_id: part_id.map(Into::into),
+            filename: "a.pdf".into(),
+            mime_type: "application/pdf".into(),
+            size: 5,
+            content_id: None,
+            is_inline: false,
+        }
+    }
+
+    /// An attachment part as `format=full` shows it.
+    fn attachment_part(
+        part_id: &str,
+        name: &str,
+        size: u64,
+        attachment_id: Option<&str>,
+    ) -> serde_json::Value {
+        let mut body = serde_json::json!({"size": size});
+        if let Some(id) = attachment_id {
+            body["attachmentId"] = id.into();
+        }
+        serde_json::json!({
+            "partId": part_id, "mimeType": "application/pdf", "filename": name,
+            "headers": [], "body": body,
+        })
+    }
+
+    fn message_with(parts: Vec<serde_json::Value>) -> String {
+        mock::full_response(serde_json::json!({
+            "partId": "", "mimeType": "multipart/mixed", "filename": "", "headers": [],
+            "body": {"size": 0}, "parts": parts,
+        }))
+    }
+
+    /// `messages.attachments.get` answer for `bytes`.
+    fn attachment_answer(bytes: &[u8]) -> (u16, String) {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let body = serde_json::json!({"size": bytes.len(), "data": URL_SAFE_NO_PAD.encode(bytes)});
+        (200, body.to_string())
+    }
+
+    #[tokio::test]
+    async fn an_attachment_is_downloaded_by_its_id_and_decoded() {
+        let server = mock::serve(|_| attachment_answer(b"hello \xff\x00 bytes")).await;
+        let bytes = mock::api(&server)
+            .attachment_bytes("m1", "ATT-1_x")
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hello \xff\x00 bytes");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("/messages/m1/attachments/ATT-1_x?"),
+            "{requests:?}"
+        );
+        assert!(requests[0].contains("fields=size%2Cdata"), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn padded_attachment_data_is_accepted_too() {
+        let server = mock::serve(|_| (200, r#"{"size":5,"data":"aGVsbG8="}"#.into())).await;
+        let bytes = mock::api(&server)
+            .attachment_bytes("m1", "A")
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"hello");
+    }
+
+    #[tokio::test]
+    async fn an_attachment_id_gmail_does_not_know_is_not_found() {
+        let server = mock::serve(|_| (404, "{}".into())).await;
+        assert!(matches!(
+            mock::api(&server).attachment_bytes("m1", "OLD").await,
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_attachment_over_the_cap_is_refused_by_its_size_or_its_data() {
+        let by_size = mock::serve(|_| (200, r#"{"size":9,"data":"aGVsbG8"}"#.into())).await;
+        let error = mock::api(&by_size)
+            .attachment_bytes_up_to("m1", "A", 8)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Other(m) if m.contains("larger than")),
+            "{error}"
+        );
+        assert_eq!(by_size.requests.lock().unwrap().len(), 1);
+
+        // No size given: the decoded data is what is measured.
+        let by_data = mock::serve(|_| (200, r#"{"data":"aGVsbG8"}"#.into())).await;
+        assert!(matches!(
+            mock::api(&by_data)
+                .attachment_bytes_up_to("m1", "A", 4)
+                .await,
+            Err(Error::Other(_))
+        ));
+        // Exactly at the cap is fine.
+        assert_eq!(
+            mock::api(&by_data)
+                .attachment_bytes_up_to("m1", "A", 5)
+                .await
+                .unwrap(),
+            b"hello"
+        );
+    }
+
+    #[tokio::test]
+    async fn data_that_is_not_base64_is_an_error_not_a_panic() {
+        let server = mock::serve(|_| (200, r#"{"size":3,"data":"!!!"}"#.into())).await;
+        assert!(matches!(
+            mock::api(&server).attachment_bytes("m1", "A").await,
+            Err(Error::Other(m)) if m.contains("could not be read")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_download_with_a_working_id_makes_one_call() {
+        let server = mock::serve(|_| attachment_answer(b"pdf")).await;
+        let attachment = stored_attachment(Some("ATT"), Some("2"));
+        let bytes = mock::api(&server)
+            .download_attachment(&attachment)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"pdf");
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_id_is_replaced_by_the_one_in_the_message_found_by_part_id() {
+        let server = mock::serve(|target| {
+            if target.starts_with("/messages/m1/attachments/OLD") {
+                (404, "{}".into())
+            } else if target.starts_with("/messages/m1/attachments/NEW") {
+                attachment_answer(b"the file")
+            } else {
+                (
+                    200,
+                    message_with(vec![
+                        attachment_part("1", "other.pdf", 5, Some("OTHER")),
+                        attachment_part("2", "a.pdf", 8, Some("NEW")),
+                    ]),
+                )
+            }
+        })
+        .await;
+        let attachment = stored_attachment(Some("OLD"), Some("2"));
+
+        let bytes = mock::api(&server)
+            .download_attachment(&attachment)
+            .await
+            .unwrap();
+
+        assert_eq!(bytes, b"the file");
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[0].starts_with("/messages/m1/attachments/OLD"));
+        assert!(requests[1].starts_with("/messages/m1?"));
+        assert!(requests[2].starts_with("/messages/m1/attachments/NEW"));
+    }
+
+    #[tokio::test]
+    async fn a_small_attachment_with_its_bytes_in_the_message_needs_no_id() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let server = mock::serve(|_| {
+            let mut part = attachment_part("1", "note.txt", 4, None);
+            part["body"]["data"] = URL_SAFE_NO_PAD.encode("note").into();
+            (200, message_with(vec![part]))
+        })
+        .await;
+        let attachment = stored_attachment(None, Some("1"));
+
+        let bytes = mock::api(&server)
+            .download_attachment(&attachment)
+            .await
+            .unwrap();
+
+        assert_eq!(bytes, b"note");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "only the message was fetched: {requests:?}"
+        );
+        assert!(requests[0].starts_with("/messages/m1?"));
+    }
+
+    #[tokio::test]
+    async fn a_row_saved_before_part_ids_is_found_by_file_name_and_size() {
+        let server = mock::serve(|target| {
+            if target.starts_with("/messages/m1/attachments/RIGHT") {
+                attachment_answer(b"right")
+            } else {
+                (
+                    200,
+                    message_with(vec![
+                        attachment_part("1", "a.pdf", 99, Some("WRONG-SIZE")),
+                        attachment_part("2", "b.pdf", 5, Some("WRONG-NAME")),
+                        attachment_part("3", "a.pdf", 5, Some("RIGHT")),
+                    ]),
+                )
+            }
+        })
+        .await;
+        let attachment = stored_attachment(None, None); // name a.pdf, size 5
+
+        let bytes = mock::api(&server)
+            .download_attachment(&attachment)
+            .await
+            .unwrap();
+
+        assert_eq!(bytes, b"right");
+    }
+
+    #[tokio::test]
+    async fn a_part_or_a_message_gmail_no_longer_has_is_not_found() {
+        let no_part = mock::serve(|_| {
+            (
+                200,
+                message_with(vec![attachment_part("1", "a.pdf", 5, Some("X"))]),
+            )
+        })
+        .await;
+        let attachment = stored_attachment(None, Some("7"));
+        assert!(matches!(
+            mock::api(&no_part).download_attachment(&attachment).await,
+            Err(Error::NotFound)
+        ));
+
+        let gone = mock::serve(|_| (404, "{}".into())).await;
+        let attachment = stored_attachment(Some("OLD"), Some("1"));
+        assert!(matches!(
+            mock::api(&gone).download_attachment(&attachment).await,
+            Err(Error::NotFound)
+        ));
+        let requests = gone.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the id, then the message, then stop: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_id_that_was_just_refused_is_not_tried_twice() {
+        let server = mock::serve(|target| {
+            if target.starts_with("/messages/m1?") {
+                (
+                    200,
+                    message_with(vec![attachment_part("1", "a.pdf", 5, Some("OLD"))]),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let attachment = stored_attachment(Some("OLD"), Some("1"));
+        assert!(matches!(
+            mock::api(&server).download_attachment(&attachment).await,
+            Err(Error::NotFound)
+        ));
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_id_with_odd_characters_never_reaches_the_url() {
+        let server = mock::serve(|target| {
+            if target.starts_with("/messages/m1?") {
+                (
+                    200,
+                    message_with(vec![attachment_part("1", "a.pdf", 5, Some("../../x"))]),
+                )
+            } else {
+                attachment_answer(b"nope")
+            }
+        })
+        .await;
+        let attachment = stored_attachment(Some("a/../b"), Some("1"));
+        assert!(matches!(
+            mock::api(&server).download_attachment(&attachment).await,
+            Err(Error::NotFound)
+        ));
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "no attachment URL was built: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_error_is_passed_on_without_a_second_look() {
+        let server = mock::serve(|_| (500, "{}".into())).await;
+        let attachment = stored_attachment(Some("ATT"), Some("1"));
+        assert!(
+            mock::api(&server)
+                .download_attachment(&attachment)
+                .await
+                .is_err()
+        );
+        assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -94,6 +94,8 @@ erDiagram
         INTEGER size
         TEXT content_id
         INTEGER is_inline
+        TEXT part_id
+        BLOB data
     }
     sync_state {
         INTEGER account_id PK
@@ -159,21 +161,27 @@ One row per message that has been opened. **The row is the "readable offline" st
 
 A re-synced message keeps its row id (`upsert_messages` updates in place), so the body survives flag changes.
 
-### `attachments` (migration V3)
-Names and sizes only; nothing is downloaded yet.
+### `attachments` (migration V3, columns `part_id` and `data` added by V7)
+Names and sizes of every attachment, plus the bytes of the inline pictures a message shows (Phase 6 part B, ADR-043). Other attachments are downloaded when the user saves them and are never stored.
 
 | Column | Type | Meaning |
 |---|---|---|
 | `id` | INTEGER PK | Order of insertion is the display order. |
 | `message_id` | INTEGER NOT NULL | `messages.id`. |
-| `remote_part_id` | TEXT | Gmail `attachmentId`, for a later download. |
+| `remote_part_id` | TEXT | Gmail `attachmentId` (the name is older than the column `part_id`), for a download. May change between fetches (UNVERIFIED). |
+| `part_id` | TEXT | Gmail `partId`: the part's place in the message tree (V7). Finds the attachment again when `remote_part_id` is missing (small attachments arrive inline) or refused (404). NULL for rows saved before V7; those are matched by file name and size. |
 | `filename` | TEXT NOT NULL | `attachment` when the part had no name. |
 | `mime_type` | TEXT NOT NULL | Lower-case. |
 | `size` | INTEGER NOT NULL | Bytes. |
 | `content_id` | TEXT | Without angle brackets, for `cid:` references. |
 | `is_inline` | INTEGER NOT NULL | `Content-Disposition: inline` with a `Content-ID`. |
+| `data` | BLOB | Bytes of an inline raster image that the message's HTML shows with `cid:` (V7). NULL for every other row. At most 1 MB each and 20 per message. The type is not stored: it is read from the bytes when the message is opened (`sanitize::image_data_uri`) |
 
 Index: `attachments_by_message (message_id)`.
+
+- One table, not two: `save_body` deletes and re-inserts the rows of a message, so the bytes are replaced with them and cannot be orphaned. Row ids are not kept: after a new save an old `id` is gone or, when the table was emptied, names another attachment.
+- Only `db::inline_images` reads `data`. Every other query names its columns (test `no_sql_reads_the_bytes_of_attachments_by_accident`).
+- Deleted with the row by `delete_messages`, `delete_account` and `sweep_orphans`.
 
 ### `message_search` (migration V4)
 The full-text search index (Phase 4): an FTS5 virtual table with the **trigram** tokenizer (`trigram case_sensitive 0 remove_diacritics 1`). Every term matches anywhere inside words, ignoring case and accents. Terms must be at least 3 characters (the search code drops shorter ones; verified: a 2-character `MATCH` finds nothing).
@@ -288,7 +296,10 @@ Everything `db.rs` exposes, and who calls it.
 | `list_messages(conn, account?, &Membership, after?, limit) -> Vec<MessageRow>` | One page of a folder (rows carry `has_body`, from a `LEFT JOIN` on `message_bodies`' primary key), newest first, one account or all (keyset paging by `(date, id)`) | `mail::list_page` (`messages_list`) |
 | `get_message_header(conn, message_id) -> Option<MessageHeader>` | One message's header, account email and provider id | step 4 (`message_get`) |
 | `save_body(conn, message_id, &NewBody, &[NewAttachment], fetched_at)` | Store or replace a body and its attachments, one transaction | step 4 (`message_get`) |
-| `get_body(conn, message_id) -> Option<StoredBody>` | The stored body with attachments; `None` if never opened | step 4 (`message_get`) |
+| `get_body(conn, message_id) -> Option<StoredBody>` | The stored body with attachments (each with its row `id`, never the bytes); `None` if never opened | step 4 (`message_get`) |
+| `get_attachment(conn, id) -> Option<AttachmentRef>`, `list_attachments(conn, message_id)` | An attachment (or all of a message) with what is needed to download it again: the account, the message's Gmail id, `remote_part_id`, `part_id`, name, size | `attachment_save`, `attachments_save_all` |
+| `inline_images(conn, message_id) -> Vec<InlineImage>` | The stored picture bytes with their Content-ID. The only read of `attachments.data` | `mail::with_inline_images` |
+| `needs_inline_refresh(conn, message_id) -> bool` | True for a body saved before V7 that lists a picture with a Content-ID and no `part_id` | `mail::open_message` |
 | `sweep_orphans(conn)` | Delete dangling links, bodies, attachments, search index rows and waiting changes | `sync::sweep_orphans` |
 | `enqueue_actions(conn, ids, add, remove, now_ms) -> Result<Vec<Applied>, UnknownMessage>` | Apply one action's label change to many messages and merge each into its `pending_actions` row, **in one transaction** (an unknown id rolls everything back and is returned). Only what really changes is applied and recorded (a star on a starred message does nothing); `Applied { row, made }` carries the updated list row and the `made` change, whose `reversed()` is the undo. Duplicate ids count once. `now_ms` is stored as `updated_at_ms` | `mail::act_on_messages` (`messages_act`) |
 | `enqueue_changes(conn, &[MessageChange], now_ms)` | The same with a label change of its own per message: the undo of an action | `mail::undo_action` (`message_undo`) |
@@ -341,7 +352,7 @@ Note: functions that take `&mut Connection` open their own transaction. Composin
 
 ## 7. Migrations
 
-- `migrations()` returns `Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2), M::up(SCHEMA_V3), M::up_with_hook(SCHEMA_V4, index_existing_bodies), M::up(SCHEMA_V5), M::up(SCHEMA_V6)])`. V6 adds `pending_actions.updated_at_ms` (tests `upgrading_a_version_5_database_keeps_its_waiting_changes_ready_to_send`). V5 only creates `pending_actions` (test `upgrading_a_version_4_database_adds_the_outbox_and_keeps_its_messages`). V4 creates `message_search`, fills the header and attachment columns with SQL, then the hook fills `body` from the bodies already stored (Rust extracts the text; tested by `upgrading_a_version_3_database_indexes_headers_attachments_and_bodies`). V2 only adds the index `messages_by_date_all`. V3 adds `message_bodies`, `attachments` and `attachments_by_message`. Neither touches existing data (test `upgrading_a_version_2_database_keeps_its_messages`).
+- `migrations()` returns `Migrations::new(vec![M::up(SCHEMA_V1), M::up(SCHEMA_V2), M::up(SCHEMA_V3), M::up_with_hook(SCHEMA_V4, index_existing_bodies), M::up(SCHEMA_V5), M::up(SCHEMA_V6), M::up(SCHEMA_V7)])`. V7 adds `attachments.part_id` and `attachments.data` (test `upgrading_a_version_6_database_keeps_its_attachments_with_empty_new_columns`). V6 adds `pending_actions.updated_at_ms` (tests `upgrading_a_version_5_database_keeps_its_waiting_changes_ready_to_send`). V5 only creates `pending_actions` (test `upgrading_a_version_4_database_adds_the_outbox_and_keeps_its_messages`). V4 creates `message_search`, fills the header and attachment columns with SQL, then the hook fills `body` from the bodies already stored (Rust extracts the text; tested by `upgrading_a_version_3_database_indexes_headers_attachments_and_bodies`). V2 only adds the index `messages_by_date_all`. V3 adds `message_bodies`, `attachments` and `attachments_by_message`. Neither touches existing data (test `upgrading_a_version_2_database_keeps_its_messages`).
 - Version lives in `PRAGMA user_version`. `to_latest` runs on every start.
 - Test `migrations_are_valid` calls `validate()`.
 - Add a change: append `M::up("...")`. Never edit an earlier entry. See [how-to.md](how-to.md#add-a-migration).

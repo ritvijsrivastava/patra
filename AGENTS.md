@@ -43,6 +43,7 @@ Rules for the docs:
 - New commands must be added to `generate_handler!` in `src-tauri/src/lib.rs`.
 - Run blocking work (SQLite, keystore) through `Db::run` / `gmail::blocking`.
 - Never log tokens, the client secret, or full request URLs.
+- Files from mail: write them only with `downloads::save_new_file` (cleaned names, never overwrites) and never open or run them. `attachments.data` (inline picture bytes) is read only by `db::inline_images`; other queries name their columns. Log counts and sizes of attachments, never names.
 
 ## Commands
 

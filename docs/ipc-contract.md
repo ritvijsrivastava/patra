@@ -14,9 +14,12 @@ Registered in `lib.rs` (`generate_handler!`). All are `async` and return a Promi
 | `messages_list` | `mail.rs` | `{ accountId: number \| null, folder: string, cursor: Cursor \| null, limit?: number, excludeStarred?: boolean }` | `MessagePage` | **No** (SQLite) | none. `excludeStarred: true` leaves starred messages out (the list under the Starred section); the cursor is unchanged |
 | `messages_starred` | `mail.rs` | `{ accountId: number \| null, folder: string }` | `StarredSection` | **No** (SQLite) | none. The newest 100 starred messages of the folder and scope, and the total. Empty for `TRASH` and `SPAM` |
 | `messages_search` | `mail.rs` | `{ accountId: number \| null, query: string, order: "best" \| "newest" \| "oldest", next?: SearchNext, limit?: number }` | `SearchPage` | **No** (SQLite) | none. The query text is never logged |
-| `message_get` | `mail.rs` | `{ messageId: number }` | `MessageView` | **Only the first time** a message is opened | Downloads the body (`format=full`), sanitizes it, stores it in `message_bodies`/`attachments`. A stored message needs no network. May set the needs-login flag. Takes no account lock, so it works while that account syncs |
+| `message_get` | `mail.rs` | `{ messageId: number }` | `MessageView` | **Only the first time** a message is opened | Downloads the body (`format=full`), sanitizes it, fetches the `cid:` pictures it shows (up to 20, 1 MB each, through `messages.attachments.get`) and stores all of it in `message_bodies`/`attachments`. A stored message needs no network, with one exception: a body saved before schema V7 that lists a picture with a Content-ID is downloaded once more when the app has talked to Google since it started (any failure keeps the stored body). In the returned `body.html` each `data-patra-cid` marker is replaced by a `data:` image made from the stored bytes (a picture that is missing or not really an image keeps no `src`). May set the needs-login flag. Takes no account lock, so it works while that account syncs |
 | `messages_act` | `mail.rs` | `{ messageIds: number[], action: Action }` | `ActResult` | **No** | One message or up to 500 (more: `other`). Changes the labels in SQLite at once, **in one transaction** (an unknown id: `other` "unknown message N", nothing changes), and records each real change in `pending_actions`; a send to Gmail is scheduled 5.25 s later, after the undo hold (ADR-042). Only what really changes is applied (a star on a starred message does nothing). `undo` is the token for `message_undo`, or `null` when no message changed. Works offline. Never `busy`. Replaces `message_act` (Phase 6) |
 | `message_undo` | `mail.rs` | `{ id: number }` | `MessageRow[]` (the updated rows) | **No** | Reverses the action that returned token `id`: applies the opposite of what it really changed through the same path, so a change still waiting is cancelled and Gmail never hears of it. A token works once and for 5 seconds (memory only, `UndoStore`). Errors: `expired` ("Too late to undo.": unknown, used, or older than 5 s), `other` |
+| `attachment_save` | `gmail/attachments.rs` | `{ attachmentId: number }` | `SavedFile` | **Yes** | Downloads one stored attachment and writes it to the Downloads folder, no dialog, never overwriting (`name (1).ext`). The file is not opened, run or made executable. Takes no account lock. Errors: `offline`, `needs_login`, `needs_scope`, `not_found` (Gmail no longer has the message or the part), `other` (over 50 MB, cannot write, or the attachment is not stored any more: open the message again) |
+| `attachments_save_all` | `gmail/attachments.rs` | `{ messageId: number }` | `SavedAll` | **Yes** | Saves every attachment of the message except its inline images into a new folder in Downloads named after the subject (`Subject (1)` if it exists), two downloads at a time. A failure for one file does not stop the others. Errors: `offline`, `needs_login`, `needs_scope` when nothing was saved (no folder is made; once something was saved, the rest are listed as failed), `other` (nothing to save, or the announced sizes add up to more than 100 MB) |
+| `show_folder` | `links.rs` | `{ path: string }` | `void` | No | Opens a folder in the file manager (`xdg-open`). Only a folder inside Downloads, or the folder of a file inside it; anything else is `other`. A file is never opened |
 | `outbox_status` | `gmail/outbox.rs` | none | `OutboxStatus[]` (one per account) | **No** | none |
 | `outbox_send_now` | `gmail/outbox.rs` | `{ accountIds: number[], skipHold: boolean }` | `OutboxStatus[]` | Yes | Sends the waiting changes of those accounts and waits. A failure is in the status (`error`), not a rejection. `skipHold: true` (the Send now button) also sends changes younger than the 5-second undo hold; `false` (the browser says the network is back) leaves them until they are older |
 | `open_link` | `links.rs` | `{ url: string }` | `void` | No | Opens the link in the system browser (`xdg-open` on Linux). Accepts only `http`, `https` (with a host) and `mailto`; anything else is `other` (HTTP 400 style `BadRequest`). Not supported off Linux yet (returns an error; see KI-10) |
@@ -86,20 +89,28 @@ type MessageHeader = {
   snippet: string; is_read: boolean; is_starred: boolean;
 };
 type StoredAttachment = {
+  id: number;                      // for attachment_save; may name another attachment after the body is saved again
   filename: string; mime_type: string; size: number;
   content_id: string | null; is_inline: boolean;
 };
 type StoredBody = {
-  html: string | null;             // sanitized; remote images carry data-patra-src instead of src
+  html: string | null;             // sanitized; remote images carry data-patra-src instead of src; cid: pictures are data: images
   text: string | null;
   had_remote_content: boolean;     // remote images were blocked: offer "Load images"
   truncated: boolean;              // part of the message was left out (size/depth caps)
   fetched_at: number;              // ms since epoch
-  attachments: StoredAttachment[]; // names and sizes only; no download yet
+  attachments: StoredAttachment[]; // names and sizes only; the bytes are downloaded when the user saves one
 };
 type MessageView = {
   header: MessageHeader; body: StoredBody;
   folders: string[];               // ids of the folders the message is in now; the UI offers the actions that fit them
+};
+
+type SavedFile = { path: string; name: string; size: number };   // name can differ from the attachment's
+type SavedAll = {
+  folder: string | null;           // null when nothing was saved (no folder is made)
+  saved: SavedFile[];
+  failed: { name: string; reason: string }[];   // reason in words: "Gmail no longer has it."
 };
 
 type StarredSection = { rows: MessageRow[]; total: number }; // total counts all, also past the 100 rows
@@ -125,7 +136,7 @@ type SearchPage = {
 
 Rust (search): `SearchPage`, `SearchRow`, `Coverage` in `mail.rs`; `SearchOrder`, `SearchNext` in `db.rs`.
 
-Rust: `AuthState`, `AccountView` (sent as `Account`), `FolderInfo`, `SyncReport`, `Progress` in `gmail/mod.rs`; `Cursor`, `MessageRow`, `MessageHeader`, `StoredBody`, `StoredAttachment` in `db.rs`; `MessagePage`, `MessageView` in `mail.rs`.
+Rust: `AuthState`, `AccountView` (sent as `Account`), `FolderInfo`, `SyncReport`, `Progress` in `gmail/mod.rs`; `Cursor`, `MessageRow`, `MessageHeader`, `StoredBody`, `StoredAttachment` in `db.rs`; `MessagePage`, `MessageView` in `mail.rs`; `SavedFile`, `SavedAll` in `gmail/attachments.rs`.
 
 ### Field meanings
 

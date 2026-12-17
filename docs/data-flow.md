@@ -278,23 +278,27 @@ sequenceDiagram
     participant G as gmail::download_body
     participant API as Gmail API
     UI->>M: message_get(messageId)
-    M->>DB: get_message_header + get_body
-    alt body stored
+    M->>DB: get_message_header + get_body + needs_inline_refresh
+    alt body stored (and not older than the inline images)
         DB-->>M: body (no network)
-    else never opened
+    else never opened, or a stored body with a cid picture and no part_id, and the app is online
         M->>G: download_body(header)
         G->>API: GET messages/{id}?format=full (open_session, may refresh the token)
         API-->>G: part tree
         G->>G: mime::parse_body, then sanitize_html (blocking thread)
-        G->>DB: save_body (one transaction)
+        G->>G: cid_references, then inline::collect (fetch the pictures the HTML shows, 4 at a time)
+        G->>DB: save_body (one transaction: body, attachments, picture bytes)
         M->>DB: get_body
     end
+    M->>DB: inline_images (only when the HTML has a data-patra-cid marker)
+    M->>M: fill_inline_images: each marker becomes a data: image (bytes checked as PNG, JPEG, GIF or WebP)
     M-->>UI: MessageView { header, body }
 ```
 
 - No account lock is taken: reading works while that account syncs.
 - Errors: `offline` and `needs_login` (which also sets the needs-login flag) go to the UI as they are. A message deleted while downloading is `not_found`.
-- A stored body is never refetched, and stays until the message is deleted.
+- A stored body is not refetched, with one exception (Phase 6 part B): a body saved before schema V7 that lists a picture with a Content-ID (`db::needs_inline_refresh`) is downloaded once more, so its `cid:` pictures appear. It happens only when the app has talked to Google since it started (`sessions.get(account)`), so opening an old message offline stays instant, and any failure keeps the stored body. After the new save the attachments have a `part_id`, so it happens once.
+- If fetching a picture fails with `offline`, `needs_login` or `needs_scope`, the whole download fails and nothing is stored (opening again tries again). Any other failure only loses that picture. The stored HTML keeps the markers and never the bytes; the `data:` images exist only in the `MessageView` sent to the UI.
 - `MessageView` also carries `folders`, the ids of the folders the message is in, so the UI offers the right actions (Phase 5).
 - After the message shows, the UI marks an unread one read with `messages_act` (`mark_read`, see 10d), except in Trash and Spam. It works offline like any action and shows no undo toast.
 
@@ -366,6 +370,31 @@ sequenceDiagram
 - **The UI** (`lib/app.svelte.ts`): `act` and `actOnSelection` show the toast (`lib/undoToast.ts`) from the returned token, except the automatic mark read on open; `undo()` calls `message_undo` and reloads the list.
 
 A send also starts at app start, after every sync, from `outbox_send_now` (Send now, browser `online`), 5.25 seconds after each action, and from a timer every 60 seconds (every 5 minutes after 5 failed rounds) while a change is ready. Rules: `docs/plans/phase-5-actions.md` sections 3 and 4, `docs/plans/phase-6-multiselect-attachments.md` part A, ADR-039, ADR-040 and ADR-042.
+
+## 10e. Saving attachments (Phase 6 part B)
+
+```mermaid
+sequenceDiagram
+    participant UI
+    participant C as gmail::attachments
+    participant DB as SQLite
+    participant API as Gmail API
+    participant FS as Downloads folder
+    UI->>C: attachment_save(attachmentId)
+    C->>DB: get_attachment (account, message id, remote_part_id, part_id)
+    C->>API: GET messages/{id}/attachments/{attachmentId} (5 units)
+    alt Gmail refuses the id (404) or the part has none
+        C->>API: GET messages/{id}?format=full, find the part by part_id (or by name and size for old rows)
+        API-->>C: the bytes inline, or a fresh attachmentId
+    end
+    C->>FS: save_new_file: claim a free name, write a temporary file, rename
+    C-->>UI: SavedFile { path, name, size }
+    UI->>C: show_folder(path): only inside Downloads, resolved first
+```
+
+- **Save all** (`attachments_save_all(messageId)`) does the same for every attachment except inline images, two at a time through the same paced `Api`, into a new folder in Downloads named after the subject. The folder is made when the first file arrives, so offline makes nothing. `offline`, `needs_login` and `needs_scope` stop the run: with nothing saved they are the error, otherwise the files not tried are listed as failed. Any other failure is listed and the rest go on. Over 100 MB announced: nothing is downloaded.
+- Offline: `attachment_save` rejects with `offline` and the UI says "Saving needs a connection." Saving is the only attachment action that needs the network.
+- The UI (`lib/app.svelte.ts`) keeps what each Save button did in `saves` (by attachment id) and `saveAllState`, cleared when another message opens; an answer that arrives after that is dropped.
 
 ## 11. Events (Rust to UI)
 

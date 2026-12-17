@@ -2,8 +2,10 @@
 
 pub mod action;
 pub mod api;
+pub mod attachments;
 pub mod config;
 pub mod folder;
+mod inline;
 pub mod mime;
 pub mod oauth;
 pub mod outbox;
@@ -65,6 +67,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// The error would repeat for every call that follows (no connection, or the sign-in is
+    /// rejected or lacks permission), so a batch of downloads stops instead of trying the rest.
+    pub fn stops_a_run(&self) -> bool {
+        matches!(self, Error::Offline | Error::NeedsLogin | Error::NeedsScope)
+    }
+
     /// Stable machine-readable name the UI branches on.
     pub fn kind(&self) -> &'static str {
         match self {
@@ -325,24 +333,38 @@ async fn fetch_and_store_body(db: &Db, api: &Api, header: &MessageHeader) -> Res
     let had_remote_content = html.as_ref().is_some_and(|h| h.had_remote_content);
     // Everything stripped (a message that was only a script) counts as no HTML.
     let html = html.map(|h| h.html).filter(|h| !h.trim().is_empty());
+    // The pictures the message shows with `cid:`: their bytes are stored with the attachments.
+    let referenced = html
+        .as_deref()
+        .map(sanitize::cid_references)
+        .unwrap_or_default();
     let body = NewBody {
         html,
         text: parsed.text,
         had_remote_content,
         truncated: parsed.truncated,
     };
-    let attachments: Vec<NewAttachment> = parsed
+    let mut attachments: Vec<NewAttachment> = parsed
         .attachments
         .into_iter()
         .map(|a| NewAttachment {
             remote_part_id: a.remote_part_id,
+            part_id: a.part_id,
             filename: a.filename,
             mime_type: a.mime_type,
             size: i64::try_from(a.size).unwrap_or(i64::MAX),
             content_id: a.content_id,
             is_inline: a.is_inline,
+            data: a.data,
         })
         .collect();
+    let images = inline::collect(api, &header.remote_id, &mut attachments, &referenced).await?;
+    if images > 0 {
+        info!(
+            "account {}: {images} inline images stored",
+            header.account_id
+        );
+    }
     let (message_id, fetched_at) = (header.id, now_ms());
     db.run(move |c| db::save_body(c, message_id, &body, &attachments, fetched_at))
         .await
@@ -872,20 +894,30 @@ mod tests {
         let api = mock::api(&server);
         let id = header.id;
 
-        let first = crate::mail::open_message(&db, id, |h| {
-            let api = &api;
-            let db = &db;
-            async move { fetch_and_store_body(db, api, &h).await }
-        })
+        let first = crate::mail::open_message(
+            &db,
+            id,
+            |_| false,
+            |h| {
+                let api = &api;
+                let db = &db;
+                async move { fetch_and_store_body(db, api, &h).await }
+            },
+        )
         .await
         .unwrap();
         assert_eq!(first.body.html.as_deref(), Some("<b>hi</b>"));
         assert_eq!(server.requests.lock().unwrap().len(), 1);
 
         // The server is gone: a stored body must still open.
-        let second = crate::mail::open_message(&db, id, |_| async { Err::<(), _>(Error::Offline) })
-            .await
-            .unwrap();
+        let second = crate::mail::open_message(
+            &db,
+            id,
+            |_| false,
+            |_| async { Err::<(), _>(Error::Offline) },
+        )
+        .await
+        .unwrap();
         assert_eq!(second.body, first.body);
         assert_eq!(
             server.requests.lock().unwrap().len(),
@@ -894,12 +926,313 @@ mod tests {
         );
     }
 
+    // ---- inline images (Phase 6, part B) ------------------------------------------------
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nIMAGEDATA";
+
+    /// An image part with a Content-ID. `data` is the bytes Gmail put inline in the message;
+    /// without it the part has an `attachmentId` (`ATT-<cid>`) to fetch them with.
+    fn cid_part(
+        part_id: u32,
+        cid: &str,
+        mime: &str,
+        data: Option<&[u8]>,
+        size: u64,
+    ) -> serde_json::Value {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let body = match data {
+            Some(bytes) => {
+                serde_json::json!({"size": bytes.len(), "data": URL_SAFE_NO_PAD.encode(bytes)})
+            }
+            None => serde_json::json!({"size": size, "attachmentId": format!("ATT-{cid}")}),
+        };
+        serde_json::json!({
+            "partId": part_id.to_string(), "mimeType": mime, "filename": format!("{cid}.img"),
+            "headers": [
+                {"name": "Content-Disposition", "value": "inline"},
+                {"name": "Content-ID", "value": format!("<{cid}>")},
+            ],
+            "body": body,
+        })
+    }
+
+    /// A message whose HTML shows `shown` by `cid:` and which carries all of `parts`.
+    fn message_showing(shown: &[&str], parts: Vec<serde_json::Value>) -> String {
+        let tags: String = shown
+            .iter()
+            .map(|cid| format!(r#"<img src="cid:{cid}" alt="{cid}">"#))
+            .collect();
+        let mut all = vec![mock::text_part("text/html", &format!("<p>hi</p>{tags}"))];
+        all.extend(parts);
+        mock::full_response(serde_json::json!({
+            "partId": "", "mimeType": "multipart/related", "filename": "", "headers": [],
+            "body": {"size": 0}, "parts": all,
+        }))
+    }
+
+    /// Serves the message, and `PNG` for any attachment request that is not in `refused`.
+    async fn server_for(message: String, refused: &'static [&'static str]) -> mock::Server {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        mock::serve(move |target| {
+            if target.starts_with("/messages/m1?") {
+                (200, message.clone())
+            } else if refused.iter().any(|id| target.contains(id)) {
+                (404, "{}".into())
+            } else {
+                (
+                    200,
+                    serde_json::json!({"size": PNG.len(), "data": URL_SAFE_NO_PAD.encode(PNG)})
+                        .to_string(),
+                )
+            }
+        })
+        .await
+    }
+
+    async fn stored_images(db: &Db, id: i64) -> Vec<db::InlineImage> {
+        db.run(move |c| db::inline_images(c, id)).await.unwrap()
+    }
+
+    async fn opened_html(db: &Db, id: i64) -> String {
+        crate::mail::open_message(
+            db,
+            id,
+            |_| false,
+            |_| async { Err::<(), _>(Error::Offline) },
+        )
+        .await
+        .unwrap()
+        .body
+        .html
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_image_gmail_sent_inline_is_stored_and_shown() {
+        let message = message_showing(
+            &["logo@x"],
+            vec![cid_part(2, "logo@x", "image/png", Some(PNG), 0)],
+        );
+        let server = server_for(message, &[]).await;
+        let (db, header) = db_with_message().await;
+
+        fetch_and_store_body(&db, &mock::api(&server), &header)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            1,
+            "only the message was fetched"
+        );
+        let images = stored_images(&db, header.id).await;
+        assert_eq!(
+            (images[0].content_id.as_str(), images[0].data.as_slice()),
+            ("logo@x", PNG)
+        );
+        let stored = db
+            .run(move |c| db::get_body(c, header.id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.html.unwrap().contains(r#"data-patra-cid="logo@x""#));
+        assert_eq!(
+            stored.attachments.len(),
+            1,
+            "it is also listed as an attachment"
+        );
+        let html = opened_html(&db, header.id).await;
+        assert!(html.contains(r#"src="data:image/png;base64,"#), "{html}");
+    }
+
+    #[tokio::test]
+    async fn an_image_gmail_left_out_is_fetched_by_its_id() {
+        let message = message_showing(
+            &["logo@x"],
+            vec![cid_part(2, "logo@x", "image/png", None, 500)],
+        );
+        let server = server_for(message, &[]).await;
+        let (db, header) = db_with_message().await;
+
+        fetch_and_store_body(&db, &mock::api(&server), &header)
+            .await
+            .unwrap();
+
+        let requests = server.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(
+            requests[1].starts_with("/messages/m1/attachments/ATT-logo@x"),
+            "{requests:?}"
+        );
+        assert_eq!(stored_images(&db, header.id).await[0].data, PNG);
+        assert!(
+            opened_html(&db, header.id)
+                .await
+                .contains(r#"src="data:image/png"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_the_message_does_not_show_is_neither_fetched_nor_stored() {
+        let parts = vec![
+            cid_part(2, "unused-inline@x", "image/png", Some(PNG), 0),
+            cid_part(3, "unused-remote@x", "image/png", None, 500),
+        ];
+        let server = server_for(message_showing(&[], parts), &[]).await;
+        let (db, header) = db_with_message().await;
+
+        fetch_and_store_body(&db, &mock::api(&server), &header)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            1,
+            "no image was fetched"
+        );
+        assert!(stored_images(&db, header.id).await.is_empty());
+        let stored = db
+            .run(move |c| db::get_body(c, header.id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.attachments.len(), 2, "both are still listed");
+    }
+
+    #[tokio::test]
+    async fn svg_big_and_non_image_parts_are_not_kept_or_fetched() {
+        let parts = vec![
+            cid_part(2, "svg@x", "image/svg+xml", None, 500),
+            cid_part(3, "big@x", "image/png", None, 1024 * 1024 + 1),
+            cid_part(4, "pdf@x", "application/pdf", None, 500),
+            cid_part(5, "empty@x", "image/png", None, 0),
+        ];
+        let server = server_for(
+            message_showing(&["svg@x", "big@x", "pdf@x", "empty@x"], parts),
+            &[],
+        )
+        .await;
+        let (db, header) = db_with_message().await;
+
+        fetch_and_store_body(&db, &mock::api(&server), &header)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            1,
+            "nothing was fetched"
+        );
+        assert!(stored_images(&db, header.id).await.is_empty());
+        let html = opened_html(&db, header.id).await;
+        assert!(!html.contains(" src="), "{html}");
+    }
+
+    #[tokio::test]
+    async fn bytes_called_png_that_are_not_an_image_are_stored_but_never_shown() {
+        // The label says PNG; the bytes are an SVG with a script.
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'></svg>";
+        let message = message_showing(
+            &["evil@x"],
+            vec![cid_part(2, "evil@x", "image/png", Some(svg), 0)],
+        );
+        let server = server_for(message, &[]).await;
+        let (db, header) = db_with_message().await;
+
+        fetch_and_store_body(&db, &mock::api(&server), &header)
+            .await
+            .unwrap();
+
+        let html = opened_html(&db, header.id).await;
+        assert!(!html.contains(" src=") && !html.contains("<svg"), "{html}");
+        assert!(html.contains(r#"alt="evil@x""#));
+    }
+
+    #[tokio::test]
+    async fn at_most_twenty_images_are_kept_per_message() {
+        let cids: Vec<String> = (0..25).map(|i| format!("c{i}@x")).collect();
+        let parts: Vec<_> = cids
+            .iter()
+            .enumerate()
+            .map(|(i, cid)| cid_part(i as u32 + 2, cid, "image/png", None, 500))
+            .collect();
+        let shown: Vec<&str> = cids.iter().map(String::as_str).collect();
+        let server = server_for(message_showing(&shown, parts), &[]).await;
+        let (db, header) = db_with_message().await;
+
+        fetch_and_store_body(&db, &mock::api(&server), &header)
+            .await
+            .unwrap();
+
+        assert_eq!(stored_images(&db, header.id).await.len(), 20);
+        assert_eq!(
+            server.requests.lock().unwrap().len(),
+            21,
+            "the message and 20 images"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_that_cannot_be_fetched_only_loses_that_image() {
+        let parts = vec![
+            cid_part(2, "gone@x", "image/png", None, 500),
+            cid_part(3, "ok@x", "image/png", None, 500),
+        ];
+        let server = server_for(message_showing(&["gone@x", "ok@x"], parts), &["ATT-gone@x"]).await;
+        let (db, header) = db_with_message().await;
+
+        fetch_and_store_body(&db, &mock::api(&server), &header)
+            .await
+            .unwrap();
+
+        let images = stored_images(&db, header.id).await;
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].content_id, "ok@x");
+        let html = opened_html(&db, header.id).await;
+        assert_eq!(html.matches(r#" src=""#).count(), 1, "{html}");
+    }
+
+    #[tokio::test]
+    async fn an_error_that_would_repeat_for_every_image_stores_no_body() {
+        // The message arrives; then Gmail says the sign-in may not read attachments.
+        let message = message_showing(
+            &["logo@x"],
+            vec![cid_part(2, "logo@x", "image/png", None, 500)],
+        );
+        let server = mock::serve(move |target| {
+            if target.starts_with("/messages/m1?") {
+                (200, message.clone())
+            } else {
+                (
+                    403,
+                    r#"{"error":{"errors":[{"reason":"insufficientPermissions"}]}}"#.into(),
+                )
+            }
+        })
+        .await;
+        let (db, header) = db_with_message().await;
+
+        let result = fetch_and_store_body(&db, &mock::api(&server), &header).await;
+
+        assert!(matches!(result, Err(Error::NeedsScope)));
+        let id = header.id;
+        assert_eq!(
+            db.run(move |c| db::get_body(c, id)).await.unwrap(),
+            None,
+            "nothing was stored"
+        );
+    }
+
     #[tokio::test]
     async fn a_message_never_opened_cannot_be_read_offline() {
         let (db, header) = db_with_message().await;
-        let result =
-            crate::mail::open_message(&db, header.id, |_| async { Err::<(), _>(Error::Offline) })
-                .await;
+        let result = crate::mail::open_message(
+            &db,
+            header.id,
+            |_| false,
+            |_| async { Err::<(), _>(Error::Offline) },
+        )
+        .await;
         assert!(matches!(result, Err(Error::Offline)));
     }
 

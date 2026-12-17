@@ -8,10 +8,12 @@ use crate::db::{
 };
 use crate::excerpt::{self, RowText};
 use crate::gmail::{self, Error, action::Action, folder::Folder, session::Sessions};
+use crate::sanitize;
 use crate::search_query;
 use crate::undo::{UndoStore, UndoToken};
+use log::{info, warn};
 use serde::Serialize;
-use std::{future::Future, time::Instant};
+use std::{collections::HashMap, future::Future, time::Instant};
 use tauri::State;
 
 const DEFAULT_LIMIT: i64 = 50;
@@ -120,43 +122,106 @@ pub async fn messages_starred(
 }
 
 /// Opens a message. Reads the stored body; when there is none, `download` fetches and stores it
-/// first. A stored body never causes a download, so opening works offline.
-pub async fn open_message<D, F>(db: &Db, message_id: i64, download: D) -> Result<MessageView, Error>
+/// first. A stored body never causes a download, so opening works offline, with one exception:
+/// a body saved before inline images existed (`db::needs_inline_refresh`) is downloaded once more
+/// so its `cid:` pictures appear. That only happens when `can_refresh` says a connection is
+/// likely (the app has talked to Google since it started), and any failure keeps the stored body.
+///
+/// The `cid:` markers in the HTML are replaced by the stored images (`with_inline_images`).
+pub async fn open_message<D, F>(
+    db: &Db,
+    message_id: i64,
+    can_refresh: impl Fn(&MessageHeader) -> bool,
+    download: D,
+) -> Result<MessageView, Error>
 where
     D: FnOnce(MessageHeader) -> F,
     F: Future<Output = Result<(), Error>>,
 {
-    let (header, stored) = db
+    let (header, stored, stale) = db
         .run(move |c| {
             Ok((
                 db::get_message_header(c, message_id)?,
                 db::get_body(c, message_id)?,
+                db::needs_inline_refresh(c, message_id)?,
             ))
         })
         .await?;
     let header = header.ok_or_else(|| Error::Other(format!("unknown message {message_id}")))?;
     let folders = folders_of(db, &header).await?;
-    let body_was_stored = stored.is_some();
+    let mut downloaded = false;
     let body = match stored {
-        Some(body) => body,
+        Some(body) if !(stale && can_refresh(&header)) => body,
+        Some(body) => {
+            info!("message {message_id}: downloading an old body again for its inline images");
+            match download(header.clone()).await {
+                Ok(()) => {
+                    downloaded = true;
+                    db.run(move |c| db::get_body(c, message_id))
+                        .await?
+                        .ok_or(Error::NotFound)?
+                }
+                Err(e) => {
+                    info!(
+                        "message {message_id}: not refreshed ({}), showing the stored body",
+                        e.kind()
+                    );
+                    body
+                }
+            }
+        }
         None => {
             download(header.clone()).await?;
+            downloaded = true;
             db.run(move |c| db::get_body(c, message_id))
                 .await?
                 .ok_or(Error::NotFound)?
         }
     };
     // The labels may have changed while the body downloaded: read them last.
-    let folders = if body_was_stored {
-        folders
-    } else {
+    let folders = if downloaded {
         folders_of(db, &header).await?
+    } else {
+        folders
     };
+    let body = with_inline_images(db, message_id, body).await?;
     Ok(MessageView {
         header,
         body,
         folders,
     })
+}
+
+/// Puts the stored inline images into the body's HTML: each `data-patra-cid` marker becomes a
+/// `data:` image, after the bytes are checked to be a PNG, JPEG, GIF or WebP whatever they were
+/// called (anything else is not shown). An image that is not stored, or fails the check, keeps no
+/// source and the browser shows its alt text. Nothing is read when the HTML has no marker.
+async fn with_inline_images(
+    db: &Db,
+    message_id: i64,
+    mut body: StoredBody,
+) -> Result<StoredBody, Error> {
+    let Some(html) = body.html.take() else {
+        return Ok(body);
+    };
+    if !html.contains(sanitize::CID_ATTRIBUTE) {
+        body.html = Some(html);
+        return Ok(body);
+    }
+    let stored = db.run(move |c| db::inline_images(c, message_id)).await?;
+    let mut uris: HashMap<String, String> = HashMap::new();
+    for image in stored {
+        match sanitize::image_data_uri(&image.data) {
+            Some(uri) => {
+                uris.insert(image.content_id, uri);
+            }
+            None => warn!("message {message_id}: a stored inline image is not a raster image"),
+        }
+    }
+    body.html = Some(sanitize::fill_inline_images(&html, |id| {
+        uris.get(id).cloned()
+    }));
+    Ok(body)
 }
 
 /// The ids of the folders the stored message is in.
@@ -183,9 +248,12 @@ pub async fn message_get(
     message_id: i64,
 ) -> Result<MessageView, Error> {
     let (db, sessions, app) = (&*db, &*sessions, &app);
-    open_message(db, message_id, |header| async move {
-        gmail::download_body(app, db, sessions, &header).await
-    })
+    open_message(
+        db,
+        message_id,
+        |header| sessions.get(header.account_id).is_some(),
+        |header| async move { gmail::download_body(app, db, sessions, &header).await },
+    )
     .await
 }
 
@@ -615,11 +683,13 @@ mod tests {
             };
             let file = NewAttachment {
                 remote_part_id: None,
+                part_id: None,
                 filename: "f.txt".into(),
                 mime_type: "text/plain".into(),
                 size: 3,
                 content_id: None,
                 is_inline: false,
+                data: None,
             };
             db::save_body(c, message_id, &body, &[file], 5)
         })
@@ -634,10 +704,15 @@ mod tests {
         store_body(&db, id).await;
         let calls = AtomicUsize::new(0);
 
-        let view = open_message(&db, id, |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async { Err::<(), _>(Error::Offline) }
-        })
+        let view = open_message(
+            &db,
+            id,
+            |_| false,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(), _>(Error::Offline) }
+            },
+        )
         .await
         .unwrap();
 
@@ -654,15 +729,20 @@ mod tests {
         let id = id_of(&db, "a4").await;
         let calls = AtomicUsize::new(0);
 
-        let view = open_message(&db, id, |header| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let db = db.clone();
-            async move {
-                assert_eq!(header.remote_id, "a4", "the download gets the header");
-                store_body(&db, header.id).await;
-                Ok(())
-            }
-        })
+        let view = open_message(
+            &db,
+            id,
+            |_| false,
+            |header| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let db = db.clone();
+                async move {
+                    assert_eq!(header.remote_id, "a4", "the download gets the header");
+                    store_body(&db, header.id).await;
+                    Ok(())
+                }
+            },
+        )
         .await
         .unwrap();
 
@@ -676,7 +756,7 @@ mod tests {
         let id = id_of(&db, "a3").await;
         for error in [Error::Offline, Error::NeedsLogin, Error::NotFound] {
             let kind = error.kind();
-            let result = open_message(&db, id, |_| async { Err::<(), _>(error) }).await;
+            let result = open_message(&db, id, |_| false, |_| async { Err::<(), _>(error) }).await;
             assert_eq!(result.err().map(|e| e.kind()), Some(kind));
         }
         assert_eq!(db.run(move |c| db::get_body(c, id)).await.unwrap(), None);
@@ -686,12 +766,253 @@ mod tests {
     async fn an_unknown_message_is_an_error_and_never_downloads() {
         let (db, _, _) = seeded().await;
         let calls = AtomicUsize::new(0);
-        let result = open_message(&db, 9999, |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async { Ok(()) }
-        })
+        let result = open_message(
+            &db,
+            9999,
+            |_| false,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
         .await;
         assert!(matches!(&result, Err(Error::Other(m)) if m.contains("unknown message")));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    // ---- inline images (Phase 6, part B) ------------------------------------------------
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nIMAGEDATA";
+
+    /// Stores a body whose HTML shows `cid:` images, with one attachment per `(cid, bytes)`.
+    /// `part_id: None` is a body saved before schema V7.
+    async fn store_cid_body(
+        db: &Db,
+        message_id: i64,
+        images: &[(&str, Option<&[u8]>)],
+        part_id: Option<&str>,
+    ) {
+        let files: Vec<NewAttachment> = images
+            .iter()
+            .map(|(cid, data)| NewAttachment {
+                remote_part_id: Some(format!("ATT-{cid}")),
+                part_id: part_id.map(Into::into),
+                filename: format!("{cid}.png"),
+                mime_type: "image/png".into(),
+                size: 100,
+                content_id: Some((*cid).into()),
+                is_inline: true,
+                data: data.map(<[u8]>::to_vec),
+            })
+            .collect();
+        let tags: String = images
+            .iter()
+            .map(|(cid, _)| format!(r#"<img data-patra-cid="{cid}" alt="{cid}">"#))
+            .collect();
+        let body = NewBody {
+            html: Some(format!("<p>hi</p>{tags}")),
+            text: None,
+            had_remote_content: false,
+            truncated: false,
+        };
+        db.run(move |c| db::save_body(c, message_id, &body, &files, 5))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stored_inline_images_are_put_into_the_html_when_a_message_is_opened() {
+        let (db, _, _) = seeded().await;
+        let id = id_of(&db, "a5").await;
+        store_cid_body(&db, id, &[("logo@x", Some(PNG))], Some("2")).await;
+
+        let view = open_message(
+            &db,
+            id,
+            |_| false,
+            |_| async { Err::<(), _>(Error::Offline) },
+        )
+        .await
+        .unwrap();
+
+        let html = view.body.html.unwrap();
+        assert!(html.contains(r#"src="data:image/png;base64,"#), "{html}");
+        assert!(!html.contains("data-patra-cid"), "{html}");
+        assert!(html.contains(r#"alt="logo@x""#));
+    }
+
+    #[tokio::test]
+    async fn inline_images_work_offline_and_do_not_change_what_is_stored() {
+        let (db, _, _) = seeded().await;
+        let id = id_of(&db, "a5").await;
+        store_cid_body(&db, id, &[("logo@x", Some(PNG))], Some("2")).await;
+
+        open_message(
+            &db,
+            id,
+            |_| false,
+            |_| async { Err::<(), _>(Error::Offline) },
+        )
+        .await
+        .unwrap();
+
+        let stored = db.run(move |c| db::get_body(c, id)).await.unwrap().unwrap();
+        let html = stored.html.unwrap();
+        assert!(
+            html.contains("data-patra-cid") && !html.contains("base64"),
+            "{html}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_that_is_missing_or_not_really_an_image_keeps_no_source() {
+        let (db, _, _) = seeded().await;
+        let id = id_of(&db, "a5").await;
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' onload='alert(1)'/>";
+        store_cid_body(
+            &db,
+            id,
+            &[("none@x", None), ("svg@x", Some(svg)), ("ok@x", Some(PNG))],
+            Some("2"),
+        )
+        .await;
+
+        let view = open_message(
+            &db,
+            id,
+            |_| false,
+            |_| async { Err::<(), _>(Error::Offline) },
+        )
+        .await
+        .unwrap();
+
+        let html = view.body.html.unwrap();
+        assert_eq!(
+            html.matches(r#" src=""#).count(),
+            1,
+            "only the PNG has a source: {html}"
+        );
+        assert!(
+            !html.contains("svg+xml") && !html.contains("<svg"),
+            "{html}"
+        );
+        assert!(html.contains(r#"alt="none@x""#) && html.contains(r#"alt="svg@x""#));
+    }
+
+    #[tokio::test]
+    async fn a_body_without_markers_is_returned_as_it_is() {
+        let (db, _, _) = seeded().await;
+        let id = id_of(&db, "a5").await;
+        store_body(&db, id).await;
+        let view = open_message(
+            &db,
+            id,
+            |_| false,
+            |_| async { Err::<(), _>(Error::Offline) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.body.html.as_deref(), Some("<p>stored</p>"));
+    }
+
+    #[tokio::test]
+    async fn an_old_body_with_a_picture_is_downloaded_again_once_when_online() {
+        let (db, _, _) = seeded().await;
+        let id = id_of(&db, "a5").await;
+        store_cid_body(&db, id, &[("logo@x", None)], None).await; // saved before schema V7
+        let calls = AtomicUsize::new(0);
+        let download = |header: MessageHeader| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let db = db.clone();
+            async move {
+                store_cid_body(&db, header.id, &[("logo@x", Some(PNG))], Some("2")).await;
+                Ok(())
+            }
+        };
+
+        let first = open_message(&db, id, |_| true, download).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(first.body.html.unwrap().contains(r#"src="data:image/png"#));
+
+        let second = open_message(
+            &db,
+            id,
+            |_| true,
+            |_| async {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err::<(), _>(Error::Offline)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "once");
+        assert!(second.body.html.unwrap().contains(r#"src="data:image/png"#));
+    }
+
+    #[tokio::test]
+    async fn an_old_body_is_not_downloaded_again_when_no_connection_is_likely() {
+        let (db, _, _) = seeded().await;
+        let id = id_of(&db, "a5").await;
+        store_cid_body(&db, id, &[("logo@x", None)], None).await;
+        let calls = AtomicUsize::new(0);
+
+        let view = open_message(
+            &db,
+            id,
+            |_| false,
+            |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(
+            view.body.html.unwrap().contains("<p>hi</p>"),
+            "it still opens"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_the_stored_body_and_is_not_an_error() {
+        let (db, _, _) = seeded().await;
+        let id = id_of(&db, "a5").await;
+        store_cid_body(&db, id, &[("logo@x", None)], None).await;
+        for error in [
+            Error::Offline,
+            Error::NeedsLogin,
+            Error::NotFound,
+            Error::Other("x".into()),
+        ] {
+            let view = open_message(&db, id, |_| true, |_| async { Err::<(), _>(error) })
+                .await
+                .unwrap();
+            assert!(view.body.html.unwrap().contains("<p>hi</p>"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_with_current_attachments_or_no_picture_is_never_refreshed() {
+        let (db, _, _) = seeded().await;
+        let (current, plain) = (id_of(&db, "a5").await, id_of(&db, "a4").await);
+        store_cid_body(&db, current, &[("logo@x", None)], Some("2")).await;
+        store_body(&db, plain).await; // a PDF-less text file, no Content-ID
+        let calls = AtomicUsize::new(0);
+        for id in [current, plain] {
+            open_message(
+                &db,
+                id,
+                |_| true,
+                |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
@@ -699,7 +1020,7 @@ mod tests {
     async fn a_download_that_stores_nothing_is_reported_not_found() {
         let (db, _, _) = seeded().await;
         let id = id_of(&db, "a5").await;
-        let result = open_message(&db, id, |_| async { Ok(()) }).await;
+        let result = open_message(&db, id, |_| false, |_| async { Ok(()) }).await;
         assert!(matches!(result, Err(Error::NotFound)));
     }
 
@@ -708,7 +1029,9 @@ mod tests {
         let (db, _, _) = seeded().await;
         let id = id_of(&db, "a5").await;
         store_body(&db, id).await;
-        let view = open_message(&db, id, |_| async { Ok(()) }).await.unwrap();
+        let view = open_message(&db, id, |_| false, |_| async { Ok(()) })
+            .await
+            .unwrap();
         let json = serde_json::to_value(&view).unwrap();
         assert_eq!(json["header"]["remote_id"], "a5");
         assert_eq!(json["header"]["account_email"], "a@example.com");
@@ -1868,9 +2191,14 @@ mod tests {
         let opened = |db: &Db| {
             let db = db.clone();
             async move {
-                open_message(&db, id, |_| async { Err::<(), _>(Error::Offline) })
-                    .await
-                    .unwrap()
+                open_message(
+                    &db,
+                    id,
+                    |_| false,
+                    |_| async { Err::<(), _>(Error::Offline) },
+                )
+                .await
+                .unwrap()
             }
         };
 

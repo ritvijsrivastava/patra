@@ -73,6 +73,7 @@ Two directions of communication:
 | `src-tauri/src/gmail/mod.rs` | Five Tauri commands (accounts, refresh, login, sync, logout), `Error`, `AccountView`, helpers. |
 | `src-tauri/src/gmail/session.rs` | `Sessions` (one `Api` per account), `AccountLocks`, `LoginLock`. |
 | `src-tauri/src/mail.rs` | `messages_list`: message lists from SQLite (read side). Later phases add `message_get`, `messages_search`, `messages_starred`, `messages_act` (Phase 5 had `message_act`) and `message_undo`. |
+| `src-tauri/src/downloads.rs`, `gmail/attachments.rs`, `gmail/inline.rs` | Phase 6 part B: saving attachments to Downloads and storing `cid:` picture bytes. Not walked through here: see [low-level-design.md](low-level-design.md) section 13i and ADR-043. |
 | `src-tauri/src/undo.rs` | Phase 6 part A: the in-memory undo tokens (`UndoStore`). Not walked through here: see [low-level-design.md](low-level-design.md) section 4b and ADR-042. |
 | `src-tauri/src/gmail/action.rs`, `gmail/outbox.rs` | Phase 5: the mail actions and the sender of the outbox (Phase 6 adds the 5-second hold). Not walked through here: see [low-level-design.md](low-level-design.md) section 4b and ADR-039, ADR-040. |
 | `src-tauri/src/gmail/config.rs` | Reads `google_client.json` (your OAuth client). |
@@ -2145,6 +2146,7 @@ The frontend has unit tests only for pure helpers (`src/lib/*.test.ts`); compone
 
 - Done after this walkthrough was written (Phase 3): opening a message, body download, HTML sanitizing, the reading pane, the CSP. They are described in [low-level-design.md](low-level-design.md) sections 13b to 13e and 16, [data-flow.md](data-flow.md) section 10b and ADR-035 in [decisions.md](decisions.md), not line by line here. The sections above predate them.
 - Done after this walkthrough was written (Phase 4): search (the index, query parser, excerpts, the search box). See [low-level-design.md](low-level-design.md) sections 13f to 13h and 16, [data-flow.md](data-flow.md) section 10c and ADR-036.
+- Done after this walkthrough was written (Phase 6 part B): attachments are saved to Downloads (`downloads.rs`, `gmail/attachments.rs`, `show_folder`), pictures that mail shows with `cid:` are fetched, stored in `attachments.data` and shown (`gmail/inline.rs`, `sanitize.rs`, `mail::with_inline_images`), schema V7. See ADR-043.
 - Done after this walkthrough was written (Phase 6 part A): multi-select (`lib/selection.ts`, `SelectionBar.svelte`), a 5-second hold before changes are sent and an undo toast (`undo.rs`, `lib/undoToast.ts`, `UndoToast.svelte`, `messages_act`, `message_undo`, schema V6). See ADR-042.
 - Done after this walkthrough was written (Phase 5): mail actions with an offline outbox (`gmail/action.rs`, `gmail/outbox.rs`, `pending_actions`, the Starred section, `lib/actions.ts`, `lib/outbox.ts`). See [low-level-design.md](low-level-design.md) section 4b, [data-flow.md](data-flow.md) section 10d, [plans/phase-5-actions.md](plans/phase-5-actions.md) and ADR-038 to ADR-040.
 - Permanent delete, selecting many messages, keyboard shortcuts for actions, compose and send.

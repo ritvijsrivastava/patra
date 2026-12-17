@@ -1,6 +1,6 @@
 # Plan: Phase 6, multi-select actions, undo, and attachments
 
-Status: **Part A built, A7 done (checked against real Gmail), and tested by the user. Part B not started.** See "As built, part A" at the end. Revised after the user's answers (section 1). All open questions are answered (section 3).
+Status: **Part A built, A7 done (checked against real Gmail), and tested by the user. Part B built (B1 to B7), tested with a fake Gmail and Chromium, and tested by the user on real Gmail: working (KI-30 closed).** See "As built" at the end. Revised after the user's answers (section 1). All open questions are answered (section 3).
 
 Builds on: Phase 5 (`Action`, the outbox, `enqueue_action`, `plan_sends`), Phase 3 (bodies, sanitizer, `attachments` table), ADR-035 (rendering mail).
 
@@ -31,6 +31,7 @@ Builds on: Phase 5 (`Action`, the outbox, `enqueue_action`, `plan_sends`), Phase
 12. A change made just before the app is closed is saved locally and sent at the next start; the undo is gone.
 13. Ticking the first checkbox closes the reading pane.
 14. The automatic mark read when a message is opened shows **no undo toast** (the user did not take that action). It is still held for 5 seconds like any change.
+15. **One table.** Inline image bytes live in a nullable `attachments.data` column, not in a second table (changed after the first draft: `save_body` deletes and re-inserts the `attachments` rows, so their ids change on every body save, and a second table keyed by `attachment_id` would be orphaned by the re-download in B5). No stored `mime_type` for the bytes: the type is taken from the magic bytes at read time.
 
 ## A. Multi-select, undo (about 20 hours)
 
@@ -127,24 +128,24 @@ Rules:
 
 **`cid:` images.**
 1. The sanitizer keeps a marker (`data-patra-cid="<id>"`) where it now drops a `cid:` image source. The stored HTML stays small and sanitized.
-2. When a body is downloaded, inline raster images that the HTML refers to by `cid:` are fetched (png, jpeg, gif, webp; at most 1 MB each, 20 per message, 4 at a time through the same paced `Api`) and stored in a new table `inline_images (attachment_id PRIMARY KEY, mime_type, data BLOB)`. SVG is never accepted.
+2. When a body is downloaded, inline raster images that the HTML refers to by `cid:` are fetched (png, jpeg, gif, webp; at most 1 MB each, 20 per message, 4 at a time through the same paced `Api`) and stored in the `data` column of their `attachments` row (decision 15), written by the same `save_body` call as the rest of the body: the images are fetched first, then passed in `NewAttachment.data`. SVG is never accepted.
 3. At read time (`message_get`) each marker becomes a `data:` URI, after checking that the bytes really are the type they claim (magic bytes). A missing image keeps no source (the browser shows its alt text).
 4. They need no "Load images" click: they are part of the message, not a request to a remote server. Offline they work.
 5. Messages opened before this change: when such a message is opened online, its body is downloaded again once.
 
-**Schema V7** (V6 is the outbox hold in part A): `ALTER TABLE attachments ADD COLUMN part_id TEXT`; `CREATE TABLE inline_images (...)`. No foreign keys: `delete_account`, `delete_messages` and `sweep_orphans` also remove `inline_images` rows. `PLAN.md` says "Attachments are never stored locally"; this stores small inline images only, and the plan line is updated.
+**Schema V7** (V6 is the outbox hold in part A): `ALTER TABLE attachments ADD COLUMN part_id TEXT` (Gmail's `partId`, the part's place in the message tree, used by B2 to find the attachment again) and `ALTER TABLE attachments ADD COLUMN data BLOB` (NULL except for the inline raster images fetched). No new table and no new delete path: `delete_account`, `delete_messages`, `sweep_orphans` and the replace in `save_body` already handle `attachments`. Every query on `attachments` names its columns and never reads `data` unless it needs the bytes (a test checks that no SQL uses `SELECT *` on it). `PLAN.md` says "Attachments are never stored locally"; this stores small inline images only, and the plan line is updated.
 
 ### B: steps
 
 | # | Step | Size | Verified by |
 |---|---|---|---|
-| B1 | Schema V7, `mime.rs` keeps `partId` and the inline data size, `db` functions (attachment lookup, inline image save and read), integrity updates | 3 h | tests: migration from V6, `part_id` stored, delete paths and sweep leave no orphans |
+| B1 | Schema V7 (`part_id`, `data`), `mime.rs` keeps `partId` and the bytes of inline parts, `NewAttachment` gets `part_id` and `data`, `save_body` stores them, `db` functions (attachment lookup, inline image read) | 3 h | tests: migration from V6, `part_id` and `data` stored and replaced together by `save_body`, old rows have NULL, the delete paths remove the bytes with the row, no query reads `data` by accident |
 | B2 | `Api::attachment_bytes` and `fetch_part` (refetch by `partId`), size cap, 404 fallback | 3 h | fake-server tests: decode, cap, 404 then refetch, bad base64 |
 | B3 | `attachment_save`: Downloads folder, safe name, no overwrite, atomic write, errors (`offline`, `needs_login`, `not_found`, `other`). `show_folder` | 3 h | tests for name cleaning (path tricks, dots, long and Unicode names), unique names, `show_folder` refusing paths outside Downloads and symlink tricks; fake-server end to end into a temp dir |
 | B4 | `attachments_save_all`: the folder, two at a time, partial failures, the 100 MB cap, which attachments count | 3 h | fake-server tests: all saved into one folder, one failure among three, duplicate names, cap, nothing attempted offline, inline images left out |
-| B5 | `cid:` images: sanitizer marker, fetch at body download, store, rewrite at read time, magic-byte check, re-download of old messages | 6 h | tests: sanitizer keeps only the marker, hostile `cid` values, wrong magic bytes, SVG refused, caps, offline read, old message re-downloaded once; Chromium run |
+| B5 | `cid:` images: sanitizer marker, fetch at body download (before `save_body`), store in `attachments.data`, rewrite at read time, magic-byte check, re-download of old messages | 6 h | tests: sanitizer keeps only the marker, hostile `cid` values, wrong magic bytes, SVG refused, caps, offline read, old message re-downloaded once; Chromium run |
 | B6 | Frontend: **Save** per attachment with states (saving, saved to path, offline, error), **Save all (N)**, **Show folder**, `api.ts` types | 4 h | `npm run check`, `npm test`, Chromium run of the real components |
-| B7 | Docs: `security.md` (file names, no auto-open, show folder rules, inline images stored), `ipc-contract.md`, `database.md`, `data-flow.md`, `low-level-design.md`, `testing.md`, `known-issues.md` (KI-21 fixed), `decisions.md` (new ADR), `PLAN.md`, `CHANGELOG.md` | 2 h | read-through |
+| B7 | Docs: `security.md` (file names, no auto-open, show folder rules, inline image bytes stored in `attachments.data`), `ipc-contract.md`, `database.md`, `data-flow.md`, `low-level-design.md`, `testing.md`, `known-issues.md` (KI-21 fixed), `decisions.md` (new ADR), `PLAN.md`, `architecture.md`, `codebase-walkthrough.md`, `CHANGELOG.md` | 2 h | read-through |
 
 ### B: security notes
 
@@ -183,4 +184,25 @@ Differences from the plan, with the reason:
 | (not in the plan) | `FOLDER_ACTIONS` is exported from `lib/actions.ts`; `Error::Expired` (kind `expired`); `isEditable` from `lib/shortcuts.ts` guards Escape | Reuse |
 
 Checks run: `cargo test` 506 passed, `cargo clippy --all-targets` and `cargo fmt --check` clean, `npm run check` 0 errors, `npm test` 142 passed, `npm run format:check` clean, and a Chromium run of the real components with a mocked backend (41 checks for selection, 42 for the toast). The real-Gmail check (A7) is done, see above.
+
+## 5. As built, part B
+
+Done as planned: steps B1 to B7. **The manual test on real Gmail was done by the user (2026-12-14): everything works** (KI-30 closed; the log lines were not pasted). It covered: save one attachment (and one twice, to see `name (1)`), use Save all on a message with two or more files, press Show folder, open a message with an inline image (a newsletter or a signature logo), and open a message that was already stored before this change while online (its pictures should appear once). Read `patra.log` for `inline images stored`, `saved an attachment` and `Save all saved`.
+
+Differences from the plan, with the reason:
+
+| Plan | As built | Why |
+|---|---|---|
+| `inline_images` table (first draft), then one table (decision 15) | `attachments.part_id` and `attachments.data` only | See decision 15: `save_body` re-creates the rows |
+| B1 lookup functions | `get_attachment`, `list_attachments`, `inline_images`, `needs_inline_refresh`, and `StoredAttachment.id` (the UI needs an id to ask for a save) | Needed by B3 to B5 and B6 |
+| `mime.rs` keeps the inline bytes | Only for a raster image with a Content-ID, at most 1 MB (a cut image is dropped) and 20 per message | The same limits as the fetch, so memory stays bounded |
+| B2 `attachment_bytes` and `fetch_part` | `attachment_bytes` plus `download_attachment` (the whole strategy: id, then refetch by `part_id` or name and size), and `mime::find_part_by_id` / `find_part_by_name_and_size` | One function the commands call |
+| B3 `attachment_save`, `show_folder` | Same. New modules `downloads.rs` (pure file rules) and `gmail/attachments.rs` (commands); `show_folder` is in `links.rs` next to `xdg-open`. The error text of `open_external` now says "cannot open it" (it opens folders too) | Keeps the file rules testable without Tauri |
+| B4 Save all skips "inline images that the message shows in its body" | Skips every attachment with `is_inline` (Content-ID and `Content-Disposition: inline`), whether or not the HTML shows it; the same rule is used for the count on the button | One rule for Rust and the UI; the part that is not shown can still be saved with its own button (KI-30) |
+| B4 offline: nothing is attempted | The folder is made when the first file arrives, so offline makes none; `offline`, `needs_login`, `needs_scope` end the run (`Error::stops_a_run`) | Those errors repeat for every file |
+| B5 "Messages opened before: downloaded again once when opened online" | Done when the app has a session for the account (`can_refresh` in `open_message`); a failure keeps the stored body | Without that, opening an old message while offline would wait for the connect timeout every time |
+| B5 a failed picture | `offline`, `needs_login`, `needs_scope` during the picture fetch fail the whole download (nothing stored); any other failure loses that picture | A half-done body would never be fetched again |
+| Sanitizer keeps a marker | Also: `cid` is allowed through ammonia for `img src` only (`cite` with `cid:` is dropped); a Content-ID is kept only if it is 256 bytes or less of letters, digits and `@ . _ - + = ~ %` and decodes | A hostile value cannot leave the attribute |
+
+Checks run: `cargo test` 626 passed, `cargo clippy --all-targets` and `cargo fmt --check` clean, `npm run check` 0 errors, `npm test` 154 passed, `npm run format:check` clean, and a Chromium run of the real components with a mocked backend (28 checks for saving, plus the earlier 41 and 42 for part A, which still pass; the inline picture was seen rendered in the sandboxed iframe). Real Gmail: tested by the user, working.
 

@@ -1,4 +1,5 @@
 mod db;
+mod downloads;
 mod excerpt;
 mod gmail;
 mod links;
@@ -59,7 +60,10 @@ pub fn run() {
             mail::messages_starred,
             gmail::outbox::outbox_status,
             gmail::outbox::outbox_send_now,
-            links::open_link
+            gmail::attachments::attachment_save,
+            gmail::attachments::attachments_save_all,
+            links::open_link,
+            links::show_folder
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

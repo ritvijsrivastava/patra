@@ -7,7 +7,6 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | ID | Severity | Title |
 |---|---|---|
 | KI-10 | Low | Android and non-Linux sign-in not implemented |
-| KI-21 | Low | `cid:` inline images in mail are not shown (the sanitizer drops them) |
 | KI-22 | Low | Search ignores terms under 3 characters (2-character Chinese or Japanese words, short names) |
 | KI-23 | Medium | Full-text search only covers messages that were opened |
 | KI-24 | Medium | Phase 5 has not been run against real Gmail: several behaviours are UNVERIFIED |
@@ -15,12 +14,10 @@ Severity: **High** loses data or blocks use, **Medium** wrong or confusing resul
 | KI-26 | Low | A send trigger that finds a send already running is skipped; the timer catches the change within 60 seconds. The delayed send after an action is such a trigger |
 | KI-27 | Low | A message that goes to Trash or Spam and is not kept locally is deleted right after Gmail confirms, even if the user acts on it in that instant |
 | KI-29 | Low | Undo lives in memory for 5 seconds: a restart loses it, and the sync bar's "waiting" line shows only after the hold |
+| KI-30 | Low | Phase 6 part B limits (by design); it was tested against real Gmail and works |
 
 ## KI-10
 **Android and non-Linux sign-in not implemented.** `secrets::init` returns an error off Linux; `open_browser` does nothing off Linux, and `open_link` (links in messages) returns an error off Linux; Android OAuth approach is open (ADR-027).
-
-## KI-21
-**`cid:` inline images are not shown.** Mail that embeds images from its own attachments (`<img src="cid:...">`) shows a blank spot, because the sanitizer drops any image source that is not a `data:` raster or a remote URL. The attachment list records `content_id` and `is_inline`, so a later change can resolve them after attachment download exists.
 
 ## KI-22
 **Search ignores terms under 3 characters.** The search index is a trigram index, which cannot answer terms of 1 or 2 characters. Such terms are left out and the UI lists them ("Ignored (under 3 characters): cv"). This hurts for names like `Jo`, for `cv` or `ai`, and especially for Chinese and Japanese, where words are often 1 or 2 characters. Decided in ADR-036. A scan with `LIKE` for short terms was designed (about 4 hours, in git history of `docs/plans/phase-4-search.md`, commit `d4bc776`) and can be added if it is felt.
@@ -78,6 +75,20 @@ Not fixed and not tracked as open (decision: 2026-12-13). Reintroduce an entry i
 
 ## KI-29
 **Undo is short-lived.** (1) The undo token is kept in memory for 5 seconds (`UndoStore`). A change made in the last seconds before the app closes is already saved and goes out at the next start, but its undo is gone (a decision, plan part A, decision 12). (2) The toast text counts the messages asked for, not those that changed: "Starred 3 messages." for a selection where one was already starred. Undo reverses only what changed. (3) An action reaches the outbox count (`gmail-outbox`, "N changes waiting to send") only when the delayed send runs, about 5.25 seconds later, so the line and **Send now** do not appear during the hold. (4) Undo of a message whose waiting row a sender has just picked (the 5-second mark) is recorded and sent, so Gmail may briefly show the changed state before the undo. Found while building Phase 6 part A; nothing to fix before use.
+
+## KI-30
+**Phase 6 part B was tested by the user against real Gmail (2026-12-14) and works.** Before that it was tested with a fake Gmail and the UI in Chromium with a mocked `invoke`. These assumptions were made without a log to confirm them, so keep them in mind if something breaks: (1) that `messages.attachments.get?fields=size,data` answers `{size, data}` with base64url data; (2) that a stale `attachmentId` answers 404 (and that the id really can change between fetches, as the docs say); the sender then finds the part again by `partId`; (3) that `partId` is always present in `format=full` (a message without it would give no `part_id`, and an old body with such a picture would be downloaded again at every open); (4) which small attachments Gmail sends inline in the message. Settle them with the manual test in `docs/plans/phase-6-multiselect-attachments.md` (section 4, part B) and `patra.log`.
+
+Limits that are by design, not bugs:
+- **Save all** leaves out every attachment that is `is_inline` (a `Content-ID` with `Content-Disposition: inline`), also one the HTML does not show; its own **Save** button still saves it.
+- A `cid:` picture is not shown when its Content-ID has characters outside letters, digits and `@ . _ - + = ~ %`, is over 1 MB, is beyond the 20th, is not a PNG, JPEG, GIF or WebP, or Gmail refused it; it shows its alt text.
+- An old body (saved before V7) gets its `cid:` pictures only when it is opened while the app has talked to Google since it started; offline it opens as before, without them.
+- A row saved before V7 has no `part_id` and is found again by file name and size, which can pick the wrong file when a message has two with the same name and size.
+- An attachment id in the UI (`StoredAttachment.id`) can name another attachment after the body is saved again; the UI clears its save state whenever a message opens.
+- A message whose pictures cannot be fetched because of `offline`, `needs_login` or `needs_scope` is not stored; it opens again once the cause is gone.
+
+## KI-21 (fixed)
+**`cid:` inline images were not shown.** Mail that embeds images from its own attachments (`<img src="cid:...">`) showed a blank spot, because the sanitizer dropped the image source. Fixed in Phase 6 part B (ADR-043): the sanitizer keeps a marker, the bytes are fetched and stored in `attachments.data` when the body is downloaded, and each marker becomes a `data:` image when the message is opened. Messages opened before are downloaded once more when opened online.
 
 ## KI-28 (fixed)
 **`messages.trash` and `untrash` failed with 411 Length Required against real Gmail.** A POST without a body was sent without `Content-Length`, and Google refuses that. The fake server did not check it, so the tests passed. Fixed in `Api::send` (`Content-Length: 0` for a bodiless POST); the fake server now records the header and a test requires it. Changes that failed five times before the fix were dropped and their messages refetched, so they showed their Gmail labels again: do those actions again. The log also printed the whole HTML error page; `error_message` now cuts a non-JSON body to 200 characters.

@@ -100,6 +100,8 @@ export type MessageHeader = {
 };
 
 export type StoredAttachment = {
+  /** For `saveAttachment`. Changes when the message's body is saved again. */
+  id: number;
   filename: string;
   mime_type: string;
   size: number;
@@ -239,6 +241,39 @@ export const outboxStatus = () => invoke<OutboxStatus[]>("outbox_status");
  */
 export const outboxSendNow = (accountIds: number[], skipHold: boolean) =>
   invoke<OutboxStatus[]>("outbox_send_now", { accountIds, skipHold });
+
+/** A file saved in the Downloads folder. */
+export type SavedFile = {
+  /** Full path, for `showFolder`. */
+  path: string;
+  /** The name it got: cleaned, or "a (1).pdf" when a file of that name existed. */
+  name: string;
+  size: number;
+};
+
+/** What Save all did. `folder` is null when no file was saved (no folder is made then). */
+export type SavedAll = {
+  folder: string | null;
+  saved: SavedFile[];
+  failed: { name: string; reason: string }[];
+};
+
+// Download one attachment (Gmail, so it needs the network) and save it in the Downloads folder
+// without a dialog. A file is never overwritten. Rejects with `{ kind: "offline" }`,
+// `needs_login`, `needs_scope`, `not_found` or `other` (too large, cannot write, or the
+// attachment is no longer stored: open the message again).
+export const saveAttachment = (attachmentId: number) =>
+  invoke<SavedFile>("attachment_save", { attachmentId });
+
+// Save every attachment of a message except the inline images it shows, into a new folder in
+// Downloads named after the subject. A failure for one file does not stop the others. Rejects
+// with `offline`, `needs_login` or `needs_scope` when nothing was saved, and `other` when the
+// sizes add up to more than 100 MB or there is nothing to save.
+export const saveAllAttachments = (messageId: number) =>
+  invoke<SavedAll>("attachments_save_all", { messageId });
+
+// Opens a folder (or the folder of a file) in the file manager. Only inside Downloads.
+export const showFolder = (path: string) => invoke<void>("show_folder", { path });
 
 // Deletes the account and its local mail.
 export const logout = (accountId: number) => invoke<void>("gmail_logout", { accountId });
